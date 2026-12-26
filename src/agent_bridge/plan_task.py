@@ -1,0 +1,414 @@
+"""Multi-task pipeline BaseTask driven by natural-language plans from Antigravity."""
+from __future__ import annotations
+
+from datetime import datetime
+import json
+import os
+from pathlib import Path
+import time
+import traceback
+from typing import Any
+
+from ok import BaseTask
+from ok.core.events import communicate
+from ok.task.exceptions import FinishedException, TaskDisabledException
+from ok.task.TaskExecutor import error_screenshot_name, prevent_sleeping
+
+from src.agent_bridge.catalog import resolve_task_name
+from src.agent_bridge.config_manager import (
+    apply_task_config,
+    blocking_pending_for_tasks,
+    get_task_config,
+    inspect_pending,
+    restore_configs,
+    snapshot_configs,
+)
+from src.agent_bridge.runner import PLAN_ENV, RUN_FILE_ENV
+from src.daily_flow.journal import PendingOperationError
+from src.daily_flow.window_retry import INTERRUPTIONS
+
+
+def _blocking_pending(root: Path, task_name: str | None = None) -> dict[str, Any]:
+    return blocking_pending_for_tasks(root, [task_name] if task_name else ['DailyUnifiedTask'])
+
+
+
+def _now_iso() -> str:
+    return datetime.now().astimezone().isoformat(timespec='seconds')
+
+
+def _json_safe(obj: Any) -> Any:
+    if obj is None or isinstance(obj, (bool, int, float, str)):
+        return obj
+    if isinstance(obj, Path):
+        return str(obj)
+    if isinstance(obj, dict):
+        return {str(k): _json_safe(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple, set)):
+        return [_json_safe(v) for v in obj]
+    return repr(obj)
+
+
+def _write_json_atomic(path: Path, payload: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + '.tmp')
+    tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding='utf-8')
+    tmp.replace(path)
+
+
+def _append_event(events_path: Path, event: dict[str, Any]) -> None:
+    events_path.parent.mkdir(parents=True, exist_ok=True)
+    line = json.dumps({'ts': _now_iso(), **event}, ensure_ascii=False)
+    with events_path.open('a', encoding='utf-8') as fh:
+        fh.write(line + '\n')
+
+
+def _list_files(folder: Path, pattern: str) -> set[Path]:
+    if not folder.is_dir():
+        return set()
+    return {p.resolve() for p in folder.glob(pattern) if p.is_file()}
+
+
+def _is_safety_stop(exc: BaseException | None) -> bool:
+    if INTERRUPTIONS.hard_stop is not None:
+        return True
+    if exc is None:
+        return False
+    if isinstance(exc, (FinishedException, PendingOperationError)):
+        return True
+    msg = str(exc)
+    safety_keywords = (
+        '待核验',
+        '手动接管',
+        'F10',
+        '窗口失焦',
+        '窗口身份',
+        '不再匹配',
+        '未保持前台',
+        '结果不明',
+        '已提交待核验',
+    )
+    return any(kw in msg for kw in safety_keywords)
+
+
+def _classify_non_exception_status(
+    canonical: str,
+    info_snapshot: dict[str, Any],
+    parsed_daily: list[dict[str, Any]],
+) -> str:
+    """Distinguish true success from partial/skipped outcomes that returned without raising."""
+    if canonical == 'DailyUnifiedTask' and parsed_daily:
+        overall = (parsed_daily[-1].get('report') or {}).get('overall_status')
+        if overall in ('partial', 'failed', 'stopped', 'pending', 'uncertain'):
+            return 'partial' if overall == 'partial' else 'failed'
+    if canonical == 'TrainingTask':
+        if info_snapshot.get('本轮核对场数') == '未开始':
+            return 'skipped'
+        stop_reason = str(info_snapshot.get('历练停止原因') or '')
+        headline = str(info_snapshot.get('结果') or '')
+        if stop_reason or '未继续' in headline or '跳过' in headline:
+            return 'partial'
+    if canonical == 'HotelTask':
+        if info_snapshot.get('旅馆停止'):
+            return 'partial' if info_snapshot.get('旅馆房间') else 'failed'
+    return 'succeeded'
+
+
+class AgentPlanTask(BaseTask):
+    """Execute an ordered list of standard ok-sp tasks inside one elevated runtime."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.name = 'Agent 编排计划'
+        self.description = '由 Antigravity Agent 生成的多阶段自动化执行计划。'
+
+    def _find_registered_task(self, canonical: str) -> BaseTask:
+        for task in self.executor.onetime_tasks:
+            if type(task).__name__ == canonical:
+                return task
+        raise RuntimeError(f'未找到已注册任务 {canonical}（请检查 onetime_tasks 配置）')
+
+    def _sync_live_config(self, target_task: BaseTask, new_cfg: dict[str, Any]) -> None:
+        cfg_obj = getattr(target_task, 'config', None)
+        if cfg_obj is None:
+            return
+        for key, value in new_cfg.items():
+            cfg_obj[key] = value
+        save = getattr(cfg_obj, 'save_file', None) or getattr(cfg_obj, 'save', None)
+        if callable(save):
+            try:
+                save()
+            except Exception:
+                pass
+
+    def run(self) -> None:
+        plan_path_str = os.environ.get(PLAN_ENV, '').strip()
+        if not plan_path_str:
+            raise RuntimeError(f'未设置环境变量 {PLAN_ENV}，缺少执行计划文件')
+        plan_path = Path(plan_path_str).resolve()
+        plan = json.loads(plan_path.read_text(encoding='utf-8'))
+        root = Path.cwd().resolve()
+
+        run_id = str(plan['run_id'])
+        steps = list(plan.get('steps', ()))
+        if not steps:
+            raise RuntimeError('执行计划 steps 为空')
+        continue_on_error = bool(plan.get('continue_on_error', False))
+        restore_after = bool(plan.get('restore_configs_after', False))
+
+        run_file = Path(
+            os.environ.get(RUN_FILE_ENV)
+            or (root / 'reports' / 'agent' / 'runs' / f'{run_id}.json')
+        ).resolve()
+        events_file = run_file.with_suffix('.events.jsonl')
+        cancel_file = run_file.with_suffix('.cancel')
+
+        # Snapshot original configs before touching anything, and persist backup on disk
+        step_tasks = [resolve_task_name(step['task']) for step in steps]
+        backup = snapshot_configs(root, list(dict.fromkeys(step_tasks))) if restore_after else {}
+        if backup:
+            backup_file = run_file.with_suffix('.backup.json')
+            _write_json_atomic(backup_file, {'run_id': run_id, 'configs': backup})
+
+        record: dict[str, Any] = {
+            'run_id': run_id,
+            'plan_path': str(plan_path),
+            'pid': os.getpid(),
+            'state': 'running',
+            'started_at': _now_iso(),
+            'finished_at': None,
+            'current_step': 0,
+            'continue_on_error': continue_on_error,
+            'restore_configs_after': restore_after,
+            'steps': [
+                {
+                    'index': i,
+                    'task': resolve_task_name(step['task']),
+                    'note': step.get('note', ''),
+                    'overrides': step.get('overrides') or {},
+                    'status': 'pending',
+                }
+                for i, step in enumerate(steps, 1)
+            ],
+            'summary': '',
+        }
+        _write_json_atomic(run_file, record)
+        _append_event(events_file, {'event': 'plan_started', 'run_id': run_id, 'pid': os.getpid(), 'steps': step_tasks})
+
+        succeeded = 0
+        partial = 0
+        failed = 0
+        cancelled = False
+
+        # Clear any stale blocked state from earlier in-process runs
+        INTERRUPTIONS.clear()
+
+        try:
+            for idx, (step_spec, step_rec) in enumerate(zip(steps, record['steps']), 1):
+                if self.executor.exit_event.is_set() or cancel_file.exists() or not getattr(self, '_enabled', True):
+                    cancelled = True
+                    step_rec['status'] = 'cancelled'
+                    break
+
+                canonical = step_rec['task']
+                record['current_step'] = idx
+
+                # Hard safety check before every step: never bypass pending records!
+                pending_before = _blocking_pending(root, canonical)
+                if pending_before['has_pending']:
+                    msg = (
+                        f'存在未处理的待核验记录（{pending_before["count"]} 笔），'
+                        f'已安全停止在第 {idx} 步（{canonical}）前，请先在游戏内核对并归档。'
+                    )
+                    step_rec['status'] = 'blocked_pending'
+                    step_rec['error'] = msg
+                    step_rec['pending'] = pending_before
+                    failed += 1
+                    _write_json_atomic(run_file, record)
+                    _append_event(events_file, {'event': 'step_blocked_pending', 'step': idx, 'task': canonical, 'pending': pending_before})
+                    break
+
+                target_task = self._find_registered_task(canonical)
+                overrides = step_spec.get('overrides') or {}
+                if overrides:
+                    applied = apply_task_config(root, canonical, overrides, dry_run=False)
+                    self._sync_live_config(target_task, applied['config'])
+                    step_rec['applied_diff'] = applied['diff']
+                    step_rec['estimate'] = applied['estimate']
+                else:
+                    # Sync latest on-disk config even when overrides is empty
+                    latest_disk = get_task_config(root, canonical)
+                    if latest_disk['config']:
+                        self._sync_live_config(target_task, latest_disk['config'])
+                    step_rec['estimate'] = latest_disk['estimate']
+
+                step_rec['status'] = 'running'
+                step_rec['started_at'] = _now_iso()
+                _write_json_atomic(run_file, record)
+                _append_event(events_file, {'event': 'step_started', 'step': idx, 'task': canonical, 'overrides': overrides})
+                self.log_info(f'Agent 计划 [{idx}/{len(steps)}] 开始执行 {canonical} ({target_task.name})')
+
+                daily_dir = root / 'reports' / 'daily'
+                err_dir = root / 'screenshots' / 'error'
+                diag_dir = root / 'screenshots'
+                daily_before = _list_files(daily_dir, '*.json')
+                err_before = _list_files(err_dir, '*.png')
+                diag_before = _list_files(diag_dir, '*.png')
+
+                t0 = time.monotonic()
+                prev_current = self.executor.current_task
+                prev_enabled = getattr(target_task, '_enabled', False)
+                step_exc: BaseException | None = None
+                disabled_externally = False
+                try:
+                    if hasattr(target_task, 'info') and isinstance(target_task.info, dict):
+                        target_task.info.clear()
+                    # Critical: TaskExecutor.check_enabled() requires current_task._enabled == True!
+                    target_task._enabled = True
+                    target_task.start_time = time.time()
+                    target_task.running = True
+                    self.executor.current_task = target_task
+                    if self.executor.interaction is not None:
+                        self.executor.interaction.on_run()
+                    self.executor.reset_scene()
+                    prevent_sleeping(True)
+                    try:
+                        target_task.run()
+                    finally:
+                        prevent_sleeping(False)
+                except FinishedException as exc:
+                    step_exc = exc
+                    cancelled = True
+                except TaskDisabledException as exc:
+                    step_exc = exc
+                    if not getattr(target_task, '_enabled', True) or cancel_file.exists():
+                        disabled_externally = True
+                        cancelled = True
+                except Exception as exc:
+                    step_exc = exc
+                    self.log_error(f'Agent 计划第 {idx} 步 {canonical} 异常停止：{exc}')
+                    frame = getattr(self.executor, '_frame', None)
+                    if frame is None:
+                        frame = getattr(self.executor, '_last_frame', None)
+                    if frame is not None:
+                        try:
+                            communicate.screenshot.emit(frame, error_screenshot_name(target_task, exc), True, None)
+                            time.sleep(0.4)
+                        except Exception:
+                            pass
+                finally:
+                    if not getattr(target_task, '_enabled', True):
+                        disabled_externally = True
+                    target_task.running = False
+                    target_task._enabled = prev_enabled
+                    self.executor.current_task = prev_current
+
+                elapsed = round(time.monotonic() - t0, 2)
+                info_snapshot = _json_safe(getattr(target_task, 'info', {}) or {})
+                if info_snapshot.get('旅馆停止'):
+                    time.sleep(0.45)
+                daily_new = sorted(_list_files(daily_dir, '*.json') - daily_before)
+                err_new = sorted(_list_files(err_dir, '*.png') - err_before)
+                diag_new = sorted(_list_files(diag_dir, '*.png') - diag_before)
+                headline = (
+                    info_snapshot.get('结论')
+                    or info_snapshot.get('结果')
+                    or info_snapshot.get('任务结果')
+                    or ''
+                )
+                parsed_daily = []
+                for dp in daily_new:
+                    try:
+                        parsed_daily.append({'path': str(dp), 'report': json.loads(dp.read_text(encoding='utf-8'))})
+                    except Exception:
+                        parsed_daily.append({'path': str(dp)})
+
+                hard_stop_msg = INTERRUPTIONS.hard_stop
+                step_rec['finished_at'] = _now_iso()
+                step_rec['duration_sec'] = elapsed
+                step_rec['headline'] = headline
+                step_rec['info'] = info_snapshot
+                step_rec['daily_reports'] = parsed_daily
+                step_rec['error_screenshots'] = [str(p) for p in err_new]
+                if diag_new:
+                    step_rec['diagnostic_screenshots'] = [str(p) for p in diag_new]
+                step_rec['pending_after'] = inspect_pending(root)
+                blocking_after = _blocking_pending(root, canonical)
+                if hard_stop_msg:
+                    step_rec['hard_stop'] = hard_stop_msg
+
+                if step_exc is None:
+                    classified = _classify_non_exception_status(canonical, info_snapshot, parsed_daily)
+                    step_rec['status'] = classified
+                    if classified == 'succeeded':
+                        succeeded += 1
+                    elif classified in ('partial', 'skipped'):
+                        partial += 1
+                    else:
+                        failed += 1
+                    _append_event(events_file, {
+                        'event': f'step_{classified}',
+                        'step': idx,
+                        'task': canonical,
+                        'duration_sec': elapsed,
+                        'headline': headline,
+                    })
+                    _write_json_atomic(run_file, record)
+                    if hard_stop_msg or blocking_after['has_pending'] or disabled_externally:
+                        break
+                    if classified == 'failed' and not continue_on_error:
+                        break
+                elif isinstance(step_exc, FinishedException) or disabled_externally:
+                    step_rec['status'] = 'cancelled'
+                    step_rec['error'] = str(step_exc) or '任务被取消/停止'
+                    _append_event(events_file, {'event': 'step_cancelled', 'step': idx, 'task': canonical})
+                    _write_json_atomic(run_file, record)
+                    break
+                else:
+                    step_rec['status'] = 'failed'
+                    step_rec['error_type'] = type(step_exc).__name__
+                    step_rec['error'] = str(step_exc)
+                    step_rec['traceback'] = ''.join(traceback.format_exception(type(step_exc), step_exc, step_exc.__traceback__))[-2500:]
+                    failed += 1
+                    _append_event(events_file, {
+                        'event': 'step_failed',
+                        'step': idx,
+                        'task': canonical,
+                        'duration_sec': elapsed,
+                        'error_type': type(step_exc).__name__,
+                        'error': str(step_exc),
+                        'headline': headline,
+                        'error_screenshots': step_rec['error_screenshots'],
+                    })
+                    _write_json_atomic(run_file, record)
+                    if not continue_on_error or _is_safety_stop(step_exc) or blocking_after['has_pending']:
+                        break
+
+                # Safe to move to next step: clear any transient blocked flag from previous step
+                INTERRUPTIONS.clear()
+                if idx < len(steps) and not self.executor.exit_event.is_set() and not cancel_file.exists():
+                    time.sleep(1.5)
+        finally:
+            if restore_after and backup:
+                try:
+                    restored = restore_configs(root, backup)
+                    record['restored_configs'] = restored
+                except Exception as exc:
+                    record['restore_error'] = str(exc)
+
+            record['finished_at'] = _now_iso()
+            if cancelled:
+                record['state'] = 'cancelled'
+            elif failed == 0 and partial == 0 and succeeded == len(steps):
+                record['state'] = 'succeeded'
+            elif succeeded > 0 or partial > 0:
+                record['state'] = 'partial'
+            else:
+                record['state'] = 'failed'
+            record['summary'] = (
+                f'计划完成：{succeeded}/{len(steps)} 完全成功，{partial} 部分/跳过，'
+                f'{failed} 失败（状态：{record["state"]}）'
+            )
+            _write_json_atomic(run_file, record)
+            _append_event(events_file, {'event': 'plan_finished', 'state': record['state'], 'summary': record['summary']})
+            self.info_set('计划结果', record['summary'])

@@ -7,10 +7,8 @@ from src.config import ASSIST_TASKS, MANUAL_TASKS, PAGE_TASKS, config_from_env
 
 
 def create_app(config, close=None):
-    from pyappify import is_package_install
-    if (not is_package_install() and not Path('.git').exists()
-            and not os.getenv('PYAPPIFY_VERSION') and not os.getenv('PYAPPIFY_APP_VERSION')):
-        os.environ.setdefault('OK_DISABLE_PYAPPIFY', '1')
+    # 已去打包化并转为本地 Git 管理：无论是否存在 .git，均默认禁用 PyAppify 更新集成。
+    os.environ.setdefault('OK_DISABLE_PYAPPIFY', '1')
     from src.windows import configure
     from ok import OK, ConfigOption
     from ok.util.GlobalConfig import basic_options, CREATE_DESKTOP_SHORTCUT, CREATE_START_MENU_SHORTCUT
@@ -151,6 +149,25 @@ def _consume_flag(argv, flag):
     return found
 
 
+def _consume_option(argv, flag):
+    """移除带值的参数（如 --mcp-port 8765 或 --mcp-port=8765）；返回最后一个值或 None。"""
+    value = None
+    i = 0
+    while i < len(argv):
+        item = argv[i]
+        if item == flag:
+            if i + 1 >= len(argv):
+                raise RuntimeError(f'{flag} 缺少参数值')
+            value = argv[i + 1]
+            del argv[i:i + 2]
+        elif item.startswith(flag + '='):
+            value = item.split('=', 1)[1]
+            del argv[i]
+        else:
+            i += 1
+    return value
+
+
 def main(close=None):
     os.chdir(Path(__file__).resolve().parent)
     import pyappify
@@ -165,6 +182,8 @@ def main(close=None):
     tools = _consume_flag(argv, '--tools')
     combat = _consume_flag(argv, '--combat')
     activities = _consume_flag(argv, '--activities')
+    enable_mcp = _consume_flag(argv, '--mcp') or os.getenv('OK_SP_ENABLE_MCP', '').strip() == '1'
+    mcp_port_raw = _consume_option(argv, '--mcp-port') or os.getenv('OK_SP_MCP_PORT', '').strip() or None
     if child_session and no_child_session:
         raise RuntimeError('--child-session 与 --no-child-session 不能同时使用')
     if child_session:
@@ -193,6 +212,13 @@ def main(close=None):
                 launcher, = registry.entries(registry.LAUNCH)
                 tasks.insert(len(tasks) if combat or activities else 0, list(launcher))
     if config:
+        if enable_mcp:
+            mcp_cfg = dict(config.get('mcp') or {})
+            mcp_cfg['enabled'] = True
+            mcp_cfg.setdefault('artifact_directory', 'logs/mcp')
+            if mcp_port_raw is not None:
+                mcp_cfg['port'] = int(mcp_port_raw)
+            config['mcp'] = mcp_cfg
         create_app(config, close).start()
 
 

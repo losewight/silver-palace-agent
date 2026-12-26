@@ -20,6 +20,7 @@ BLOCKED = ('win32api', 'win32con', 'win32gui', 'win32process', 'win32security', 
 
 # 允许在顶层依赖上述库的模块。其余 src 模块和 main 都须能在屏蔽后导入。
 NEEDS_PLATFORM = {
+    'src.agent_bridge.plan_task': 'OK BaseTask',
     'src.windows': 'pywin32、psutil、OK 窗口接口',
     'src.estate_input': 'win32gui、OK 截图与输入',
     'src.estate_live': 'pywin32、psutil、OK WGC 截图与 pynput 输入',
