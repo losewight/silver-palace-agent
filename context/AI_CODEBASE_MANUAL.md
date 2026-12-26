@@ -272,6 +272,7 @@ $PY = 'D:\ok-sp\python\python.exe'
 
 | 日期 | 维护者 | 基线版本 | 变更摘要 |
 | :--- | :--- | :--- | :--- |
+| 2026-12-26 | Antigravity | `upstream/main` (`813e9da`) + L1/L5/D1~D3 | 实机全链路验收 `DailyUnifiedTask` `5/5 succeeded`（`0` pending）：D1 修复 `detective.read_promo_overlay` 双按钮「获得道具+确认」弹窗（实机点击核验按钮变灰 `228.1/225.9`）；D2 新增 `DailyUnifiedTask._ensure_home_before_daily` 启动自动退回已知子页面（实机通过旅馆/行令/协助总览/城中动向）；D3 修复 `estate_runner.py` 返回复核 `UNKNOWN` 3 次有限复读及 `plan_task.py` 非 `completed` 状态归类。已知待续查：`estate_assist` 3 行「协助报告」像素核验坐标待下次协助完成时实测 |
 | 2026-12-26 | Antigravity | `upstream/main` (`813e9da`) + L1/L5 | 在 `upgrade/upstream-main` 分支完成底座升级（保留 `backup/pre-upgrade-20261226`），迁入并适配 `src/agent_bridge/*`（9 任务 + `ActionJournal.for_module`/`blocks_all_inputs` + `windows.game_config`）、无条件 `OK_DISABLE_PYAPPIFY=1`、`--mcp`/`--mcp-port`、`hotel_trace.py` 与 `hotel_replay_bench.py`，落位 370 张上游模板 |
 | 2026-12-26 | Antigravity | `v0.0.35` + L1~L5 | 初始化本地 Git 仓库（`main` 分支）：`main.py` 无条件设置 `OK_DISABLE_PYAPPIFY=1`，`.gitignore` 新增 `/python/`，提交首版基线 |
 | 2026-12-26 | Antigravity | `v0.0.35` + L1~L5 | 目录扁平化：合并 `cache\`，将 `data\apps\ok-sp\working\*` 与 `python\` 整体上提至 `D:\ok-sp\` 并同步更新 `mcp_config.json`、`server.py`、`SKILL.md` 及文档 |

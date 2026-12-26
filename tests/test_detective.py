@@ -761,3 +761,50 @@ class DetectiveOrchestratorTests(StageHarness):
 
     def test_pending_claim_stops_round_when_home_is_not_confirmed(self):
         self.assertEqual(self.pending_claim(None).ran, 0)
+
+    def test_promo_overlay_returns_only_right_confirm_button(self):
+        import numpy as np
+        from src.daily_flow.modules import detective
+        frame = np.zeros((1080, 1920, 3), dtype=np.uint8)
+        def box(name, x, y, w=50, h=30):
+            return SimpleNamespace(name=name, x=x, y=y, width=w, height=h)
+        def fake_ocr(frame, **_):
+            h, w = frame.shape[:2]
+            if (w, h) == (240, 88):
+                return [box('获得道具', 44, 20, 148, 48)]
+            if (w, h) == (480, 75):
+                return [box('解锁「真相的通途」可额外获取', 54, 24, 374, 25)]
+            if (w, h) == (290, 80):
+                return [box('解锁「真理的信标」', 46, 28, 188, 28)]
+            if (w, h) == (300, 80):
+                return [box('确认', 122, 26, 50, 30)]
+            return []
+        snap = detective.read_promo_overlay(frame, SimpleNamespace(ocr=fake_ocr))
+        self.assertIsNotNone(snap)
+        self.assertEqual(snap.page, OVERLAY)
+        self.assertEqual(snap.target(CLOSE).point, detective.PROMO_CONFIRM_POINT)
+        self.assertEqual(len(snap.targets), 1)
+
+    def test_promo_overlay_rejects_missing_or_ambiguous_controls(self):
+        import numpy as np
+        from src.daily_flow.modules import detective
+        frame = np.zeros((1080, 1920, 3), dtype=np.uint8)
+        def box(name, x, y, w=50, h=30):
+            return SimpleNamespace(name=name, x=x, y=y, width=w, height=h)
+        for bad_case in ('no_title', 'no_banner', 'no_unlock', 'dup_confirm'):
+            with self.subTest(case=bad_case):
+                def fake_ocr(frame, _case=bad_case, **_):
+                    h, w = frame.shape[:2]
+                    if (w, h) == (240, 88):
+                        return [] if _case == 'no_title' else [box('获得道具', 44, 20, 148, 48)]
+                    if (w, h) == (480, 75):
+                        return [] if _case == 'no_banner' else [box('解锁「真相的通途」可额外获取', 54, 24, 374, 25)]
+                    if (w, h) == (290, 80):
+                        return [] if _case == 'no_unlock' else [box('解锁「真理的信标」', 46, 28, 188, 28)]
+                    if (w, h) == (300, 80):
+                        btns = [box('确认', 122, 26, 50, 30)]
+                        if _case == 'dup_confirm':
+                            btns.append(box('确认', 180, 26, 50, 30))
+                        return btns
+                    return []
+                self.assertIsNone(detective.read_promo_overlay(frame, SimpleNamespace(ocr=fake_ocr)))

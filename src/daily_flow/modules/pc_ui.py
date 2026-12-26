@@ -142,6 +142,10 @@ def read_pc(frame, task, features, mode):
         return page(HOME)
     if pass_header:
         return detective.read_pass(frame, task, hit)
+    if mode == 'detective' and not (menu or label or home):
+        promo = detective.read_promo_overlay(frame, task)
+        if promo is not None:
+            return promo
     if events:
         opening = hit('sign_anchor', 1681, 146, 1854, 223)
         calendar = hit('calendar', 1560, 172, 1869, 304, threshold=.74)

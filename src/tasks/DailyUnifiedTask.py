@@ -128,6 +128,44 @@ class DailyUnifiedTask(BaseSPTask):
         self.check_exit_policy()
         self.executor.check_enabled()
 
+    def _leave_known_page(self, native, lease, journal):
+        """若启动时停在旅馆大厅等已知带标题/叉号的页面，安全退回大世界；未知页或结算页绝不盲按。"""
+        from src.daily_flow.modules.go_home import HomeRun
+        from src.resolution import normalize_frame
+        try:
+            frame = normalize_frame(self.next_frame())
+        except Exception:
+            return
+        if frame is None or getattr(frame, 'shape', ())[:2] != (1080, 1920):
+            return
+        runner = HomeRun(self, native, lease, journal, leave=False)
+        try:
+            place = runner.place(frame)
+        except Exception:
+            return
+        # 仅当当前明确处于 (button_kind, title) 形式的已知子页面时才执行安全返回。
+        if isinstance(place, tuple) and len(place) == 2:
+            self.info_set('自动返回', f'检测到 {place[1]}，先退回大世界')
+            runner.run()
+
+    def _ensure_home_before_daily(self, journal):
+        if (not hasattr(self, 'main_page') or journal.has_pending()
+                or getattr(getattr(self, 'executor', None), 'interaction', None) is None):
+            return
+        from src.daily_flow.window_lease import acquire_window_lease
+        native = None
+        try:
+            with acquire_window_lease() as lease:
+                native = self.executor.interaction.foreground_input()
+                self._leave_known_page(native, lease, journal)
+        except (FinishedException, TaskDisabledException):
+            raise
+        except Exception as error:
+            self.log_warning(f'启动前自动返回跳过：{type(error).__name__}: {error}', screenshot=False)
+        finally:
+            if native is not None and native in native.hwnd_window.visible_monitors:
+                native.hwnd_window.visible_monitors.remove(native)
+
     def prepare_daily(self, lease, journal):
         self._daily_simple_confirmed = False
         if not battle_mode.available():
@@ -212,6 +250,7 @@ class DailyUnifiedTask(BaseSPTask):
         journal = ActionJournal()
         gateway = ActionGateway(self, journal)
         self.clear_results()
+        self._ensure_home_before_daily(journal)
         modules = self.build_modules()
         orchestrator = DailyOrchestrator(
             self, modules, gateway, config=config,

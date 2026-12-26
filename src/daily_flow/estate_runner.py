@@ -5,7 +5,7 @@ from typing import Any, Callable, Iterable
 
 from src.daily_flow.actions import check_task_runtime
 from src.daily_flow.contracts import ActionPlan
-from src.estate import ESTATE, pair
+from src.estate import ESTATE, UNKNOWN, pair
 from src.estate_run import BONUS, ESC, INCOME, PARTIAL, button
 
 
@@ -104,6 +104,16 @@ def run_estate_cycle(task: Any, flow: Any, driver: Any, next_image: Callable[[],
                         if monotonic() > flow.deadline:
                             raise RuntimeError('点击前复读超时（超过本步时限），本次未发送。')
                         if action == ESC:
+                            if current.page != view.page and current.page == UNKNOWN:
+                                for _ in range(3):
+                                    if monotonic() > flow.deadline:
+                                        break
+                                    task.sleep(.15)
+                                    current, fresh, _ = next_image()
+                                    if callable(checked):
+                                        checked(current, monotonic())
+                                    if current.page != UNKNOWN:
+                                        break
                             if current.page != view.page:
                                 raise RuntimeError('返回前页面变化，本次未发送。')
                         elif (action == INCOME and getattr(flow, 'income_status_only', False)):

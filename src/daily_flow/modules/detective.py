@@ -1,6 +1,6 @@
 """国服 PC 侦探行令。仅输出已识别页签与黑色一键收取按钮。"""
 from src.daily_flow.modules.reward_types import (
-    Snapshot, Target, HOME, MENU, OVERLAY, ESC, TRACK, TASKS, FlowError, PRESEND_REJECTED,
+    Snapshot, Target, HOME, MENU, OVERLAY, CLOSE, ESC, TRACK, TASKS, FlowError, PRESEND_REJECTED,
 )
 from src.daily_flow.journal import PendingOperationError
 from src.daily_flow.window_retry import INTERRUPTIONS, UNCLEAR_INPUT
@@ -98,6 +98,53 @@ def verified(before, after):
     if before.page == TRACK:
         return track_dot and not new_track and before.payload[1:4] == after.payload[1:4]
     return tasks_dot and not new_tasks and _xp_increased(before, after)
+
+
+PROMO_TITLE_BOX = (840, 190, 1080, 278)
+PROMO_BANNER_BOX = (720, 560, 1200, 635)
+PROMO_LEFT_BTN_BOX = (640, 935, 930, 1015)
+PROMO_RIGHT_BTN_BOX = (980, 935, 1280, 1015)
+PROMO_CONFIRM_POINT = (1127, 976)
+
+
+def _crop_boxes(frame, task, region):
+    x, y, r, b = region
+    boxes = task.ocr(frame=frame[y:b, x:r, :3], threshold=.6, log=False, screenshot=False) or ()
+    out = []
+    for box in boxes:
+        text = ''.join(str(getattr(box, 'name', '')).split())
+        if not text:
+            continue
+        cx = round(x + box.x + box.width / 2)
+        cy = round(y + box.y + box.height / 2)
+        out.append((text, (cx, cy)))
+    return out
+
+
+def read_promo_overlay(frame, task):
+    """未购通行证时，侦探行令领奖弹出的双按钮「获得道具」页。
+
+    四重同帧校验：标题「获得道具」、推广条含「真相的通途/额外获取」、左侧存在唯一「解锁」按钮（绝不输出其坐标）、
+    右侧存在唯一的「确认」按钮且位于左侧按钮右侧预期槽位。通过后锚定固定按钮中心避免 OCR ±1px 抖动。
+    """
+    if task is None or frame.shape[:2] != (1080, 1920):
+        return None
+    titles = [text for text, _ in _crop_boxes(frame, task, PROMO_TITLE_BOX)]
+    if titles != ['获得道具']:
+        return None
+    banners = ''.join(text for text, _ in _crop_boxes(frame, task, PROMO_BANNER_BOX))
+    if '真相的通途' not in banners and '额外获取' not in banners:
+        return None
+    left_btns = [pt for text, pt in _crop_boxes(frame, task, PROMO_LEFT_BTN_BOX) if '解锁' in text]
+    if len(left_btns) != 1:
+        return None
+    right_btns = [pt for text, pt in _crop_boxes(frame, task, PROMO_RIGHT_BTN_BOX) if text == '确认']
+    if len(right_btns) != 1:
+        return None
+    rx, ry = right_btns[0]
+    if not (1040 <= rx <= 1220 and 945 <= ry <= 1005 and rx > left_btns[0][0] + 120):
+        return None
+    return Snapshot(OVERLAY, (Target(CLOSE, PROMO_CONFIRM_POINT),), ('pass_promo_overlay',))
 
 
 PAGE_LABELS = {HOME: '主界面', MENU: '主菜单', TRACK: '行录页', TASKS: '纪事页', OVERLAY: '奖励弹层'}
