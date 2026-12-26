@@ -99,7 +99,7 @@ def _classify_non_exception_status(
     """Distinguish true success from partial/skipped outcomes that returned without raising."""
     if canonical == 'DailyUnifiedTask' and parsed_daily:
         overall = (parsed_daily[-1].get('report') or {}).get('overall_status')
-        if overall in ('partial', 'failed', 'stopped', 'pending', 'uncertain'):
+        if overall and overall != 'completed':
             return 'partial' if overall == 'partial' else 'failed'
     if canonical == 'TrainingTask':
         if info_snapshot.get('本轮核对场数') == '未开始':
