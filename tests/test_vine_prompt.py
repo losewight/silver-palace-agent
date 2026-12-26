@@ -5,6 +5,7 @@
 画面来源、文字识别、时钟和输入是替身。维护者的 12 张停机图不在这里，不能代替。
 """
 from contextlib import redirect_stderr, redirect_stdout
+from dataclasses import replace
 from functools import lru_cache
 import io
 import json
@@ -100,6 +101,36 @@ def page(kind, target=.70, title=1.018, size=(1920, 1080), drop=(), extra=(), or
     for key in extra:
         paste(frame, key)
     return frame if size == (1920, 1080) else cv2.resize(frame, size, interpolation=cv2.INTER_CUBIC)
+
+
+def foreign_hint(frame, pad=14):
+    """把「点击空白处继续」画到亮色褶皱底图上：06 库拉蒂回合胜利页的底图不是木托盘，整块模板远低于原 .50 下限。"""
+    image = template('summary_blank')[0]
+    v = image.astype(int)
+    ink = ((v.max(2)-v.min(2) < 60) & (v.min(2) > 95)).astype(np.float32)
+    ink[:5] = ink[30:] = 0
+    lum = image.mean(axis=2).astype(np.float32)
+    base = lum[ink < .1].mean()
+    shape = np.clip((lum - base)/(lum - base).max(), 0, 1) * ink
+    h, w = ink.shape
+    x, y = 960 - w//2, 970 - h//2
+    H, W = h+2*pad, w+2*pad
+    yy, xx = np.mgrid[0:H, 0:W].astype(np.float32)
+    ground = np.empty((H, W, 3), np.float32)
+    for i, c in enumerate((125, 140, 155)):
+        ground[..., i] = c
+    ground += (100*np.sin(xx/14)*np.cos(yy/23.8))[..., None]
+    ink_p = np.zeros((H, W), np.float32)
+    ink_p[pad:pad+h, pad:pad+w] = ink
+    shape_p = np.zeros((H, W), np.float32)
+    shape_p[pad:pad+h, pad:pad+w] = shape
+    mask = ink_p[..., None]
+    ring = cv2.dilate((ink_p > .25).astype(np.uint8), np.ones((3, 3), np.uint8)).astype(np.float32)
+    ring = cv2.GaussianBlur(ring, (0, 0), .5)[..., None] * (1-mask)
+    ground = ground*(1-ring) + 90*ring
+    sh = shape_p[..., None]
+    ground = ground*(1-sh) + 250*sh
+    frame[y-pad:y+h+pad, x-pad:x+w+pad] = ground.round().clip(0, 255)
 
 
 def step(raw, *, texts=None, before=False, player=None):
@@ -200,7 +231,7 @@ class StillRefusedTests(unittest.TestCase):
                 self.refuse(frame, ('回合开始页', '标题'))
 
     def test_limits_are_pinned(self):
-        self.assertEqual((vine_prompt.PROMPT_FLOOR, PROMPT_POINT), (.50, (962, 972)))
+        self.assertEqual((vine_prompt.PROMPT_FLOOR, PROMPT_POINT), (.15, (962, 972)))
         for line, edge in ((BLANK, .60), (START, .70)):
             x, y = line.centre
             for seen, wanted in (((edge+.01, .16, (x, y)), True), ((edge-.01, .9, (x, y)), False),
@@ -251,6 +282,37 @@ class StillRefusedTests(unittest.TestCase):
             paste(plain, key)
         with patch.object(vine, 'lettering_confirmed', new=lambda *a: self.fail('整块得分过低时不应再核对')):
             self.refuse(plain, ('回合胜利页', '继续提示'))
+
+
+class ForeignBackgroundTests(unittest.TestCase):
+    """06 库拉蒂回合胜利页：底图换成亮色手套，整块模板只有 .25～.32（真实截图），逐字笔画和整句文字仍成立。"""
+
+    def foreign(self, kind):
+        frame = np.full((1080, 1920, 3), 25, np.uint8)
+        for key in (('goal', 'start') if kind == 'round' else ('win_banner', 'win_clue')):
+            paste(frame, key)
+        foreign_hint(frame)
+        return frame
+
+    def test_low_whole_score_is_still_confirmed_by_lettering(self):
+        for kind in ('round', 'win'):
+            frame = self.foreign(kind)
+            with self.subTest(kind):
+                self.assertGreater(score(frame, 'blank', BLANK), vine_prompt.PROMPT_FLOOR)
+                self.assertLess(score(frame, 'blank', BLANK), .50)      # 原 .50 下限下整块门槛先拒绝，进不了笔画核对
+                self.assertTrue(vine_prompt.lettering_confirmed(frame, BLANK))
+                state = step(frame)
+                self.assertEqual((state['page'], state['click']), (RESULT[kind], CONTINUE))
+                with patch.object(vine, 'lettering_confirmed', new=lambda *a: False):
+                    state = step(frame)
+                    place = '回合开始页' if kind == 'round' else '回合胜利页'
+                    self.assertEqual((state['page'], state.get('gap')), ('unknown', (place, '继续提示')))
+
+    def test_rule_popup_still_refuses(self):
+        frame = self.foreign('win')
+        paste(frame, 'rule')
+        state = step(frame)
+        self.assertEqual((state['page'], state.get('gap')), ('unknown', ('回合胜利页', '继续提示')))
 
 
 class PixelScene(Scene):
@@ -1002,7 +1064,7 @@ class ReplayPromptTests(unittest.TestCase):
             frame = min(frames, key=lambda f: abs(score(f, 'start', START)-target))
             self.assertAlmostEqual(score(frame, 'start', START), target, delta=.006)
             return frame
-        cases = [(prompt(kind, target), '继续提示', '0.50', target > .5) for kind in ('win', 'round') for target in (.49, .51)]
+        cases = [(prompt(kind, target), '继续提示', '0.15', target > .15) for kind in ('win', 'round') for target in (.49, .51)]
         cases += [(title(target), '回合开始标题', '0.70', target > .7) for target in (.69, .71)]
         rows = replay.prompt_report(((i, case[0]) for i, case in enumerate(cases)), FEATURES)['images']
         for row, (frame, name, floor, accepted) in zip(rows, cases):
@@ -1014,6 +1076,22 @@ class ReplayPromptTests(unittest.TestCase):
                 else:
                     self.assertRegex(row['说明'], f'未达标：{name}整块 0[.][0-9]+/{floor}（字样已核对，低于下限）$')
                     self.assertEqual(row['改后']['判定'], 'unknown')
+        # 下限仍起作用的情形：把继续提示下限换回 .50，.49 的帧应被拦下并在说明里写出下限。
+        old = replace(BLANK, near=.50)
+        with patch.object(vine_prompt, 'BLANK', old), patch.object(vine, 'BLANK', old):
+            rows = replay.prompt_report(((i, case[0]) for i, case in enumerate(cases)), FEATURES)['images']
+            for row, (frame, name, _, _) in zip(rows, cases):
+                if name != '继续提示':
+                    continue
+                accepted = score(frame, 'blank', BLANK) > .5
+                with self.subTest(name, floor=.50, accepted=accepted, index=row['序号']):
+                    self.assertTrue(row['证据']['继续提示字样']['成立'])
+                    self.assertEqual(step(frame)['page'] != 'unknown', accepted)
+                    if accepted:
+                        self.assertNotIn('未达标', row['说明'])
+                    else:
+                        self.assertRegex(row['说明'], r'未达标：继续提示整块 0[.][0-9]+/0.50（字样已核对，低于下限）$')
+                        self.assertEqual(row['改后']['判定'], 'unknown')
 
     def test_rule_popup_is_named(self):
         frame = page('win', .70, extra=('rule',))

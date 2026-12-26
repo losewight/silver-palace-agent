@@ -181,6 +181,7 @@ DailyUnifiedTask.run()
 - **红藤秘弈模块（`modules/` + `vine_engine/`）**：
   - 交互与识别：`vine.py`、`vine_nav.py`、`vine_roles.py`、`vine_progress.py`、`vine_recog.py`、`vine_plan.py`、`vine_rules.py`、`vine_sale.py`、`vine_shop.py`、`vine_shop_goods.py`、`vine_reward.py`、`vine_skip.py`。
   - 纯策略引擎（移植自 `silverpalace-auto`，见 `docs/silverpalace-auto.md`）：`vine_engine/{score,advise,es_play,es_value,market,planner,rollout,strategy,target_guard}.py`。
+  - 本机 MC 求解内核（移植自本地 `D:\project\redvine_auto`）：`vine_engine/{mc_models,mc_scoring,mc_solver,mc_adapter}.py`；出牌策略选项 `本机 MC 求解`（`vine_plan.MC_POLICY`），商店/出售沿用 E_s，`tests/test_vine_mc.py` 校验。
 - **希尔伯特旅馆模块（`modules/`）**：`hotel.py`（主控循环）、`hotel_entry.py`、`hotel_difficulty.py`、`hotel_roster.py`、`hotel_cards.py`、`hotel_catalog.py`、`hotel_policy.py`、`hotel_strategy.py`、`hotel_door.py`、`hotel_progress.py`、`hotel_special.py`。
 - **探索定位（只读实验，未接自动移动）**：`modules/exploration/{geo,locate,pack,replay}.py`。
 - **已下线历史代码（入口已禁用）**：`modules/riding*.py`（骑术任务已在 v0.0.34+ 移除入口）。
@@ -211,6 +212,7 @@ DailyUnifiedTask.run()
 | L1 | Agent Bridge & MCP 深度集成（已适配 9 任务 & 上游 `journal` / `windows.game_config`） | 2026-12-24~26 | `src/agent_bridge/*`, `main.py` (`--mcp`/`--mcp-port` + 无条件 `OK_DISABLE_PYAPPIFY=1`), `tests/test_agent_bridge.py`, `tests/test_platform_imports.py` | 覆盖全部 9 个 `MANUAL_TASKS`（含 `CoffeeIdleTask`/`BountyTask`/`StreetHuntTask`），待核验预检复用上游 `blocks_all_inputs`/`affects` + `for_module()`，`runner.py` 保留 `archive-pending --confirmed` | `tests.test_agent_bridge` |
 | L3→U | 前台失焦恢复（切至上游安全版 + 可选开启） | 2026-12-26 | `configs/高级.json` (`"失焦自动抢回焦点": true`) | 改用上游 `失焦自动抢回焦点`（失焦/非置顶遮挡自动拉回并 2s 新帧核对，手动键鼠/光标偏移仍停手）及实验 `_PostDevice` 后台战斗；原激进抢占补丁留存于 `backup/pre-upgrade-20261226` | `tests.test_windows_startup_binding` |
 | L5 | 旅馆飞行记录器 & 离线基准（已迁入待挂接） | 2026-12-26 | `src/daily_flow/modules/hotel_trace.py`, `tools/hotel_replay_bench.py` | 已零冲突保留，后续按需挂接到上游 `hotel_sight`/`hotel_walk` | 待挂接 |
+| L6 | **红藤「本机 MC 求解」策略 + 亮底继续提示下限 + 06 双份牌组回执** | 2026-12-26 | `src/daily_flow/vine_engine/mc_{models,scoring,solver,adapter}.py`, `src/daily_flow/modules/{vine_plan,vine_sale,vine_prompt,vine_rules,vine}.py`, `src/tasks/ActivityTask.py`, `tests/test_vine_mc.py`, `tests/test_vine_prompt.py`, `tests/test_vine_duplicate.py` | 分支 `feat/vine-mc-policy`：移植 redvine_auto 求解内核（含跳跃顺/加冕/版本倍率/五同点屏蔽），新增策略选项「本机 MC 求解」（`MC_POLICY`），商店/出售沿用 E_s；遮牌与角色 3/6 退回上游经典策略。`vine_prompt.PROMPT_FLOOR` `.50→.15`：06 库拉蒂胜利页亮色手套底图整块仅 .25～.32，原下限进不了笔画核对。`vine_rules.thrown_gone(copies=2)` + `vine.Player._deck_copies()`（仅角色 6）：06 每面 2 张，补回同牌面按新补进处理；标准牌组与角色未知时行为不变 | `tests.test_vine_mc`, `tests.test_vine_prompt`, `tests.test_vine_duplicate` |
 
 ---
 
@@ -272,6 +274,7 @@ $PY = 'D:\ok-sp\python\python.exe'
 
 | 日期 | 维护者 | 基线版本 | 变更摘要 |
 | :--- | :--- | :--- | :--- |
+| 2026-12-26 | Claude | `upstream/main` (`813e9da`) + L1/L5/D1~D3/T1/L6 | L6 实机验证 06 库拉蒂：`PROMPT_FLOOR` `.50→.15` 让亮色手套底胜利提示可确认；`thrown_gone(copies=2)`/`_deck_copies()`（仅角色 6）接受补回同牌面的新手牌，标准牌组不变。实机续局打完第 1 关 12/12（`竞秘成功` 奖励页），停在跳过奖励处（光标归位偏移安全停机），第 2/3 关未推进；`configs/vine-resume.json` 已清理，无待核验记录 |
 | 2026-12-26 | Antigravity | `upstream/main` (`813e9da`) + L1/L5/D1~D3/T1 | T1 修复 `training_targets.py` 门标 OCR 上界 `y1: 214→0` 与 `training_run.py` 副本入口门标离屏有界短步逼近（最多 `6×0.25s`），实机连刷 3 场双倍「滚石的炮火」（第 2 阶，`180` 精力）至余 `16/240` |
 | 2026-12-26 | Antigravity | `upstream/main` (`813e9da`) + L1/L5/D1~D3 | 实机全链路验收 `DailyUnifiedTask` `5/5 succeeded`（`0` pending）：D1 修复 `detective.read_promo_overlay` 双按钮「获得道具+确认」弹窗（实机点击核验按钮变灰 `228.1/225.9`）；D2 新增 `DailyUnifiedTask._ensure_home_before_daily` 启动自动退回已知子页面（实机通过旅馆/行令/协助总览/城中动向）；D3 修复 `estate_runner.py` 返回复核 `UNKNOWN` 3 次有限复读及 `plan_task.py` 非 `completed` 状态归类。已知待续查：`estate_assist` 3 行「协助报告」像素核验坐标待下次协助完成时实测 |
 | 2026-12-26 | Antigravity | `upstream/main` (`813e9da`) + L1/L5 | 在 `upgrade/upstream-main` 分支完成底座升级（保留 `backup/pre-upgrade-20261226`），迁入并适配 `src/agent_bridge/*`（9 任务 + `ActionJournal.for_module`/`blocks_all_inputs` + `windows.game_config`）、无条件 `OK_DISABLE_PYAPPIFY=1`、`--mcp`/`--mcp-port`、`hotel_trace.py` 与 `hotel_replay_bench.py`，落位 370 张上游模板 |

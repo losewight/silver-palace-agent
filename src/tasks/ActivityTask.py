@@ -152,7 +152,7 @@ class VineTask(_ActivityTask):
              vine.RETRY_OPTION, NEXT, LAST, TIMEOUT],
             descriptions={
                 CLAIMS: '按份数计，0 不领奖，每份消耗 5 点行程。',
-                POLICY_OPTION: '默认 E_s。',
+                POLICY_OPTION: '默认 E_s；本机 MC 求解沿用 E_s 的商店策略。',
                 SHOP_OPTION: '只用本局线索，不消耗行程。关闭后不买、不卖、不更换。',
                 REFRESH_OPTION: '只花本局的秘密线索，每家店最多换两次。',
                 SALE_OPTION: '出售不可撤销。',
@@ -164,8 +164,8 @@ class VineTask(_ActivityTask):
             },
             tips={
                 CLAIMS: '失败结算也会领取。大于 0 时按已核验份数重开当前关，达到即停。一次可领多份，不超过剩余次数和空闲行程。',
-                REFRESH_OPTION: '仅在线索商店开启时生效。上游经典和 E_s 在符合条件的 14 回合局每店最多花 9 枚线索更换商品。',
-                SALE_OPTION: '仅 E_s 和线索商店同时开启时生效。',
+                REFRESH_OPTION: '仅在线索商店开启时生效。上游经典、E_s 和本机 MC 求解在符合条件的 14 回合局每店最多花 9 枚线索更换商品。',
+                SALE_OPTION: '仅 E_s（或本机 MC 求解）和线索商店同时开启时生效。',
                 vine.RETRY_OPTION: '失败后最多免费重开几次；通关后重新计数。',
                 NEXT: '免费模式胜利后跳过奖励并前往下一关；付费模式由「胜利领奖后继续下一关」控制。标记末关不切关。',
                 TIMEOUT: '到时即停，不因重挑战、购物或换回合延长。已保存的值不会自动改动，旧版默认是 900 秒，'

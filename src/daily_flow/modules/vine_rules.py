@@ -63,14 +63,28 @@ def score(cards, levels=None):
                              for i in indices))*multiplier, indices
 
 
-def thrown_gone(before, chosen, after):
+def thrown_gone(before, chosen, after, copies=1):
     """提交后画面上的手牌里，所选的牌是否都已离手（#196）。按张数比较：同牌面没有选的那几张应当还在。
 
     所选牌面多一张都不算。可能是旧牌还没换完，也可能真的补来同牌面的牌，单看画面无法区分，
-    仍按原来的等待和停止处理。没有重复牌时与「所选牌面都不再出现」完全相同。"""
+    仍按原来的等待和停止处理。没有重复牌时与「所选牌面都不再出现」完全相同。
+    copies 是牌组里每种牌面的张数：标准牌组每面 1 张；06 库拉蒂「26 张月亮牌和 26 张羽毛牌」每面 2 张。
+    copies=2 时，补来同牌面的牌若不超过牌组里该牌面扣掉旧手牌后剩下的张数，按新补进处理；
+    手牌与提交前完全一样仍不算（可能还没换牌），有灰纹牌时也仍按原规则。"""
     kept = Counter(card for i, card in enumerate(before) if i not in chosen)
     now = Counter(after)
-    return all(now[before[i]] == kept[before[i]] for i in chosen)
+    if copies <= 1 or MASKED in before or MASKED in after or tuple(after) == tuple(before):
+        return all(now[before[i]] == kept[before[i]] for i in chosen)
+    if len(after) != len(before):
+        return False
+    old = Counter(before)
+    drawn = 0
+    for face in set(kept) | set(now):
+        extra = now[face] - kept[face]
+        if extra < 0 or extra > copies - old[face]:
+            return False
+        drawn += extra
+    return drawn == len(chosen)
 
 
 def _draw_keep(cards, ranks, counted, *, seen=None):

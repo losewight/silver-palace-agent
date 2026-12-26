@@ -67,10 +67,10 @@ def execute_sale(task,native,lease,journal,read,guard,*,offer,index,held,all_off
     card = held[index]
     stock_before = capacity,capacity
     def enabled():
-        from src.daily_flow.modules.vine_plan import ES_POLICY, POLICY_OPTION
+        from src.daily_flow.modules.vine_plan import ES_POLICY, MC_POLICY, POLICY_OPTION
         return (task.config.get(SALE_OPTION) is True
                 and task.config.get('使用秘密线索升级牌型') is True
-                and task.config.get(POLICY_OPTION) == ES_POLICY)
+                and task.config.get(POLICY_OPTION) in (ES_POLICY, MC_POLICY))
     def check():
         lease.assert_valid()
         guard()

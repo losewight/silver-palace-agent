@@ -238,6 +238,27 @@ class ThrownGoneTests(unittest.TestCase):
             seen[wanted] += 1
         self.assertGreater(min(seen.values()), 500)
 
+    def test_two_copy_deck_accepts_redrawn_face(self):
+        # 06 库拉蒂「26 张月亮牌和 26 张羽毛牌」每面 2 张：打出的牌面可以再补回来。
+        old = ('aY', 'kG', 'jG', 'tY', '9G', '8Y', '3G', '2G')       # 实机第 11 回合手牌
+        chosen = (1, 2, 4, 6, 7)
+        new = ('aY', 'qY', 'tY', '8Y', '8G', '4G', '3Y', '2G')      # 实机换牌后：补回一张 2G
+        self.assertTrue(thrown_gone(old, chosen, new, 2))
+        self.assertFalse(thrown_gone(old, chosen, new))             # 标准牌组仍按原规则
+        self.assertFalse(thrown_gone(old, chosen, old, 2))          # 同一手，可能还没换牌
+        # 牌组里只有 2 张：旧手牌已占两张的牌面不能再补来。
+        pair = ('kG', 'kG', 'tG', '9Y', '9G', '5G', '4G', '2G')
+        self.assertFalse(thrown_gone(pair, (0,), ('tG', '9Y', '9G', '5G', '4G', '2G', 'kG', 'kG'), 2))
+        # 有灰纹牌时仍按原规则。
+        masked = ('aY', MASKED, 'tY', '8Y', '9G', '4G', '3G', '2G')
+        self.assertFalse(thrown_gone(masked, (0,), ('aY', MASKED, 'tY', '8Y', '9G', '4G', '3Y', '2G'), 2))
+        # 留下的牌必须都在。
+        self.assertFalse(thrown_gone(old, chosen, ('aY', 'qY', 'tY', '8G', '4G', '3Y', '2G', 'kG'), 2))
+        # 打出的牌面只剩两张牌组里本来就没有的份数：旧手牌有一对同牌面时不可能再补来。
+        twin = ('kG', 'kG', 'tG', '9Y', '9G', '5G', '4G', '2G')
+        self.assertTrue(thrown_gone(twin, (0, 2), ('kG', 'qY', 'tG', '9Y', '9G', '5G', '4G', '2G'), 2))
+        self.assertFalse(thrown_gone(twin, (0,), ('tG', '9Y', '9G', '5G', '4G', '2G', 'kG', 'kG'), 2))
+
 
 def reference(cards):
     """逐条按牌型定义计算，不与实现共用代码。返回 (牌型, 分数)。"""
@@ -597,6 +618,51 @@ class LoopTests(unittest.TestCase):
         self.assertEqual((t.submits(), t.receipts), ([PLAY_KEY], 0))
         self.assertIn('画面未恢复', result)
         self.assertLess(t.clock.now-t.submitted_at, 30.5)
+
+    def test_sixth_role_accepts_a_redrawn_face_as_receipt(self):
+        # 06 库拉蒂：打出 5 张后补回一张 2G，仍能确认出牌回执并接着打（实机第 11 回合手牌与换牌）。
+        old = ('aY', 'kG', 'jG', 'tY', '9G', '8Y', '3G', '2G')
+        new = ('aY', 'qY', 'tY', '8Y', '8G', '4G', '3Y', '2G')
+
+        class Sixth(DuplicateTable):
+            def make_player(self):
+                player = super().make_player()
+                player.strategy.role = 6
+                return player
+        t = Sixth([old, new], {old: play(1, 2, 4, 6, 7), new: play(0)}, max_inputs=7)
+        self.assertIn('确认提示', t.run())
+        self.assertEqual(t.receipts, 1)
+        self.assertEqual(t.inputs[-1], select(0))
+
+    def test_sixth_role_old_hand_is_not_a_receipt(self):
+        # 提交后旧手牌还停在牌桌上（次数和分数已变、牌没换）时不能当回执；新牌补回后才确认。
+        old = ('aY', 'kG', 'jG', 'tY', '9G', '8Y', '3G', '2G')
+        new = ('aY', 'qY', 'tY', '8Y', '8G', '4G', '3Y', '2G')
+        seen = []
+
+        class Sixth(DuplicateTable):
+            def make_player(self):
+                player = super().make_player()
+                player.strategy.role = 6
+                return player
+
+        def old_first(t):
+            if t.deals == 1 and t.hand_frame is not None and t.hand_frame <= 12:
+                seen.append(t.receipts)
+                return scene(table(old, (), t.plays, t.discards), old, score=f'我方{t.score}对方{t.target}')
+        t = Sixth([old, new], {old: play(1, 2, 4, 6, 7), new: play(0)}, max_inputs=7, fault=old_first)
+        self.assertIn('确认提示', t.run())
+        self.assertEqual(set(seen), {0})
+        self.assertEqual(t.receipts, 1)
+
+    def test_redrawn_face_without_sixth_role_still_stops(self):
+        # 没确认 06 库拉蒂时同一手仍按标准牌组：补回同牌面无法与还没换牌区分，到期停止。
+        old = ('aY', 'kG', 'jG', 'tY', '9G', '8Y', '3G', '2G')
+        new = ('aY', 'qY', 'tY', '8Y', '8G', '4G', '3Y', '2G')
+        t = DuplicateTable([old, new], {old: play(1, 2, 4, 6, 7), new: play(0)}, max_inputs=8)
+        result = t.run()
+        self.assertEqual((t.submits(), t.receipts), ([PLAY_KEY], 0))
+        self.assertIn('画面未恢复', result)
 
     def test_user_raising_the_other_duplicate_is_not_submitted(self):
         # 选好第一张后，玩家改抬了另一张同牌面的牌：按牌位发现不一致，先纠正或停止，不会按「牌面相同」提交。

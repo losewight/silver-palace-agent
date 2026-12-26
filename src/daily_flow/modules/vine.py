@@ -517,6 +517,13 @@ class Player:
             if page in ('shop', 'round'):
                 self.new_round()
 
+    def _deck_copies(self):
+        """牌组里每种牌面的张数：06 库拉蒂「26 张月亮牌和 26 张羽毛牌」每面 2 张，其余按标准 1 张。
+
+        只在角色已确认是库拉蒂时按 2 张处理；重复牌的来源未知，不凭手牌有重复就推测多出的牌（#196）。"""
+        role = self.strategy.role or (self.chapter[0] if self.chapter else None)
+        return 2 if role == 6 else 1
+
     def _dealt(self, cards, raised, discards, plays, scores, frame=None):
         old = self._submitted
         if not old:
@@ -524,7 +531,7 @@ class Player:
         playing = old['action'] == 'play'
         if (raised or plays != old['plays'] - int(playing)
                 or discards != old['discards'] - int(not playing)
-                or not thrown_gone(old['cards'], old['choice'], cards)
+                or not thrown_gone(old['cards'], old['choice'], cards, self._deck_copies())
                 or (old['scores'] and (not scores or scores[1] != old['scores'][1]
                     or (scores[0] <= old['scores'][0] if playing else scores[0] != old['scores'][0])))):
             self._receipt = self._receipt_frame = None

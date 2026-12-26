@@ -6,15 +6,16 @@ Copyright (c) 2026 Gloaming02 · MIT · licenses/silverpalace-auto-MIT.txt
 from collections import Counter
 import re
 
-from src.daily_flow.modules.vine_rules import HAND_COUNTS, MASKED, RANKS, _draw_keep, _remainder, choose
-from src.daily_flow.vine_engine import advise, es_play, es_value, market, planner, rollout, strategy
+from src.daily_flow.modules.vine_rules import HAND_COUNTS, MASKED, RANKS, _draw_keep, _remainder, choose, score
+from src.daily_flow.vine_engine import advise, es_play, es_value, market, mc_adapter, planner, rollout, strategy
 
 SUIT = {'Y': 'M', 'R': 'R', 'B': 'S', 'G': 'F'}
 POLICY_OPTION = '红藤出牌策略'
 LOCAL_POLICY = '原版'
 CLASSIC_POLICY = '上游经典'
 ES_POLICY = '上游新策略 E_s'
-POLICIES = (CLASSIC_POLICY, ES_POLICY, LOCAL_POLICY)
+MC_POLICY = '本机 MC 求解'
+POLICIES = (CLASSIC_POLICY, ES_POLICY, LOCAL_POLICY, MC_POLICY)
 
 
 
@@ -117,10 +118,25 @@ class Strategy:
         # 在实机证明平分也能赢之前，沿用本地严格大于目标的规则。
         # 已成的五张同色不拿去赌下一次抽牌；仍可兑现有已核实加成的
         # 更高分牌型。只用完整识别的可见牌，灰纹牌不参与。
+        if self.policy == MC_POLICY and len(known) == len(cards) and self.role not in (3, 6):
+            # 本机 MC 求解：只吃完整识别的可见牌，按已核实知情者和牌型等级估分。
+            plan = mc_adapter.choose(list(map(convert, known)), discards, plays, needed,
+                                     self.knowers, levels, self.seen)
+            action, indices = plan['action'], [slot + 1 for slot in plan['slots']]
+            if action == 'play':
+                # 牌型名沿用 ok-sp 的牌型表；无知情者与升级时估分也用同一张表，保证与其余策略及记录一致。
+                kind, base_points, _ = score([known[slot] for slot in plan['slots']], levels or None)
+                points = int(round(plan['estimate'])) if (self.knowers or levels) else base_points
+            else:
+                kind, points = plan['hand'], int(round(plan['estimate']))
+            self.decision_trace = dict(path='local_mc', **plan['trace'])
+            check_action(action, indices, len(known), discards)
+            selected = tuple(sorted(visible[i - 1] for i in indices))
+            return action, selected, kind, points
         if self.policy == ES_POLICY and len(known) == len(cards) and self.role not in (3, 6):
             path = 'upstream_es'
             action, indices, best = es_play.choose(list(map(convert, known)), st, needed + 1)
-        elif self.policy in (CLASSIC_POLICY, ES_POLICY):
+        elif self.policy in (CLASSIC_POLICY, ES_POLICY, MC_POLICY):
             path = 'upstream_classic'
             hand = list(map(convert, known))
             action, indices, best = (rollout.last_stand(hand, st, needed + 1)
@@ -183,7 +199,7 @@ class Strategy:
     def shop_round(self):
         """中途接手后重挑战可能没有角色记录，只能用已见过的手牌和次数判断购物条件。"""
         resumed = self.role is None and self.round_shape == (8, 4, 3)
-        if (self.role == 1 or resumed) and self.policy in (CLASSIC_POLICY, ES_POLICY):
+        if (self.role == 1 or resumed) and self.policy in (CLASSIC_POLICY, ES_POLICY, MC_POLICY):
             match = re.fullmatch(r'([1-9]|1[0-3])/14', self.round or '')
             if match:
                 return int(match[1])
@@ -222,7 +238,7 @@ class Strategy:
 
     def sell_pair(self, offers):
         rnd = self.shop_round()
-        if self.policy != ES_POLICY or self.role != 1 or not rnd or not self.round_shape:
+        if self.policy not in (ES_POLICY, MC_POLICY) or self.role != 1 or not rnd or not self.round_shape:
             return None
         held = self.knowers
         white = [o for o in offers if o.category == 'white' and o.owned == o.capacity == len(held)
@@ -250,7 +266,7 @@ class Strategy:
         if rnd and rnd < 13:
             # 反复进店时，先把成对和同族升起来。最后一店再用余钱补其他牌型。
             offers = [o for o in offers if o.category != 'upgrade' or o.kind in ('成对', '同族')]
-        if self.policy == ES_POLICY:
+        if self.policy in (ES_POLICY, MC_POLICY):
             chosen, active = self._enhanced_shop(offers)
             if active:
                 return chosen

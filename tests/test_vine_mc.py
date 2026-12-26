@@ -1,0 +1,291 @@
+"""本机 MC 求解策略（红藤策略内核移植）。
+
+覆盖：计分向量（取自 redvine_auto 的离线校验）、与 ok-sp 已核实计分的对照、
+ok-sp 知情者/牌型等级/已见牌到内核状态的换算、快速位掩码估分与精确计分一致、
+以及作为 `红藤出牌策略` 第四项接入 Strategy 后的动作、回退与商店分支。
+"""
+import random
+import unittest
+from itertools import combinations
+from unittest.mock import patch
+
+from src.daily_flow.modules import vine_plan, vine_rules as rules
+from src.daily_flow.modules.vine_plan import (
+    CLASSIC_POLICY, ES_POLICY, LOCAL_POLICY, MC_POLICY, POLICIES, Strategy, convert,
+)
+from src.daily_flow.modules.vine_shop import Offer
+from src.daily_flow.vine_engine import advise, es_value, market, mc_adapter
+from src.daily_flow.vine_engine.mc_models import Card, ModifierState
+from src.daily_flow.vine_engine.mc_scoring import ITEM_TO_RULE, classify_hand, score_hand
+from src.daily_flow.vine_engine.mc_solver import _FastHandScorer, _card_to_cid, best_play, decide_move
+
+RANKS = ('2', '3', '4', '5', '6', '7', '8', '9', '10', 'J', 'Q', 'K', 'A')
+DECK = [r + s for r in RANKS for s in 'RSFM']
+REVERSE = {'同花顺': '族中秘闻', '四条': '四家族', '三条': '三方'}
+SPECIAL_IDS = {'穷途之冠': 'qiongtu', '同盟': 'alliance', '辐射': 'radiate', '苦修': 'kuxiu'}
+
+
+def cards_of(*text):
+    return [Card(t[:-1], t[-1]) for t in text]
+
+
+def ok_knower(name, **extra):
+    return dict(id=SPECIAL_IDS.get(name, 'named'), name=name, **extra)
+
+
+def to_convert(card):
+    return ('T' if card.rank == '10' else card.rank) + card.suit
+
+
+class VineMcScoringTests(unittest.TestCase):
+    def test_base_table_matches_ok_sp_values(self):
+        for name, (blue, red) in rules.VALUES.items():
+            rv = mc_adapter.HAND_ALIASES.get(name, name)
+            self.assertEqual(mc_adapter.BASE[rv], (blue, red), name)
+        self.assertEqual({mc_adapter.HAND_ALIASES.get(n, n) for n in rules.VALUES}, set(mc_adapter.BASE))
+
+    def test_ported_vectors_legacy_rules(self):
+        # 取自 redvine_auto/replay_verify.py 的规则断言（只给 owned_rules，走无槽位分支）。
+        m = ModifierState(owned_rules={'shun_yu_cong': 1, 'liu_tang_crown': 1})
+        self.assertEqual(score_hand(cards_of('10R', '9S', '8F', '7M', '6R'), m).score, 80 * 24)
+        self.assertEqual(score_hand(cards_of('AR', 'AS'), ModifierState(owned_rules={'qi_qiao_crown': 1})).score, 228)
+        self.assertEqual(score_hand(cards_of('10R', '10S'), ModifierState(owned_rules={'ou_he_crown': 1})).score, 500)
+        m_bh = ModifierState(owned_rules={'bao_he_ji': 1, 'er_jin_crown': 1})
+        self.assertEqual(score_hand(cards_of('10R', '9S', '8F', '7M', '6R'), m_bh).cred_total, 8.0)
+        self.assertEqual(score_hand(cards_of('10R', '10S'), m_bh).cred_total, 17.0)
+        m_tc = ModifierState(tacit_crown=True)
+        self.assertEqual(score_hand(cards_of('10R', '10S', '4F', '4M'), m_tc).score, (40 + 60 + 28) * 2)
+        self.assertEqual(score_hand(cards_of('10R', '10S'), m_tc).score, 100)
+        m_face = ModifierState(owned_rules={'shou_xiu': 1, 'an_ke': 1})
+        ev_face = score_hand(cards_of('KR', 'KS'), m_face)
+        self.assertEqual((ev_face.rumor_total, ev_face.cred_total), (30 + 20 + 20, 2.0 + 24.0))
+
+    def test_ported_vectors_flags_and_slots(self):
+        # 取自 redvine_auto/verify_offline.py 的牌型与加成向量。
+        cases = [
+            (cards_of('10M', '10S'), ModifierState(), 100),
+            (cards_of('2R', '2S'), ModifierState(), 68),
+            (cards_of('QM', 'QF', '4M', '4F'), ModifierState(bloodline_crown=True, twin_crown=True), 236),
+            (cards_of('AM', 'KM', 'JM', '5M', '3M'), ModifierState(bloodline_crown=True), 894),
+            (cards_of('KR', 'KS'), ModifierState(twin_crown=True), 200),
+            (cards_of('7R', '7S', '7F'), ModifierState(twin_crown=True, global_euphoria=True), 499),
+            (cards_of('AM', 'KM', 'JM', '9M', '7M'),
+             ModifierState(bloodline_crown=True, twin_crown=True, global_euphoria=True), 1413),
+            (cards_of('JM', '10R', '9S', '8S', '7F'), ModifierState(), (40 + 44) * 4),
+            (cards_of('JM', '10R', '9S', '8S', '7F'),
+             ModifierState(mutual_exclusion=True, extra_cred_flat=10), (40 + 60 + 44) * 14),
+        ]
+        for cards, mods, expected in cases:
+            with self.subTest(cards=[str(c) for c in cards]):
+                self.assertEqual(score_hand(cards, mods).score, expected)
+        m = ModifierState(twin_crown=True)
+        m.upgrade('成对', 15, 2)
+        self.assertEqual(score_hand(cards_of('10M', '10R'), m).score, 460)
+
+    def test_adapter_maps_ok_sp_only_knowers(self):
+        # 苦修：按当前倍率乘可信度。
+        mods = mc_adapter.build_modifiers([ok_knower('苦修', mult=1.3)], {}, 0)
+        ev = score_hand(cards_of('10R', '10S'), mods, discards_left=0, plays_left=2)
+        self.assertEqual(ev.score, int((30 + 20) * (2 * 1.3) + 1e-9))
+        # 节俭：每点剩余弃牌 +25 传闻。
+        mods = mc_adapter.build_modifiers([ok_knower('节俭')], {}, 3)
+        self.assertEqual(score_hand(cards_of('10R', '10S'), mods, discards_left=3).rumor_total, 30 + 20 + 75)
+        # 跳跃：五张不同点数、相邻最多隔一档按连环计。
+        cards = cards_of('3R', '5S', '6F', '8M', '9R')
+        self.assertEqual(classify_hand(cards, jump=False)[0], '散证')
+        mods = mc_adapter.build_modifiers([ok_knower('跳跃')], {}, 0)
+        self.assertTrue(mods.jump)
+        self.assertEqual(score_hand(cards, mods).hand_name, '连环')
+        # 双射之冠/饱和集：ok-sp 把累计成长记在 red，换算到内核规则栈，不重复计入附加数值。
+        mods = mc_adapter.build_modifiers([ok_knower('双射之冠', red=16), ok_knower('饱和集', red=8)], {}, 0)
+        self.assertEqual(mods.rule_stacks, {'shuang_she_crown': 16, 'bao_he_ji': 8})
+        ev = score_hand(cards_of('10R', '10S'), mods)
+        self.assertEqual(ev.cred_total, 2.0 + 16 + 8 + 8)
+        # 槽位标记：血亲/孪生/默契/承继/互斥/同谋。
+        names = ['血亲之冠', '孪生之冠', '默契之冠', '承继之冠', '互斥集', '同谋']
+        mods = mc_adapter.build_modifiers([ok_knower(n) for n in names], {}, 0)
+        for flag in ('bloodline_crown', 'twin_crown', 'tacit_crown', 'inherit_crown',
+                     'mutual_exclusion', 'conspirator'):
+            self.assertTrue(getattr(mods, flag), flag)
+        self.assertEqual(mods.insider_count, len(names))
+        # 附加数值（恐惧/狡猾/愉悦）落在槽位上。
+        mods = mc_adapter.build_modifiers([ok_knower('加冕', blue=50, red=10, joy=1.5)], {}, 0)
+        slot = mods.insider_slots[0]
+        self.assertEqual((slot['edition_rumor'], slot['edition_cred'], slot['edition_euphoria']), (50, 10.0, True))
+
+    def test_scores_match_ok_sp_verified_scoring(self):
+        # 与 ok-sp 已核实的 advise.evaluate 对照（双方都建模的规则）。加冕在两边乘法位置不同，单独测。
+        pool = [n for n in market.WEIGHTS if n != '加冕']
+        rng = random.Random(20261226)
+        checked = 0
+        for _ in range(220):
+            k = rng.randint(1, 5)
+            picked = rng.sample(DECK, k)
+            ranks = {c[:-1] for c in picked}
+            if (k == 5 and len(ranks) == 1) or ranks == {'A', '2', '3', '4', '5'}:
+                continue
+            cards = [Card(c[:-1], c[-1]) for c in picked]
+            names = rng.sample(pool, rng.randint(0, 4))
+            knowers = []
+            for n in names:
+                rec = ok_knower(n)
+                if rng.random() < .3:
+                    rec['blue'] = 50
+                if rng.random() < .3:
+                    rec['red'] = rec.get('red', 0) + 10
+                if rng.random() < .3:
+                    rec['joy'] = 1.5
+                if n == '双射之冠':
+                    rec['red'] = 8 * rng.randint(0, 4)
+                if n == '饱和集':
+                    rec['red'] = 4 * rng.randint(0, 4)
+                if n == '苦修':
+                    rec['mult'] = round(1 + .3 * rng.randint(0, 3), 2)
+                knowers.append(rec)
+            levels = {hn: (rng.randint(10, 200), rng.randint(1, 30))
+                      for hn in rng.sample(list(rules.VALUES), rng.randint(0, 3))}
+            discards, plays = rng.randint(0, 4), rng.randint(1, 4)
+            mods = mc_adapter.build_modifiers(knowers, levels, discards)
+            ev = score_hand(cards, mods, discards_left=discards, plays_left=plays)
+            st = dict(levels=levels, knowers=knowers, enhanced=True, last_play=plays == 1)
+            ref = advise.evaluate([to_convert(c) for c in cards], st, discards=discards)
+            name = REVERSE.get(ev.hand_name, ev.hand_name)
+            if name in ('同族', '族中秘闻') and '孪生之冠' in names:
+                # ok-sp 在 enhanced 下对含对子的同族也给孪生之冠 +50；内核按原项目只认成对类型。
+                if len({c.rank for c in ev.scoring_cards}) < len(ev.scoring_cards):
+                    continue
+            checked += 1
+            with self.subTest(cards=picked, knowers=names, levels=levels, discards=discards, plays=plays):
+                self.assertEqual(name, ref['牌型'])
+                # 截断取整处内核带 +1e-9 防浮点误差，允许差 1 分。
+                self.assertLessEqual(abs(ev.score - ref['分数']), 1)
+        self.assertGreater(checked, 150)
+
+    def test_jia_mian_alone_matches_ok_sp(self):
+        rng = random.Random(11)
+        for _ in range(40):
+            cards = [Card('K', rng.choice('RSFM')), Card('Q', rng.choice('RSFM'))]
+            if rng.random() < .5:
+                cards.append(Card('K', rng.choice('RSFM')))
+            knowers = [ok_knower('加冕')]
+            if rng.random() < .5:
+                knowers.append(ok_knower('首秀'))
+            if rng.random() < .5:
+                knowers.append(ok_knower('储君之冠'))
+            # 加冕与逐张加可信度的规则同时存在时，两边乘法位置不同：只比较纯加冕或首秀前的顺序无关组合。
+            if len(knowers) > 1:
+                continue
+            mods = mc_adapter.build_modifiers(knowers, {}, 0)
+            ev = score_hand(cards, mods, discards_left=0, plays_left=2)
+            ref = advise.evaluate([to_convert(c) for c in cards],
+                                  dict(levels={}, knowers=knowers, enhanced=True, last_play=False), discards=0)
+            self.assertLessEqual(abs(ev.score - ref['分数']), 1)
+
+    def test_fast_scorer_matches_exact_scoring(self):
+        rng = random.Random(7)
+        pool = list(market.WEIGHTS)
+        for _ in range(40):
+            hand = rng.sample(DECK, rng.randint(5, 10))
+            cards = [Card(c[:-1], c[-1], slot=i) for i, c in enumerate(hand)]
+            knowers = []
+            for n in rng.sample(pool, rng.randint(0, 5)):
+                rec = ok_knower(n)
+                if n == '双射之冠':
+                    rec['red'] = 8 * rng.randint(0, 4)
+                if n == '饱和集':
+                    rec['red'] = 4 * rng.randint(0, 4)
+                if n == '苦修':
+                    rec['mult'] = round(1 + .3 * rng.randint(0, 3), 2)
+                knowers.append(rec)
+            discards, plays = rng.randint(0, 4), rng.randint(1, 4)
+            mods = mc_adapter.build_modifiers(knowers, {}, discards)
+            fast = _FastHandScorer(mods, discards_left=discards, plays_left=plays).best_score(
+                [_card_to_cid(c) for c in cards])
+            best = 0
+            for size in range(1, min(5, len(cards)) + 1):
+                for combo in combinations(cards, size):
+                    if size == 5 and len({c.rank for c in combo}) == 1:
+                        continue
+                    best = max(best, score_hand(list(combo), mods, discards_left=discards, plays_left=plays).score)
+            self.assertEqual(fast, best, (hand, [k['name'] for k in knowers], discards, plays))
+
+    def test_five_of_a_rank_is_never_played(self):
+        hand = [Card(r, s, slot=i) for i, (r, s) in enumerate(
+            [('K', 'F'), ('K', 'F'), ('K', 'R'), ('K', 'S'), ('K', 'M'),
+             ('5', 'F'), ('4', 'F'), ('2', 'F')])]
+        _, ev = best_play(hand, ModifierState(), 9000, discards_left=1, plays_left=1)
+        self.assertFalse(len(ev.scoring_cards) == 5 and len({c.rank for c in ev.scoring_cards}) == 1)
+        plan = decide_move(hand, ModifierState(), 0, 9000, 1, 1)
+        self.assertFalse(plan.action == 'play' and len(plan.slots) == 5
+                         and len({hand[s].rank for s in plan.slots}) == 1)
+
+
+class VineMcPolicyTests(unittest.TestCase):
+    CARDS = tuple('kG kG tG 9Y 9G 5G 4G 2G'.split())
+
+    def test_mc_is_fourth_policy_and_decides_with_mc(self):
+        self.assertIn(MC_POLICY, POLICIES)
+        self.assertEqual(POLICIES[:3], (CLASSIC_POLICY, ES_POLICY, LOCAL_POLICY))
+        s = Strategy()
+        s.policy, s.role, s.round, s.target = MC_POLICY, 1, '3/12', 8000
+        first = s.decide(self.CARDS, 4, 4, 8000, {})
+        self.assertEqual(s.decision_trace['path'], 'local_mc')
+        action, chosen, kind, points = first
+        self.assertIn(action, ('play', 'discard'))
+        self.assertTrue(1 <= len(chosen) <= 5 and len(set(chosen)) == len(chosen))
+        self.assertTrue(all(self.CARDS[i] != rules.MASKED for i in chosen))
+        if action == 'play':
+            self.assertEqual((kind, points), rules.score([self.CARDS[i] for i in chosen])[:2])
+        # 同一局面结果固定。
+        again = s.decide(self.CARDS, 4, 4, 8000, {})
+        self.assertEqual(first, again)
+
+    def test_mc_falls_back_like_es_for_masked_cards_and_special_roles(self):
+        s = Strategy()
+        s.policy, s.role, s.target = MC_POLICY, 1, 8000
+        masked = ('??',) + self.CARDS[1:]
+        s.decide(masked, 4, 4, 8000, {})
+        self.assertEqual(s.decision_trace['path'], 'upstream_classic')
+        s.role = 6
+        s.decide(self.CARDS, 4, 4, 8000, {})
+        self.assertEqual(s.decision_trace['path'], 'upstream_classic')
+        s.decide(self.CARDS, 4, 4, None, {})
+        self.assertEqual(s.decision_trace['path'], 'legacy_no_score')
+
+    def test_mc_trace_reports_play_estimate_and_scoring_cards(self):
+        s = Strategy()
+        s.policy, s.role, s.round, s.target = MC_POLICY, 1, '3/12', 500
+        s.knowers = [ok_knower('加冕')]
+        action, chosen, kind, points = s.decide(self.CARDS, 0, 1, 500, {})
+        trace = s.decision_trace
+        self.assertEqual(trace['path'], 'local_mc')
+        if action == 'play':
+            self.assertEqual(trace['estimate_kind'], 'played_combo')
+            self.assertEqual(trace['estimate'], points)
+            self.assertTrue(set(trace['scoring_cards']) <= {convert(self.CARDS[i]) for i in chosen})
+        self.assertEqual(trace['scoring_mode'], 'enhanced')
+
+    def test_mc_shop_uses_es_paths(self):
+        s = Strategy()
+        s.policy, s.role, s.round, s.round_shape = MC_POLICY, 1, '2/14', (8, 3, 3)
+        self.assertEqual(s.shop_round(), 2)
+        offer = Offer('苦修', (0, 0), 24, (0, 0), (894, 475), price=5, category='white', name='苦修',
+                      owned=0, description='按剩余弃牌次数增加可信度', capacity=6)
+        with patch.object(es_value.ValueShop, 'choose', return_value=('buy', 0, None)):
+            self.assertEqual(s.prefer([offer]), offer)
+        with patch.object(es_value.ValueShop, 'choose', return_value=('swap', 0, 0)):
+            self.assertIsNone(s.prefer([offer]))
+        # 出售换卡与 E_s 一样只在 role 1 生效。
+        self.assertIsNone(s.sell_pair([offer]))
+        s.role = 2
+        self.assertIsNone(s.shop_round())
+
+    def test_mc_knower_table_covers_ok_sp_shop_names(self):
+        missing = [n for n in market.WEIGHTS if n not in ITEM_TO_RULE
+                   and n not in mc_adapter.LOCAL_RULES and n not in mc_adapter.CROWN_FLAGS
+                   and n not in mc_adapter.GROWTH_STACKS]
+        self.assertEqual(missing, [])
+
+
+if __name__ == '__main__':
+    unittest.main()
