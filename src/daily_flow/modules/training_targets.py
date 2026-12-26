@@ -63,6 +63,7 @@ def recognize(frame, task, hit, target, *, bright_key=None):
                 hit('training_'+key,641,221,1055,473,.76)
                 for key in ('gate','gate_med','gate_mid','gate_walk','gate_near','portal1','portal2')):
             return Scene('gate_walk')
-        if words((641,214,1056,464)) == (target, category(target)):
+        # 高门/钟表门传送落地后及步行逼近期间，门标会上移至顶部 y=60~250px（如滚石的炮火），上扩至 0px。
+        if words((641,0,1056,464)) == (target, category(target)):
             return Scene('gate_walk')
     return Scene()

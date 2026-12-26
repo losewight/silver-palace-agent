@@ -1099,6 +1099,21 @@ def execute(task, native, lease, journal, sample, guard, *, target=EXERCISE, rec
                     continue
                 if fresh.page not in routes and fresh.page not in ('unknown','world'):
                     raise RuntimeError('接近目标时页面变化，停止移动')
+                if not reward and walk == 'gate_walk' and moves >= 1 and fresh.page in ('unknown', 'world'):
+                    # 高门/钟表门走近后门标会滑出顶边 y<0，距 F 提示仅差半步；仅在已确认门标前进后补短脉冲 W。
+                    for _ in range(6):
+                        if moves >= 18:
+                            break
+                        native.activity_keys(('w',), .25, check)
+                        moves += 1
+                        task.sleep(.1)
+                        probe = sample(reward)
+                        if probe.page in (prompt, walk):
+                            view = probe
+                            break
+                    else:
+                        view = wait({prompt} if fresh.page == prompt else routes, 3)
+                    continue
                 view = wait({prompt} if fresh.page == prompt else routes, 3)
                 continue
             if reward and search.spent >= SECONDS_CAP:
