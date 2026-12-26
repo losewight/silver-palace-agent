@@ -105,6 +105,10 @@ def read_pc(frame, task, features, mode):
         title = hit('mail_got', 874, 182, 1046, 284, threshold=.83)
     hint = hit('close_text', 814, 932, 1106, 1030, threshold=.81)
     if title or hint:
+        if mode == 'detective' and title and not hint:
+            promo = detective.read_promo_overlay(frame, task)
+            if promo is not None:
+                return promo
         return Snapshot(OVERLAY, (Target(CLOSE, (960, 910)),)) if title and hint else Snapshot()
 
     menu = hit('menu_anchor', 250, 255, 475, 355, threshold=.84)

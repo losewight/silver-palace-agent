@@ -14,6 +14,12 @@ from src.daily_flow.orchestrator import DailyOrchestrator
 from src.daily_flow.report import DailyReport
 
 try:
+    from ok.task.exceptions import FinishedException, TaskDisabledException
+    from src.tasks.DailyUnifiedTask import DailyUnifiedTask
+except Exception:  # 需要 OK 运行库和 Qt，Linux 跳过
+    FinishedException = TaskDisabledException = DailyUnifiedTask = None
+
+try:
     from src.daily_flow.modules import training_options
 except ModuleNotFoundError as error:
     if error.name != 'numpy':
@@ -693,6 +699,64 @@ class DailyFlowTests(unittest.TestCase):
         self.assertEqual(data['modules'][0]['status'], 'completed')
         self.assertEqual(data['returned_home'], True)
         self.assertNotIn('frame', data)
+
+
+@unittest.skipUnless(DailyUnifiedTask is not None, '需要 OK 运行库')
+class DailyUnifiedTaskGuardTests(unittest.TestCase):
+    def task_without_init(self):
+        task = object.__new__(DailyUnifiedTask)
+        task.info_set = Mock()
+        task.log_warning = Mock()
+        return task
+
+    def test_leave_known_page_reraises_framework_stops(self):
+        for exc_type in (FinishedException, TaskDisabledException):
+            with self.subTest(stage='next_frame', exc=exc_type.__name__):
+                task = self.task_without_init()
+                task.next_frame = Mock(side_effect=exc_type())
+                with self.assertRaises(exc_type):
+                    task._leave_known_page(None, None, None)
+            with self.subTest(stage='place', exc=exc_type.__name__):
+                from src.daily_flow.modules import go_home
+                task = self.task_without_init()
+                task.next_frame = lambda: SimpleNamespace(shape=(1080, 1920, 3))
+                runner = SimpleNamespace(place=Mock(side_effect=exc_type()), run=Mock())
+                with patch.object(go_home, 'HomeRun', return_value=runner):
+                    with self.assertRaises(exc_type):
+                        task._leave_known_page(None, None, None)
+
+    def test_ensure_home_reraises_latched_hard_stop_and_cleans_monitor(self):
+        from src.daily_flow.window_retry import INTERRUPTIONS
+        INTERRUPTIONS.clear()
+        self.addCleanup(INTERRUPTIONS.clear)
+        native = SimpleNamespace(hwnd_window=SimpleNamespace(visible_monitors=[]))
+        native.hwnd_window.visible_monitors.append(native)
+        task = self.task_without_init()
+        task.main_page = None
+        task._executor = SimpleNamespace(interaction=SimpleNamespace(foreground_input=lambda: native))
+        task._leave_known_page = Mock(side_effect=RuntimeError('检测到手动按键'))
+        INTERRUPTIONS.hard_stop = '检测到手动按键'
+        journal = SimpleNamespace(has_pending=lambda: False)
+        with patch('src.daily_flow.window_lease.acquire_window_lease', return_value=nullcontext(object())):
+            with self.assertRaisesRegex(RuntimeError, '检测到手动按键'):
+                task._ensure_home_before_daily(journal)
+        self.assertEqual(native.hwnd_window.visible_monitors, [])
+
+    def test_ensure_home_swallows_generic_error_and_cleans_monitor(self):
+        from src.daily_flow.window_retry import INTERRUPTIONS
+        INTERRUPTIONS.clear()
+        self.addCleanup(INTERRUPTIONS.clear)
+        native = SimpleNamespace(hwnd_window=SimpleNamespace(visible_monitors=[]))
+        native.hwnd_window.visible_monitors.append(native)
+        task = self.task_without_init()
+        task.main_page = None
+        task._executor = SimpleNamespace(interaction=SimpleNamespace(foreground_input=lambda: native))
+        task._leave_known_page = Mock(side_effect=RuntimeError('窗口失焦'))
+        journal = SimpleNamespace(has_pending=lambda: False)
+        with patch('src.daily_flow.window_lease.acquire_window_lease', return_value=nullcontext(object())):
+            task._ensure_home_before_daily(journal)
+        task.log_warning.assert_called_once()
+        self.assertEqual(native.hwnd_window.visible_monitors, [])
 
 
 if __name__ == '__main__':

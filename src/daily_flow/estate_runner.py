@@ -109,9 +109,12 @@ def run_estate_cycle(task: Any, flow: Any, driver: Any, next_image: Callable[[],
                                     if monotonic() > flow.deadline:
                                         break
                                     task.sleep(.15)
+                                    check_task_runtime(task)
                                     current, fresh, _ = next_image()
                                     if callable(checked):
                                         checked(current, monotonic())
+                                    if monotonic() > flow.deadline:
+                                        raise RuntimeError('点击前复读超时（超过本步时限），本次未发送。')
                                     if current.page != UNKNOWN:
                                         break
                             if current.page != view.page:

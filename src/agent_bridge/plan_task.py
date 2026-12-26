@@ -97,10 +97,22 @@ def _classify_non_exception_status(
     parsed_daily: list[dict[str, Any]],
 ) -> str:
     """Distinguish true success from partial/skipped outcomes that returned without raising."""
-    if canonical == 'DailyUnifiedTask' and parsed_daily:
-        overall = (parsed_daily[-1].get('report') or {}).get('overall_status')
-        if overall and overall != 'completed':
-            return 'partial' if overall == 'partial' else 'failed'
+    if canonical == 'DailyUnifiedTask':
+        if parsed_daily:
+            overall = (parsed_daily[-1].get('report') or {}).get('overall_status')
+            if overall == 'completed':
+                return 'succeeded'
+            if overall == 'partial':
+                return 'partial'
+            if overall == 'no_work':
+                return 'skipped'
+            return 'failed'
+        cues = (str(info_snapshot.get('结论') or ''), str(info_snapshot.get('任务结果') or ''))
+        if any('完成' in cue and not any(bad in cue for bad in ('部分完成', '未完成', '有模块失败',
+                                                                '结果待核验', '未授权', '总超时'))
+               for cue in cues):
+            return 'succeeded'
+        return 'partial'
     if canonical == 'TrainingTask':
         if info_snapshot.get('本轮核对场数') == '未开始':
             return 'skipped'

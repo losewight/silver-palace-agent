@@ -955,3 +955,122 @@ class TrainingRunTest(unittest.TestCase):
         plan = tr.estimate({tr.ALLOW: False, tr.RATE: tr.DOUBLE})
         self.assertIn('未授权', plan.reason)
         self.assertNotIn('最多', plan.text())
+
+    def gate_walk_native(self):
+        state = {'w': 0, 'f': False, 'probe_pending': False, 'phase': 'walking', 'confirm_left': 0}
+        calls = []
+        try:
+            from src.estate_live import LiveInput
+        except ModuleNotFoundError:
+            LiveInput = None
+
+        def keys(buttons, seconds, guard, release_when=None):
+            guard()
+            if LiveInput is not None:
+                with patch.object(LiveInput, '_guarded_activity_keys', return_value=None):
+                    LiveInput.activity_keys(object(), buttons, seconds, guard, release_when)
+            elif buttons == ('w',) and release_when is None and not 0 < seconds <= .12:
+                raise RuntimeError('不支持的操作')
+            calls.append((buttons, seconds))
+            if buttons == ('w',):
+                state['w'] += 1
+                if state['phase'] == 'walking':
+                    state['confirm_left'] = 2
+                if state.get('cap_at') == state['w']:
+                    state['probe_pending'] = True
+            elif buttons == ('f',):
+                state['f'] = True
+            else:
+                self.fail(buttons)
+
+        return state, calls, SimpleNamespace(activity_keys=keys)
+
+    def test_gate_walk_w_approach_uses_supported_pulse_and_reaches_prompt(self):
+        state, calls, native = self.gate_walk_native()
+
+        def sample(_reward=False):
+            if state['f']:
+                return tr.Scene('enter')
+            if state['phase'] == 'bounded':
+                return tr.Scene('open_prompt') if state['w'] >= 13 else tr.Scene('unknown')
+            if state['confirm_left'] > 0:
+                state['confirm_left'] -= 1
+                return tr.Scene('gate_walk')
+            if state['w'] == 0:
+                return tr.Scene('gate_walk')
+            state['phase'] = 'bounded'
+            return tr.Scene('unknown')
+
+        result = tr.execute(self.task, native, Mock(), self.journal, sample, lambda: None)
+        self.assertIn('入场前未确认精力与授权', result)
+        self.assertEqual([buttons for buttons, _ in calls], [('w',)] * 13 + [('f',)])
+        self.assertTrue(all(seconds == .12 for buttons, seconds in calls if buttons == ('w',)))
+        try:
+            from src.estate_live import LiveInput
+        except ModuleNotFoundError:
+            return
+        with patch.object(LiveInput, '_guarded_activity_keys', return_value=None), \
+                self.assertRaisesRegex(RuntimeError, '不支持的操作'):
+            LiveInput.activity_keys(object(), ('w',), .25, lambda: None)
+
+    def test_gate_walk_w_approach_stops_on_unexpected_probe_page(self):
+        state, calls, native = self.gate_walk_native()
+
+        def sample(_reward=False):
+            if state['phase'] == 'bounded':
+                return tr.Scene('entry') if state['w'] >= 2 else tr.Scene('unknown')
+            if state['confirm_left'] > 0:
+                state['confirm_left'] -= 1
+                return tr.Scene('gate_walk')
+            if state['w'] == 0:
+                return tr.Scene('gate_walk')
+            state['phase'] = 'bounded'
+            return tr.Scene('unknown')
+
+        with self.assertRaisesRegex(RuntimeError, '接近目标时页面变化，停止移动'):
+            tr.execute(self.task, native, Mock(), self.journal, sample, lambda: None)
+        self.assertEqual([buttons for buttons, _ in calls], [('w',), ('w',)])
+
+    def test_gate_walk_w_approach_caps_at_eighteen_moves_and_waits(self):
+        state, calls, native = self.gate_walk_native()
+        state['cap_at'] = 18
+        samples = []
+
+        def sample(_reward=False):
+            samples.append(state['w'])
+            if state['f']:
+                return tr.Scene('enter')
+            if state['phase'] == 'bounded':
+                if state['probe_pending']:
+                    state['probe_pending'] = False
+                    return tr.Scene('unknown')
+                return tr.Scene('open_prompt') if state['w'] >= 18 else tr.Scene('unknown')
+            if state['confirm_left'] > 0:
+                state['confirm_left'] -= 1
+                return tr.Scene('gate_walk')
+            if state['w'] < 17:
+                return tr.Scene('gate_walk')
+            state['phase'] = 'bounded'
+            return tr.Scene('unknown')
+
+        result = tr.execute(self.task, native, Mock(), self.journal, sample, lambda: None)
+        self.assertIn('入场前未确认精力与授权', result)
+        self.assertEqual([buttons for buttons, _ in calls].count(('w',)), 18)
+        self.assertEqual(calls[-1][0], ('f',))
+        self.assertLess(len(samples), 70)
+
+    def test_training_targets_recognize_top_band_ocr(self):
+        import numpy as np
+        from src.daily_flow.modules import training_targets
+        frame = np.zeros((1080, 1920, 3), np.uint8)
+
+        def hit(name, *args, **kwargs):
+            return (1, 1) if name == 'hud_h' else None
+
+        def ocr(frame, **kwargs):
+            return [SimpleNamespace(name='滚石的炮火', x=0, y=0, width=100, height=40),
+                    SimpleNamespace(name='行装整顿', x=0, y=60, width=100, height=40)]
+
+        task = SimpleNamespace(ocr=ocr)
+        self.assertEqual(training_targets.recognize(frame, task, hit, '滚石的炮火').page, 'gate_walk')
+        self.assertEqual(training_targets.recognize(frame, task, hit, '狼王的狩猎').page, 'unknown')

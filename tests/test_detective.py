@@ -808,3 +808,51 @@ class DetectiveOrchestratorTests(StageHarness):
                         return btns
                     return []
                 self.assertIsNone(detective.read_promo_overlay(frame, SimpleNamespace(ocr=fake_ocr)))
+
+    def test_promo_overlay_accepts_multiline_title_and_rejects_negated_unlock(self):
+        import numpy as np
+        from src.daily_flow.modules import detective
+        frame = np.zeros((1080, 1920, 3), dtype=np.uint8)
+
+        def box(name, x, y, w=50, h=30):
+            return SimpleNamespace(name=name, x=x, y=y, width=w, height=h)
+
+        def ocr(left_text):
+            def fake_ocr(frame, **_):
+                h, w = frame.shape[:2]
+                if (w, h) == (240, 88):
+                    return [box('获得', 44, 8, 148, 36), box('道具', 44, 48, 148, 36)]
+                if (w, h) == (480, 75):
+                    return [box('解锁「真相的通途」可额外获取', 54, 24, 374, 25)]
+                if (w, h) == (290, 80):
+                    return [box(left_text, 46, 28, 188, 28)] if left_text else []
+                if (w, h) == (300, 80):
+                    return [box('确认', 122, 26, 50, 30)]
+                return []
+            return fake_ocr
+
+        for left in ('已解锁「真理的信标」', '未解锁「真理的信标」'):
+            with self.subTest(left=left):
+                self.assertIsNone(detective.read_promo_overlay(
+                    frame, SimpleNamespace(ocr=ocr(left))))
+        snap = detective.read_promo_overlay(frame, SimpleNamespace(ocr=ocr('解锁「真理的信标」')))
+        self.assertIsNotNone(snap)
+        self.assertEqual(snap.target(CLOSE).point, detective.PROMO_CONFIRM_POINT)
+
+    def test_pc_ui_detective_title_without_close_text_returns_promo_overlay(self):
+        import numpy as np
+        from src.daily_flow.modules import pc_ui
+        frame = np.zeros((1080, 1920, 3), dtype=np.uint8)
+
+        def find(_, features, spec, threshold):
+            return (960, 230) if spec.name == 'sp_auto_obtained' else None
+
+        expected = Snapshot(OVERLAY, (Target(CLOSE, (1127, 976)),), ('pass_promo_overlay',))
+        with patch.object(pc_ui, 'unique_hit', find), \
+                patch.object(pc_ui.detective, 'read_promo_overlay', return_value=expected) as read:
+            result = pc_ui.read_pc(frame, SimpleNamespace(), None, 'detective')
+        self.assertEqual(result, expected)
+        read.assert_called_once()
+        with patch.object(pc_ui, 'unique_hit', find), \
+                patch.object(pc_ui.detective, 'read_promo_overlay', return_value=None):
+            self.assertEqual(pc_ui.read_pc(frame, SimpleNamespace(), None, 'detective'), Snapshot())

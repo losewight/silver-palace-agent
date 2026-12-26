@@ -1,8 +1,12 @@
 import unittest
 from dataclasses import replace
+from time import monotonic
 from types import SimpleNamespace
 
-from src.estate import View, HOME, CITY, MENU, ESTATE, EMPTY
+from src.daily_flow.actions import ActionGateway, WindowLeaseManager
+from src.daily_flow.estate_runner import run_estate_cycle
+from src.daily_flow.journal import NoPendingJournal
+from src.estate import View, HOME, CITY, MENU, ESTATE, EMPTY, UNKNOWN
 from src.estate_run import EstateRun, ESC, BONUS, INCOME, button
 
 
@@ -394,3 +398,63 @@ class EstateRunTests(unittest.TestCase):
         self.assertIsNone(button(BONUS, [box, box]))
         box.center = lambda: (130, 109)
         self.assertIsNone(button(BONUS, [box]))
+
+
+class _EscFlow:
+    def __init__(self):
+        self.finished = False
+        self.deadline = monotonic() + 30
+        self.pending = None
+        self.notes = []
+        self.home = True
+        self.ticks = 0
+
+    def tick(self, view, now):
+        self.ticks += 1
+        return ESC if self.ticks == 1 else None
+
+    def dispatched(self, action, now):
+        self.finished = True
+
+    def report(self, scope):
+        return '城市地产 · ' + scope
+
+
+class _RecordingDriver:
+    def __init__(self):
+        self.pending = None
+        self.sent = []
+
+    def send(self, action, boxes):
+        self.sent.append(action)
+
+    def confirmed(self, action):
+        self.pending = None
+
+
+class EstateRunnerEscTests(unittest.TestCase):
+    def run_cycle(self, frames):
+        task = SimpleNamespace(info_set=lambda *a: None, log_info=lambda *a, **kw: None, sleep=lambda *_: None)
+        frames = iter(frames)
+        next_image = lambda: (next(frames), [], [])
+        flow, driver = _EscFlow(), _RecordingDriver()
+        lease = WindowLeaseManager().acquire()
+        try:
+            gateway = ActionGateway(task, NoPendingJournal())
+            cycle = run_estate_cycle(task, flow, driver, next_image, gateway=gateway, lease=lease,
+                                     live=True, scope='test')
+        finally:
+            lease.release()
+        return cycle, driver
+
+    def test_transient_unknown_on_esc_precheck_retries_without_double_press(self):
+        cycle, driver = self.run_cycle([View(MENU), View(UNKNOWN), View(MENU)])
+        self.assertEqual(driver.sent, [ESC])
+        self.assertEqual(cycle.error, '')
+        self.assertTrue(cycle.home)
+
+    def test_persistent_unknown_on_esc_precheck_sends_no_esc(self):
+        cycle, driver = self.run_cycle([View(MENU), View(UNKNOWN), View(UNKNOWN), View(UNKNOWN), View(UNKNOWN)])
+        self.assertEqual(driver.sent, [])
+        self.assertEqual(cycle.error, '返回前页面变化，本次未发送。')
+        self.assertIn('返回前页面变化，本次未发送。', cycle.notes)

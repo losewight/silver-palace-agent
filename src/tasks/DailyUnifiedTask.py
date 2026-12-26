@@ -134,6 +134,8 @@ class DailyUnifiedTask(BaseSPTask):
         from src.resolution import normalize_frame
         try:
             frame = normalize_frame(self.next_frame())
+        except (FinishedException, TaskDisabledException):
+            raise
         except Exception:
             return
         if frame is None or getattr(frame, 'shape', ())[:2] != (1080, 1920):
@@ -141,6 +143,8 @@ class DailyUnifiedTask(BaseSPTask):
         runner = HomeRun(self, native, lease, journal, leave=False)
         try:
             place = runner.place(frame)
+        except (FinishedException, TaskDisabledException):
+            raise
         except Exception:
             return
         # 仅当当前明确处于 (button_kind, title) 形式的已知子页面时才执行安全返回。
@@ -153,6 +157,7 @@ class DailyUnifiedTask(BaseSPTask):
                 or getattr(getattr(self, 'executor', None), 'interaction', None) is None):
             return
         from src.daily_flow.window_lease import acquire_window_lease
+        from src.daily_flow.window_retry import INTERRUPTIONS
         native = None
         try:
             with acquire_window_lease() as lease:
@@ -161,6 +166,8 @@ class DailyUnifiedTask(BaseSPTask):
         except (FinishedException, TaskDisabledException):
             raise
         except Exception as error:
+            if INTERRUPTIONS.hard_stop is not None:
+                raise
             self.log_warning(f'启动前自动返回跳过：{type(error).__name__}: {error}', screenshot=False)
         finally:
             if native is not None and native in native.hwnd_window.visible_monitors:

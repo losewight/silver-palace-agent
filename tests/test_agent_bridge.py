@@ -20,7 +20,12 @@ from src.agent_bridge.config_manager import (
     snapshot_configs,
 )
 from src.agent_bridge.headless_stub import HeadlessPreview
-from src.agent_bridge.plan_task import AgentPlanTask, PLAN_ENV, RUN_FILE_ENV
+from src.agent_bridge.plan_task import (
+    AgentPlanTask,
+    PLAN_ENV,
+    RUN_FILE_ENV,
+    _classify_non_exception_status,
+)
 from src.agent_bridge.runner import build_plan_file
 from src.daily_flow.window_retry import INTERRUPTIONS
 
@@ -60,6 +65,37 @@ class AgentBridgeCatalogTests(unittest.TestCase):
                 'StreetHuntTask',
             },
         )
+
+    def test_daily_and_training_catalog_live_fields(self):
+        tasks = get_catalog()['tasks']
+        daily = tasks['DailyUnifiedTask']['fields']
+        self.assertEqual(daily['地产协助'], {'type': 'bool', 'default': False})
+        self.assertEqual(daily['体力药上限（每次运行，0不用）'],
+                         {'type': 'int', 'min': 0, 'max': 10, 'default': 0})
+        self.assertNotIn('地产协助领奖', daily)
+        self.assertNotIn('协助领完一键续派', daily)
+        for key in ('红圈 F 追击', '咖啡工坊', '红藤秘弈', '希尔伯特旅馆', '自动刷狼人', '自动悬赏', '速清空闲行程'):
+            with self.subTest(daily_key=key):
+                self.assertEqual(daily[key], {'type': 'bool', 'default': False})
+        training = tasks['TrainingTask']['fields']
+        self.assertEqual(training['按培养目标选副本'], {'type': 'bool', 'default': True})
+        self.assertEqual(training['仅显示当前危情等级所需材料'], {'type': 'bool', 'default': False})
+        self.assertEqual(training['红圈 F 追击'], {'type': 'bool', 'default': False})
+        self.assertEqual(training['体力药上限（每次运行，0不用）'],
+                         {'type': 'int', 'min': 0, 'max': 10, 'default': 0})
+
+
+class DailyStatusClassificationTests(unittest.TestCase):
+    def test_daily_unified_report_status_mapping(self):
+        cases = (('completed', 'succeeded'), ('partial', 'partial'), ('no_work', 'skipped'),
+                 ('not_returned', 'failed'), ('failed', 'failed'), ('uncertain', 'failed'))
+        for overall, expected in cases:
+            with self.subTest(overall=overall):
+                parsed = [{'path': 'report.json', 'report': {'overall_status': overall}}]
+                self.assertEqual(_classify_non_exception_status('DailyUnifiedTask', {}, parsed), expected)
+        self.assertEqual(_classify_non_exception_status('DailyUnifiedTask', {}, []), 'partial')
+        self.assertEqual(_classify_non_exception_status(
+            'DailyUnifiedTask', {'任务结果': '一键日常 · 完成 · 动作 1 / 已核验 1 · 返回主界面 是'}, []), 'succeeded')
 
 
 class AgentBridgeConfigTests(unittest.TestCase):

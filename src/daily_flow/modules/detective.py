@@ -130,12 +130,13 @@ def read_promo_overlay(frame, task):
     if task is None or frame.shape[:2] != (1080, 1920):
         return None
     titles = [text for text, _ in _crop_boxes(frame, task, PROMO_TITLE_BOX)]
-    if titles != ['获得道具']:
+    if ''.join(titles) != '获得道具':
         return None
     banners = ''.join(text for text, _ in _crop_boxes(frame, task, PROMO_BANNER_BOX))
     if '真相的通途' not in banners and '额外获取' not in banners:
         return None
-    left_btns = [pt for text, pt in _crop_boxes(frame, task, PROMO_LEFT_BTN_BOX) if '解锁' in text]
+    left_btns = [pt for text, pt in _crop_boxes(frame, task, PROMO_LEFT_BTN_BOX)
+                 if '解锁' in text and '已解锁' not in text and '未解锁' not in text]
     if len(left_btns) != 1:
         return None
     right_btns = [pt for text, pt in _crop_boxes(frame, task, PROMO_RIGHT_BTN_BOX) if text == '确认']
