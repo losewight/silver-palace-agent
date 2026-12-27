@@ -172,6 +172,25 @@ class KeyInsideTests(unittest.TestCase):
                 view = observe_reward_marker(None, hit(alt), bright_key=lambda: True)
                 self.assertEqual(getattr(view, 'page', None) == 'reward_world', page == 'reward_world')
 
+    def test_take_label_allows_occluded_left_prefix_only_when_reward_suffix_is_crisp(self):
+        from src.daily_flow.modules.training_reward_vision import take_label
+        take = template('training_take')
+        start = template('training_start')
+        frame = np.full((1080, 1920, 3), 40, np.uint8)
+        frame[546:546+take.shape[0], 1055:1055+take.shape[1]] = take
+        self.assertIsNotNone(take_label(frame, take))
+        # 模拟任务距离标（白字）叠在左侧「领取」上方，右侧「奖励」未受遮挡。
+        occluded = frame.copy()
+        cv2.putText(occluded, '880', (1056, 574), cv2.FONT_HERSHEY_SIMPLEX, 0.72, (245, 245, 245), 2, cv2.LINE_AA)
+        self.assertIsNotNone(take_label(occluded, take))
+        # 其他提示文本（如入口提示）或右侧「奖励」被遮挡必须拒绝。
+        other = np.full((1080, 1920, 3), 40, np.uint8)
+        other[546:546+start.shape[0], 1056:1056+start.shape[1]] = start
+        self.assertIsNone(take_label(other, take))
+        right_blocked = frame.copy()
+        cv2.putText(right_blocked, '880', (1098, 574), cv2.FONT_HERSHEY_SIMPLEX, 0.72, (245, 245, 245), 2, cv2.LINE_AA)
+        self.assertIsNone(take_label(right_blocked, take))
+
 
 @unittest.skipIf(cv2 is None, '需要 opencv')
 class GlowMarkerTests(unittest.TestCase):

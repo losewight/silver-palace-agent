@@ -97,27 +97,46 @@ MARK_SHAPE = .90
 
 
 def take_label(frame, template):
-    """亮光下字边发虚。只在 F 键已确认时用，整行和四个字都要对上。"""
+    """亮光下字边发虚。只在 F 键已确认时用，整行和四个字都要对上；
+    若任务距离标等浮标叠画在左侧「领取」上方，另按原图高置信的「奖励」二字与整行唯一峰放行。"""
     import cv2
 
     def smooth(image):
         gray = cv2.cvtColor(image[:, :, :3], cv2.COLOR_BGR2GRAY)
         return cv2.GaussianBlur(gray, (0, 0), 1.6)
 
+    raw_area = cv2.cvtColor(frame[505:630, 1021:1223, :3], cv2.COLOR_BGR2GRAY)
+    raw_text = cv2.cvtColor(template[:, :, :3], cv2.COLOR_BGR2GRAY)
     area, text = smooth(frame[505:630, 1021:1223]), smooth(template)
     scores = cv2.matchTemplate(area, text, cv2.TM_CCOEFF_NORMED)
     _, best, _, (x, y) = cv2.minMaxLoc(scores)
-    if best < .94:
-        return None
     scores[max(0, y-5):y+6, max(0, x-5):x+6] = 0
-    if scores.max() >= .90:
+    second = scores.max()
+    if second >= .90:
         return None
     # 模板左右留白，四个字各宽 20 像素。
     found = area[y:y+text.shape[0], x:x+text.shape[1]]
-    for i in (7, 27, 47, 67):
-        if cv2.matchTemplate(found[:, i:i+20], text[:, i:i+20], cv2.TM_CCOEFF_NORMED)[0, 0] < .92:
-            return None
-    return 1021+x+text.shape[1]//2, 505+y+text.shape[0]//2
+    center = 1021+x+text.shape[1]//2, 505+y+text.shape[0]//2
+    if best >= .94 and all(
+            cv2.matchTemplate(found[:, i:i+20], text[:, i:i+20], cv2.TM_CCOEFF_NORMED)[0, 0] >= .92
+            for i in (7, 27, 47, 67)):
+        return center
+    # 世界空间任务距离标会叠画在「领取」上方（2026-12-27 实机），要求整行仍是唯一强峰且右侧「奖励」原图逐字高置信命中（容许模糊峰 2px 偏移）。
+    if best >= .75 and best - second >= .12:
+        h, w = raw_text.shape
+        y0, x0 = max(0, y-2), max(0, x+47-2)
+        y1, x1 = min(raw_area.shape[0], y+h+2), min(raw_area.shape[1], x+87+2)
+        pair_scores = cv2.matchTemplate(raw_area[y0:y1, x0:x1], raw_text[:, 47:87], cv2.TM_CCOEFF_NORMED)
+        _, pair_best, _, (rx, ry) = cv2.minMaxLoc(pair_scores)
+        ay, ax = y0+ry, x0+rx-47
+        if pair_best >= .94 and 0 <= ax and ax+w <= raw_area.shape[1] and 0 <= ay and ay+h <= raw_area.shape[0]:
+            raw_found = raw_area[ay:ay+h, ax:ax+w]
+            if (all(cv2.matchTemplate(raw_found[:, i:i+20], raw_text[:, i:i+20], cv2.TM_CCOEFF_NORMED)[0, 0] >= .93
+                    for i in (47, 67))
+                    and all(cv2.matchTemplate(found[:, i:i+20], text[:, i:i+20], cv2.TM_CCOEFF_NORMED)[0, 0] >= .93
+                            for i in (47, 67))):
+                return center
+    return None
 
 
 def observe_reward_marker(frame, hit, edge_hit=None, evidence=None, *, near_hint=None, glow=None, bright_key=None,
