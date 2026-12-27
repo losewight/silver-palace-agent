@@ -88,6 +88,35 @@ class MenuRun(unittest.TestCase):
             self.assertIsNotNone(known_cause(result.note.split('，')[0]))
         self.assertFalse(self.root.scoped_records())
 
+    def test_swallowed_esc_on_reputation_retries_once(self):
+        # 实机 2026-12-28：刚进「履迹」动画未完时首个 Esc 被吞，连续确认仍在履迹页时补按 1 次。
+        done = level()
+        frames = iter([done] * 18)
+        self.sent = []
+        journal = self.root.for_module('reputation')
+        task = SimpleNamespace(info_set=lambda *_: None, sleep=lambda _: None)
+        current = WORLD
+
+        def read():
+            nonlocal current
+            if self.sent == [ESC, 'rep_entry', ESC]:
+                return next(frames, FIRST)
+            return current
+
+        def send(key, targets):
+            nonlocal current
+            self.sent.append(key)
+            current = {ESC: FIRST if current is WORLD else WORLD, 'rep_entry': done}[key]
+            if self.sent == [ESC, 'rep_entry', ESC, ESC]:
+                current = FIRST
+
+        with WindowLeaseManager().acquire() as lease:
+            rep = ReputationModule(Profile(execution_scope=PC)).execute(
+                task, lease, ActionGateway(task, journal), SimpleNamespace(send=send), read, keep_menu=True)
+        self.assertEqual(self.sent, [ESC, 'rep_entry', ESC, ESC])
+        self.assertTrue(rep.returned_menu)
+        self.assertEqual(rep.status, ModuleStatus.SKIPPED_NO_WORK)
+
     def test_one_and_three_levels_and_limit(self):
         for count in (1, 3, 11):
             with self.subTest(count=count):

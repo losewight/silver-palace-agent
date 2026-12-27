@@ -219,6 +219,9 @@ def run_pc(module, current, task, gateway, counts, stable, send, check, *, keep_
         module._esc_unsettled = None
 
     def goto(view, key, pages):
+        # 履迹/成就进场动画期间的 Esc 可能被吞掉：仅在确认仍停留在原页、无待核验且未中断时最多补按 1 次。
+        if key == ESC and view.page in ('reward_reputation', 'reward_achievement'):
+            return goto_tab(view, key, pages)
         send(view, key)
         return stable(lambda v: v.page in pages, budget=52)
 
