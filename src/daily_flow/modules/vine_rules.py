@@ -72,12 +72,12 @@ def thrown_gone(before, chosen, after, copies=1):
     copies=2 时，补来同牌面的牌若不超过牌组里该牌面扣掉旧手牌后剩下的张数，按新补进处理；
     手牌与提交前完全一样仍不算（可能还没换牌），有灰纹牌时也仍按原规则。"""
     kept = Counter(card for i, card in enumerate(before) if i not in chosen)
+    old = Counter(before)
     now = Counter(after)
-    if copies <= 1 or MASKED in before or MASKED in after or tuple(after) == tuple(before):
+    if copies <= 1 or MASKED in before or MASKED in after or now == old:
         return all(now[before[i]] == kept[before[i]] for i in chosen)
     if len(after) != len(before):
         return False
-    old = Counter(before)
     drawn = 0
     for face in set(kept) | set(now):
         extra = now[face] - kept[face]

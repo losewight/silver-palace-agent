@@ -80,7 +80,7 @@ class ModifierState:
         "连环": HandTypeStats("连环", 40, 4, 1, verified=True),
         "三二互证": HandTypeStats("三二互证", 60, 6, 1, verified=True),
         "四条": HandTypeStats("四条", 80, 8, 1, verified=True),
-        "同花顺": HandTypeStats("同花顺", 100, 8, 1, verified=False),
+        "同花顺": HandTypeStats("同花顺", 100, 10, 1, verified=True),
     })
 
     def upgrade(self, hand_name: str, rumor_delta: int, cred_delta: int) -> None:

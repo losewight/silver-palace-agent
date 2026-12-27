@@ -17,7 +17,7 @@ from src.daily_flow.modules.vine_shop import Offer
 from src.daily_flow.vine_engine import advise, es_value, market, mc_adapter
 from src.daily_flow.vine_engine.mc_models import Card, ModifierState
 from src.daily_flow.vine_engine.mc_scoring import ITEM_TO_RULE, classify_hand, score_hand
-from src.daily_flow.vine_engine.mc_solver import _FastHandScorer, _card_to_cid, best_play, decide_move
+from src.daily_flow.vine_engine.mc_solver import DeckTracker, _FastHandScorer, _card_to_cid, best_play, decide_move
 
 RANKS = ('2', '3', '4', '5', '6', '7', '8', '9', '10', 'J', 'Q', 'K', 'A')
 DECK = [r + s for r in RANKS for s in 'RSFM']
@@ -108,21 +108,27 @@ class VineMcScoringTests(unittest.TestCase):
                      'mutual_exclusion', 'conspirator'):
             self.assertTrue(getattr(mods, flag), flag)
         self.assertEqual(mods.insider_count, len(names))
-        # 附加数值（恐惧/狡猾/愉悦）落在槽位上。
-        mods = mc_adapter.build_modifiers([ok_knower('加冕', blue=50, red=10, joy=1.5)], {}, 0)
+        # 附加数值（恐惧/狡猾/愉悦）落在槽位上；中性倍率 joy=1 不触发愉悦。
+        mods = mc_adapter.build_modifiers([ok_knower('加冕', blue=50, red=10, joy=1.5),
+                                           ok_knower('同谋', joy=1)], {'成对': (90, 10)}, 0)
         slot = mods.insider_slots[0]
         self.assertEqual((slot['edition_rumor'], slot['edition_cred'], slot['edition_euphoria']), (50, 10.0, True))
+        self.assertFalse(mods.insider_slots[1]['edition_euphoria'])
+        self.assertEqual(mods.hand_levels['成对'].level, 5)
+        self.assertEqual((ModifierState().hand_levels['同花顺'].base_rumor,
+                          ModifierState().hand_levels['同花顺'].base_cred,
+                          ModifierState().hand_levels['同花顺'].verified), (100, 10, True))
 
     def test_scores_match_ok_sp_verified_scoring(self):
-        # 与 ok-sp 已核实的 advise.evaluate 对照（双方都建模的规则）。加冕在两边乘法位置不同，单独测。
-        pool = [n for n in market.WEIGHTS if n != '加冕']
+        # 与 ok-sp 已核实的 advise.evaluate 全量对照（包含加冕与任意槽位顺序、以及 A-2-3-4-5）。
+        pool = list(market.WEIGHTS)
         rng = random.Random(20261226)
         checked = 0
-        for _ in range(220):
+        for _ in range(260):
             k = rng.randint(1, 5)
             picked = rng.sample(DECK, k)
             ranks = {c[:-1] for c in picked}
-            if (k == 5 and len(ranks) == 1) or ranks == {'A', '2', '3', '4', '5'}:
+            if k == 5 and len(ranks) == 1:
                 continue
             cards = [Card(c[:-1], c[-1]) for c in picked]
             names = rng.sample(pool, rng.randint(0, 4))
@@ -159,37 +165,75 @@ class VineMcScoringTests(unittest.TestCase):
                 self.assertEqual(name, ref['牌型'])
                 # 截断取整处内核带 +1e-9 防浮点误差，允许差 1 分。
                 self.assertLessEqual(abs(ev.score - ref['分数']), 1)
-        self.assertGreater(checked, 150)
+        self.assertGreater(checked, 200)
 
-    def test_jia_mian_alone_matches_ok_sp(self):
-        rng = random.Random(11)
-        for _ in range(40):
-            cards = [Card('K', rng.choice('RSFM')), Card('Q', rng.choice('RSFM'))]
-            if rng.random() < .5:
-                cards.append(Card('K', rng.choice('RSFM')))
-            knowers = [ok_knower('加冕')]
-            if rng.random() < .5:
-                knowers.append(ok_knower('首秀'))
-            if rng.random() < .5:
-                knowers.append(ok_knower('储君之冠'))
-            # 加冕与逐张加可信度的规则同时存在时，两边乘法位置不同：只比较纯加冕或首秀前的顺序无关组合。
-            if len(knowers) > 1:
-                continue
+    def test_jia_mian_slot_order_matches_ok_sp(self):
+        # 加冕与逐张加可信度知情者按槽位从左到右逐张结算，不提前把后方平加翻倍。
+        for order, expected in (
+                (['加冕', '首秀'], 1300),
+                (['首秀', '加冕'], 2200),
+                (['加冕', '首秀', '安可'], 3500),
+                (['首秀', '加冕', '安可'], 5800)):
+            knowers = [ok_knower(n) for n in order]
             mods = mc_adapter.build_modifiers(knowers, {}, 0)
+            cards = [Card('K', 'R', 0), Card('K', 'S', 1)]
             ev = score_hand(cards, mods, discards_left=0, plays_left=2)
-            ref = advise.evaluate([to_convert(c) for c in cards],
+            ref = advise.evaluate(['KR', 'KS'],
                                   dict(levels={}, knowers=knowers, enhanced=True, last_play=False), discards=0)
-            self.assertLessEqual(abs(ev.score - ref['分数']), 1)
+            fast = _FastHandScorer(mods, discards_left=0, plays_left=2).best_score([_card_to_cid(c) for c in cards])
+            with self.subTest(order=order):
+                self.assertEqual(ev.score, ref['分数'])
+                self.assertEqual(fast, ev.score)
+                if order in (['加冕', '首秀'], ['首秀', '加冕']):
+                    self.assertEqual(ev.score, expected)
+
+    def test_ace_low_straight_is_not_straight(self):
+        cards = cards_of('AR', '2S', '3F', '4M', '5R')
+        self.assertEqual(classify_hand(cards)[0], '散证')
+        mods = mc_adapter.build_modifiers([], {}, 0)
+        self.assertEqual(score_hand(cards, mods).score, 21)
+        self.assertEqual(_FastHandScorer(mods, 0, 1).best_score([_card_to_cid(c) for c in cards]), 21)
+        # 不把 A-2-3-4-5 当 260 分连环斩杀而放弃手里的双发。
+        s = Strategy()
+        s.policy, s.role, s.round, s.target = MC_POLICY, 1, '1/14', 150
+        action, chosen, kind, points = s.decide(('aR', '8B', '8Y', '5G', '4R', '3B', '2Y', '2G'), 0, 1, 150, {})
+        self.assertEqual((action, kind, points), ('play', '双发', 120))
+        self.assertEqual(chosen, (1, 2, 6, 7))
+
+    def test_jie_jian_tracks_discards_left_dynamically(self):
+        mods = mc_adapter.build_modifiers([ok_knower('节俭')], {}, 3)
+        cards = [Card('10', 'R', 0), Card('10', 'S', 1)]
+        cids = [_card_to_cid(c) for c in cards]
+        for d, expected in ((3, 250), (2, 200), (1, 150), (0, 100)):
+            with self.subTest(discards_left=d):
+                self.assertEqual(score_hand(cards, mods, discards_left=d).score, expected)
+                self.assertEqual(_FastHandScorer(mods, discards_left=d, plays_left=2).best_score(cids), expected)
+
+    def test_fast_scorer_finds_jump_straight_flush_with_six_suited_and_offsuit_dup(self):
+        mods = mc_adapter.build_modifiers([ok_knower('跳跃')], {}, 0)
+        hand = [Card('J', 'S', 0), Card('A', 'R', 1), Card('J', 'R', 2), Card('9', 'R', 3),
+                Card('8', 'R', 4), Card('6', 'R', 5), Card('5', 'R', 6), Card('2', 'F', 7)]
+        fast = _FastHandScorer(mods, discards_left=0, plays_left=2).best_score([_card_to_cid(c) for c in hand])
+        exact = max(score_hand(list(c), mods, 0, 2).score
+                    for k in range(1, 6) for c in combinations(hand, k))
+        self.assertEqual(fast, exact)
+        self.assertEqual(fast, 1380)
 
     def test_fast_scorer_matches_exact_scoring(self):
         rng = random.Random(7)
         pool = list(market.WEIGHTS)
-        for _ in range(40):
+        for _ in range(80):
             hand = rng.sample(DECK, rng.randint(5, 10))
             cards = [Card(c[:-1], c[-1], slot=i) for i, c in enumerate(hand)]
             knowers = []
             for n in rng.sample(pool, rng.randint(0, 5)):
                 rec = ok_knower(n)
+                if rng.random() < .25:
+                    rec['blue'] = 50
+                if rng.random() < .25:
+                    rec['red'] = rec.get('red', 0) + 10
+                if rng.random() < .25:
+                    rec['joy'] = 1.5
                 if n == '双射之冠':
                     rec['red'] = 8 * rng.randint(0, 4)
                 if n == '饱和集':
@@ -210,14 +254,40 @@ class VineMcScoringTests(unittest.TestCase):
             self.assertEqual(fast, best, (hand, [k['name'] for k in knowers], discards, plays))
 
     def test_five_of_a_rank_is_never_played(self):
-        hand = [Card(r, s, slot=i) for i, (r, s) in enumerate(
-            [('K', 'F'), ('K', 'F'), ('K', 'R'), ('K', 'S'), ('K', 'M'),
-             ('5', 'F'), ('4', 'F'), ('2', 'F')])]
+        five = [Card('K', s, slot=i) for i, s in enumerate(('F', 'F', 'R', 'S', 'M'))]
+        with self.assertRaises(ValueError):
+            classify_hand(five)
+        hand = five + [Card('5', 'F', 5), Card('4', 'F', 6), Card('2', 'F', 7)]
         _, ev = best_play(hand, ModifierState(), 9000, discards_left=1, plays_left=1)
         self.assertFalse(len(ev.scoring_cards) == 5 and len({c.rank for c in ev.scoring_cards}) == 1)
         plan = decide_move(hand, ModifierState(), 0, 9000, 1, 1)
         self.assertFalse(plan.action == 'play' and len(plan.slots) == 5
                          and len({hand[s].rank for s in plan.slots}) == 1)
+        # 0 弃牌滤牌路径同样不得打出五张同点数。
+        s = Strategy()
+        s.policy, s.role, s.round, s.target = MC_POLICY, 1, '5/14', 20000
+        s.knowers = [ok_knower('亲与爱'), ok_knower('血亲之冠')]
+        cards9 = ('aG', 'kG', 'qG', '9G', '2R', '2R', '2B', '2B', '2Y')
+        action, chosen, kind, _ = s.decide(cards9, 0, 2, 20000, {})
+        self.assertEqual(action, 'play')
+        picked = [cards9[i] for i in chosen]
+        self.assertFalse(len(picked) == 5 and len({c[0] for c in picked}) == 1)
+
+    def test_mc_discard_requires_strict_win_not_tie(self):
+        # 差额 100 需至少 101 才赢；剩余牌堆全为小牌且无法超过 100 时，不应把平分 100 计为达标并弃牌。
+        hand = [Card('10', 'R', 0), Card('10', 'S', 1), Card('2', 'F', 2), Card('3', 'M', 3),
+                Card('4', 'R', 4), Card('5', 'S', 5), Card('7', 'F', 6), Card('8', 'M', 7)]
+        deck = DeckTracker()
+        deck.mark_seen([Card(r, s) for r in ('A', 'K', 'Q', 'J', '10', '9', '8', '7', '6') for s in ('R', 'S', 'F', 'M')])
+        # 留 2/3/4/5 少量牌，任意补牌都不超过 100（只能凑成对<=76 或对10=100 或2-3-4-5+无6）。
+        # 保留 2R,2S,2M,3R,3S,3F,4S,4F,4M,5R,5F,5M 但去掉所有 5/4/3/2 成顺与三张的可能：只剩 5 张不同花小牌。
+        deck = DeckTracker()
+        deck.mark_seen([Card(r, s) for r in RANKS for s in 'RSFM'])
+        for keep in (('2', 'M'), ('3', 'R'), ('4', 'S'), ('7', 'M'), ('8', 'R'), ('9', 'F')):
+            deck.seen.discard(keep)
+        # 弃掉非 10 的牌后最多补出小对子，最高仍是 10+10=100（平分不算赢）。
+        plan = decide_move(hand, mc_adapter.build_modifiers([], {}, 1), 0, 100, 1, 1, deck)
+        self.assertNotIn('达标率100%', plan.reason)
 
 
 class VineMcPolicyTests(unittest.TestCase):
@@ -279,6 +349,19 @@ class VineMcPolicyTests(unittest.TestCase):
         self.assertIsNone(s.sell_pair([offer]))
         s.role = 2
         self.assertIsNone(s.shop_round())
+
+    def test_jump_and_alliance_report_actual_hand_kind(self):
+        s = Strategy()
+        s.policy, s.role, s.round, s.target = MC_POLICY, 1, '1/14', 150
+        s.knowers = [ok_knower('跳跃')]
+        action, _, kind, points = s.decide(('9R', '8Y', '6G', '5B', '3R', '2G', '2B', '2Y'), 0, 1, 150, {})
+        self.assertEqual((action, kind, points), ('play', '连环', 284))
+
+        s2 = Strategy()
+        s2.policy, s2.role, s2.round, s2.target = MC_POLICY, 1, '1/14', 150
+        s2.knowers = [ok_knower('同盟')]
+        action2, _, kind2, points2 = s2.decide(('aR', 'kY', 'qR', '5Y', '3R', '9B', '7G', '2B'), 0, 1, 150, {})
+        self.assertEqual((action2, kind2, points2), ('play', '同族', 534))
 
     def test_mc_knower_table_covers_ok_sp_shop_names(self):
         missing = [n for n in market.WEIGHTS if n not in ITEM_TO_RULE

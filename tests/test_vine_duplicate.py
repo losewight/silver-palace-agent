@@ -246,6 +246,7 @@ class ThrownGoneTests(unittest.TestCase):
         self.assertTrue(thrown_gone(old, chosen, new, 2))
         self.assertFalse(thrown_gone(old, chosen, new))             # 标准牌组仍按原规则
         self.assertFalse(thrown_gone(old, chosen, old, 2))          # 同一手，可能还没换牌
+        self.assertFalse(thrown_gone(old, chosen, tuple(reversed(old)), 2))  # 牌面集合完全相同、仅乱序也不算换牌
         # 牌组里只有 2 张：旧手牌已占两张的牌面不能再补来。
         pair = ('kG', 'kG', 'tG', '9Y', '9G', '5G', '4G', '2G')
         self.assertFalse(thrown_gone(pair, (0,), ('tG', '9Y', '9G', '5G', '4G', '2G', 'kG', 'kG'), 2))
@@ -330,7 +331,7 @@ class DuplicateStrategyTests(unittest.TestCase):
                 plays, discards = rng.randint(1, 4), rng.randint(0, 4)
                 needed = rng.choice((200, 700, 1500, 9000))
                 s = Strategy()
-                s.policy = POLICIES[turn % 3]
+                s.policy = POLICIES[turn % len(POLICIES)]
                 s.target, s.round = needed, rng.choice(('12/12', '2/12'))
                 s.seen = [convert(rng.choice(RANKS)+rng.choice('RYGB')) for _ in range(rng.randint(0, 30))]
                 with self.subTest(cards=cards, policy=s.policy, plays=plays, discards=discards, needed=needed):

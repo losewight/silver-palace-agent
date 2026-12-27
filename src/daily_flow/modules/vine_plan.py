@@ -124,9 +124,11 @@ class Strategy:
                                      self.knowers, levels, self.seen)
             action, indices = plan['action'], [slot + 1 for slot in plan['slots']]
             if action == 'play':
-                # 牌型名沿用 ok-sp 的牌型表；无知情者与升级时估分也用同一张表，保证与其余策略及记录一致。
-                kind, base_points, _ = score([known[slot] for slot in plan['slots']], levels or None)
-                points = int(round(plan['estimate'])) if (self.knowers or levels) else base_points
+                # 牌型名沿用 MC 实际结算的牌型（保留跳跃/同盟等效果）；无知情者与升级时与 ok-sp 牌型表核对一致。
+                if self.knowers or levels:
+                    kind, points = plan['ok_hand'], int(round(plan['estimate']))
+                else:
+                    kind, points, _ = score([known[slot] for slot in plan['slots']])
             else:
                 kind, points = plan['hand'], int(round(plan['estimate']))
             self.decision_trace = dict(path='local_mc', **plan['trace'])

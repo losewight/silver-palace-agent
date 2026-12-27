@@ -247,10 +247,8 @@ def _is_straight(orders: List[int]) -> bool:
     uniq = sorted(set(orders))
     if len(uniq) != 5:
         return False
-    if uniq[-1] - uniq[0] == 4:
-        return True
-    # A-2-3-4-5 低端顺子
-    return uniq == [2, 3, 4, 5, 14]
+    # 与 ok-sp / 实机一致：A 只按高位参与顺子（10-J-Q-K-A），不计 A-2-3-4-5。
+    return uniq[-1] - uniq[0] == 4
 
 
 def _is_jump_straight(orders: List[int]) -> bool:
@@ -271,6 +269,8 @@ def classify_hand(cards: List[Card], smeared: bool = False, jump: bool = False) 
     rank_counts = Counter(c.rank for c in cards)
     suit_counts = Counter(c.suit for c in cards)
     counts_sorted = sorted(rank_counts.values(), reverse=True)
+    if counts_sorted[0] == 5:
+        raise ValueError("五张相同点数未验证")
 
     if smeared:
         is_flush = (n == 5 and len({_SMEARED_SUIT.get(c.suit, c.suit) for c in cards}) == 1)
@@ -393,6 +393,65 @@ def _eval_card_phase(
     return rumor_add, cred_add, cred_mult
 
 
+def _eval_card_phase_slots(
+    scoring_cards: List[Card],
+    slot_rids: List[str],
+    base_cred: float,
+    all_face: bool = False,
+) -> Tuple[int, float]:
+    """按知情者槽位从左到右逐张结算计分牌阶段，避免早期的加冕×2误乘后方的平加可信度。"""
+    r_ji = sum(1 for r in slot_rids if r == "ji_shu_zhi_shang")
+    r_ou = sum(1 for r in slot_rids if r == "ou_shu_zhi_shang")
+    r_ak = sum(1 for r in slot_rids if r == "an_ke")
+    effect_rids = [
+        r for r in slot_rids
+        if r not in ("ji_shu_zhi_shang", "ou_shu_zhi_shang", "an_ke")
+    ]
+    rumor_add = 0
+    cred = float(base_cred)
+    for c in scoring_cards:
+        odd = c.rank in _ODD_RANKS
+        even = c.rank in _EVEN_RANKS
+        face = all_face or (c.rank in _FACE_RANKS)
+        is_kq = c.rank in ("K", "Q")
+        suit = c.suit
+        trig = 1 + (r_ji if odd else 0) + (r_ou if even else 0) + (r_ak if face else 0)
+        for _ in range(trig):
+            rumor_add += c.points
+            for rid in effect_rids:
+                if rid == "chu_jun_crown":
+                    rumor_add += 3
+                    cred += 2.0
+                elif rid == "ou_he_crown":
+                    if even:
+                        cred += 4.0
+                elif rid == "shou_xiu":
+                    if face:
+                        cred += 6.0
+                elif rid == "shang_liu_jie_ceng":
+                    if face:
+                        rumor_add += 30
+                elif rid == "qi_qiao_crown":
+                    if odd:
+                        rumor_add += 31
+                elif rid == "jia_mian":
+                    if is_kq:
+                        cred *= 2.0
+                elif rid == "xue_qiang_crown":
+                    if suit == "R":
+                        cred += 3.0
+                elif rid == "shuang_xue_crown":
+                    if suit == "S":
+                        cred += 3.0
+                elif rid == "chang_feng_crown":
+                    if suit == "F":
+                        cred += 3.0
+                elif rid == "jin_yue_crown":
+                    if suit == "M":
+                        cred += 3.0
+    return rumor_add, cred
+
+
 def score_hand(
     cards: List[Card],
     mods: ModifierState,
@@ -425,14 +484,9 @@ def score_hand(
     distinct_scoring = len(scoring_cards) >= 2 and len({c.rank for c in scoring_cards}) == len(scoring_cards)
 
     if slots:
-        cp_counts: Dict[str, int] = {}
-        for slot in slots:
-            rid = slot.get("rule")
-            if rid in CARD_PHASE_RULES:
-                cp_counts[rid] = cp_counts.get(rid, 0) + 1
-        cp_rumor, cp_cred, cp_mult = _eval_card_phase(scoring_cards, cp_counts, all_face=has_qun_xiang)
+        cp_rids = [sl.get("rule") for sl in slots if sl.get("rule") in CARD_PHASE_RULES]
+        cp_rumor, cred = _eval_card_phase_slots(scoring_cards, cp_rids, float(st.base_cred), all_face=has_qun_xiang)
         rumor_total = st.base_rumor + cp_rumor
-        cred = (float(st.base_cred) + cp_cred) * cp_mult
 
         seen_growth: Dict[str, int] = {}
         flag_applied = set()
@@ -460,6 +514,9 @@ def score_hand(
             elif rid == "qiong_tu_crown":
                 if qiong_tu_active:
                     cred += 15.0
+            elif rid == "jie_jian":
+                if discards_left is not None and discards_left > 0:
+                    rumor_total += 25 * discards_left
             elif rid and rid not in CARD_PHASE_RULES:
                 dr, dc, cm = _eval_growing_slot_delta(
                     rid, hand_name, scoring_cards, mods, seen_growth,
@@ -516,6 +573,10 @@ def score_hand(
             if rid == "qiong_tu_crown":
                 if qiong_tu_active:
                     rule_cred_add += 15.0 * cnt
+                continue
+            if rid == "jie_jian":
+                if discards_left is not None and discards_left > 0:
+                    rule_rumor += 25 * discards_left * cnt
                 continue
             if rid == "zui_hou_yi_zhan":
                 if plays_left == 1:
