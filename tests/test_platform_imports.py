@@ -66,6 +66,7 @@ NEEDS_PLATFORM = {
     'src.tasks.SignInTask': 'OK BaseTask',
     'src.tasks.TrainingReadTask': 'OK BaseTask',
     'src.tasks.TrainingTask': 'OK BaseTask',
+    'src.tasks.WeeklyReviewTask': 'OK BaseTask、Qt 图标',
 }
 
 PROBE = r'''

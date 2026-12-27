@@ -11,7 +11,7 @@ from src.daily_flow.report import DailyReport, result_rows
 from src.daily_flow.window_retry import INTERRUPTIONS
 
 HAS_OK = all(importlib.util.find_spec(name) for name in ('ok', 'numpy', 'PySide6'))
-HOTEL, COFFEE, IDLE, VINE, STREET, BOUNTY = extras.TASKS
+COFFEE, IDLE, VINE, STREET, HOTEL, BOUNTY = extras.TASKS
 
 
 def ending(kind, reason='原因', pending=False):
@@ -168,19 +168,30 @@ class ExtraTests(unittest.TestCase):
     def test_order_keeps_them_behind_the_daily_items(self):
         with patch.object(daily_order, 'shown', True):
             config = {}
-            daily_order.save(config, [VINE, '侦探行令', HOTEL, '邮件'])
+            daily_order.save(config, [HOTEL, '侦探行令', VINE, '邮件'])
             line = daily_order.arranged(config)
-            self.assertEqual(sorted(line[:7]), sorted(daily_order.DAILY))
+            self.assertEqual(sorted(line[:len(daily_order.DAILY)]), sorted(daily_order.DAILY))
             self.assertLess(line.index('侦探行令'), line.index('邮件'))
-            self.assertEqual([key for key in line if key in (VINE, HOTEL)], [VINE, HOTEL])
-            self.assertEqual(sorted(line[7:]), sorted(extras.TASKS))
+            self.assertEqual([key for key in line if key in (VINE, HOTEL)], [HOTEL, VINE])
+            self.assertEqual(sorted(line[len(daily_order.DAILY):]), sorted(extras.TASKS))
             config.update({HOTEL: True, VINE: True, COFFEE: False, IDLE: '是'})
-            self.assertEqual(extras.chosen(config), [VINE, HOTEL])
-        self.assertEqual(extras.chosen(config), [HOTEL, VINE])      # 原版界面按默认先后
+            self.assertEqual(extras.chosen(config), [HOTEL, VINE])
+        self.assertEqual(extras.chosen(config), [VINE, HOTEL])      # 原版界面按默认先后
 
     def test_every_one_has_an_id_and_a_task(self):
         self.assertEqual(list(extras.TASKS), list(daily_order.EXTRAS.values()))
         self.assertFalse(set(daily_order.EXTRAS) & set(daily_order.MODULES))
+
+    def test_hunt_before_hotel_unless_the_user_reordered_them(self):
+        config = {'自动刷狼人': True, '希尔伯特旅馆': True, daily_order.KEY: []}
+        with patch.object(daily_order, 'shown', True):
+            self.assertEqual(extras.chosen(config), ['自动刷狼人', '希尔伯特旅馆'])
+            order = daily_order.arranged(config)
+            order.remove('自动刷狼人')
+            order.append('自动刷狼人')
+            daily_order.save(config, order)
+            self.assertEqual(extras.chosen(config), ['希尔伯特旅馆', '自动刷狼人'])
+            self.assertEqual(config[daily_order.KEY], order)
 
 
 @unittest.skipUnless(HAS_OK, '需要 OK 和 numpy')
@@ -300,6 +311,181 @@ class ClaimAgainTests(unittest.TestCase):
         report.modules += [ModuleResult('roam', roam, '城中漫游/足迹'), ModuleResult('detective', detective, '侦探行令')]
         report.returned_home, report.verified_count = True, 1
         return report
+
+    def test_topup_is_opt_in_and_after_last_claim(self):
+        from src.tasks import DailyUnifiedTask as module
+        from src.daily_flow.modules import roam_list
+        from tests.test_roam_topup import W
+        for on in (False, True):
+            INTERRUPTIONS.clear()
+            calls = []
+            task = module.DailyUnifiedTask(executor=MagicMock(), app=None)
+            task.config = {**task.default_config, '保存执行报告': False, COFFEE: True}
+            self.assertFalse(task.config['足迹自动补满'])
+            self.assertEqual(task.config_type['足迹自动补满']['sub_configs'][True],
+                             ['补满可刷狼人', '补满可打旅馆', '补满可用空闲行程', '补满可用精力'])
+            if on:
+                task.config['足迹自动补满'] = True
+            hunt = Extra(STREET, calls, ending(Kind.VERIFIED))
+            hunt.check_exit_policy = lambda: None
+            hunt.config = {'领取次数': 3}
+            task.executor.onetime_tasks = [hunt]
+
+            def orchestrator(daily, modules, gateway, **kwargs):
+                report = DailyReport.create()
+                roam = next(m for m in modules if m.module_id == 'roam')
+                total = 120 if STREET in calls else 80
+                calls.append(total)
+                if hasattr(roam, 'inspect_list'):
+                    roam.inspect_list(total, None)
+                status = ModuleStatus.COMPLETED if total == 120 else ModuleStatus.PARTIAL
+                report.modules.append(ModuleResult('roam', status, '城中漫游/足迹'))
+                return NS(run=lambda: report.finish('completed' if total == 120 else 'partial'))
+
+            def run(daily, report, keys):
+                calls.extend(keys)
+                return True
+
+            journal = MagicMock()
+            journal.for_module.return_value.has_pending.return_value = False
+            with patch.object(module, 'DailyOrchestrator', orchestrator), patch.object(module.og, 'my_app', MagicMock(), create=True), \
+                 patch.object(module, 'ActionJournal', return_value=journal), patch.object(task, 'check_runtime'), \
+                 patch.object(extras, 'run', run), patch.object(extras, 'go_home'), \
+                 patch.object(roam_list, 'scan', return_value=(W,)) as scan:
+                task.run()
+            self.assertEqual(calls, [80, COFFEE, 80] + ([STREET, 120] if on else []))
+            self.assertEqual(scan.call_count, int(on))
+            self.assertEqual(hunt.config, {'领取次数': 3})
+            if on:
+                self.assertIn('80 → 120', task.info['结果 · 足迹补满'])
+
+    def test_topup_only_explains_itself_while_a_claim_is_unverified(self):
+        """地产待核验、其他项目照做以后：不补，写明还差多少（#548）。"""
+        from src.tasks import DailyUnifiedTask as module
+        from src.daily_flow.modules import roam_list
+        from tests.test_roam_topup import W
+        for stopped in (False, True):
+            INTERRUPTIONS.clear()
+            task = module.DailyUnifiedTask(executor=MagicMock(), app=None)
+            task.config = {**task.default_config, '保存执行报告': False, '足迹自动补满': True}
+
+            def orchestrator(daily, modules, gateway, **kwargs):
+                roam = next(m for m in modules if m.module_id == 'roam')
+                roam.inspect_list(80, None)
+                report = DailyReport.create()
+                report.modules += [ModuleResult('estate', ModuleStatus.UNCERTAIN, '城市地产'),
+                                   ModuleResult('roam', ModuleStatus.COMPLETED, '城中漫游/足迹')]
+                report.pending, report.round_stopped = True, stopped
+                return NS(run=lambda: report.finish('uncertain'))
+
+            journal = MagicMock()
+            journal.for_module.return_value.has_pending.return_value = False
+            with patch.object(module, 'DailyOrchestrator', orchestrator), patch.object(module.og, 'my_app', MagicMock(), create=True), \
+                 patch.object(module, 'ActionJournal', return_value=journal), patch.object(task, 'check_runtime'), \
+                 patch.object(extras, 'run_one', side_effect=AssertionError('待核验时不该补')), patch.object(extras, 'go_home'), \
+                 patch.object(roam_list, 'scan', return_value=(W,)):
+                task.run()
+            self.assertEqual(task.info.get('结果 · 足迹补满'), None if stopped else '还差 20，有结果待核验，没有补')
+
+    def test_long_extra_and_hotel_have_their_own_time_limits(self):
+        from src.tasks import DailyUnifiedTask as module
+        from src.daily_flow.modules import roam_list
+        from tests.test_roam_topup import H
+        INTERRUPTIONS.clear()
+        calls, now = [], 0
+        executor = MagicMock(exit_after_task=False)
+        executor.exit_event.is_set.return_value = False
+        task = module.DailyUnifiedTask(executor=executor, app=None)
+        task.config = {**task.default_config, '保存执行报告': False, '足迹自动补满': True, COFFEE: True}
+
+        def coffee(extra):
+            nonlocal now
+            now += 601
+            extra.outcome = ending(Kind.FINISHED)
+
+        def hotel(extra):
+            nonlocal now
+            now += 900
+            extra.check_runtime()
+            extra.check_exit_policy()
+            extra.outcome = ending(Kind.VERIFIED)
+
+        room = Extra(HOTEL, calls, hotel)
+        room.config = {'总超时（秒）': 1800}
+        room.check_exit_policy = lambda: None
+        executor.onetime_tasks = [Extra(COFFEE, calls, coffee), room]
+
+        def orchestrator(daily, modules, gateway, **kwargs):
+            gateway.clock = lambda: now
+            gateway.deadline = now + daily.config['总超时（秒）']
+            total = 130 if HOTEL in calls else 50
+            calls.append(total)
+            roam = next(m for m in modules if m.module_id == 'roam')
+            if hasattr(roam, 'inspect_list'):
+                roam.inspect_list(total, None)
+            return NS(run=lambda: self.later(ModuleStatus.COMPLETED, ModuleStatus.SKIPPED_NO_WORK))
+
+        journal = MagicMock()
+        journal.for_module.return_value.has_pending.return_value = False
+        with patch.object(module, 'DailyOrchestrator', orchestrator), patch.object(module.og, 'my_app', MagicMock(), create=True), \
+             patch.object(module, 'ActionJournal', return_value=journal), patch.object(extras, 'go_home'), \
+             patch.object(roam_list, 'scan', return_value=(H,)):
+            task.run()
+        self.assertEqual(calls, [50, COFFEE, 50, HOTEL, 130])
+        self.assertIn('50 → 130', task.info['结果 · 足迹补满'])
+
+    def test_roam_before_gift_rechecks_total_after_gift(self):
+        from src.tasks import DailyUnifiedTask as module
+        from src.daily_flow.modules import roam_list
+        INTERRUPTIONS.clear()
+        task = module.DailyUnifiedTask(executor=MagicMock(), app=None)
+        order = ['城中漫游/足迹', *[k for k in module.daily_order.DEFAULT if k != '城中漫游/足迹']]
+        task.config = {**task.default_config, '保存执行报告': False, '足迹自动补满': True,
+                       '每日送礼': True, module.daily_order.KEY: order}
+        totals = []
+
+        def orchestrator(daily, modules, *args, **kwargs):
+            total = 100 if totals else 80
+            totals.append(total)
+            roam = next(m for m in modules if m.module_id == 'roam')
+            roam.inspect_list(total, None)
+            return NS(run=lambda: self.later(ModuleStatus.COMPLETED, ModuleStatus.SKIPPED_NO_WORK))
+
+        with patch.object(module.daily_order, 'shown', True), patch.object(module, 'DailyOrchestrator', orchestrator), \
+             patch.object(module.og, 'my_app', MagicMock(), create=True), patch.object(module, 'ActionJournal'), \
+             patch.object(task, 'check_runtime'), patch.object(roam_list, 'scan') as scan:
+            task.run()
+        self.assertEqual(totals, [80, 100])
+        scan.assert_not_called()
+
+    def test_training_uses_local_settings_and_checks_current_permission(self):
+        from src.tasks import DailyUnifiedTask as module
+        from src.daily_flow.roam_runner import training_config
+        training = module.training_run
+        task = module.DailyUnifiedTask(executor=MagicMock(), app=None)
+        task.config = {'城中漫游/足迹': True, '足迹自动补满': True, '补满可用精力': True,
+                       training.TARGET: '日常筹备', '日常筹备': '实战锻炼', training.ALLOW: True,
+                       training.RATE: training.SINGLE, training.BUDGET: 180}
+        task.checkpoint_journal = MagicMock()
+        settings, reason = training_config(task.config, 90)
+        self.assertFalse(reason)
+
+        def orchestrator(daily, modules, *args, **kwargs):
+            self.assertEqual(modules[0].target, '实战锻炼')
+            self.assertEqual(daily.config[training.BUDGET], 90)
+            self.assertEqual(task.config[training.BUDGET], 180)
+            daily.check_exit_policy()
+            task.config[training.ALLOW] = False
+            with self.assertRaisesRegex(RuntimeError, '授权已变化'):
+                daily.check_exit_policy()
+            report = DailyReport.create().finish('completed')
+            report.modules.append(ModuleResult('training', ModuleStatus.COMPLETED, '历练'))
+            return NS(run=lambda: report)
+
+        with patch.object(module, 'DailyOrchestrator', orchestrator), patch.object(task, 'check_exit_policy', lambda: None):
+            self.assertFalse(task.topup_training(settings, DailyReport.create()))
+        self.assertFalse(task.config[training.ALLOW])
+        self.assertEqual(task.config[training.BUDGET], 180)
 
     def test_new_rewards_replace_the_earlier_result(self):
         rounds, report, info = self.play(self.later(ModuleStatus.SKIPPED_NO_WORK, ModuleStatus.COMPLETED))

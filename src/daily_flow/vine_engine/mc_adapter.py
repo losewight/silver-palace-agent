@@ -21,7 +21,8 @@ BASE = {
 CROWN_FLAGS = {'血亲之冠': 'bloodline_crown', '孪生之冠': 'twin_crown', '默契之冠': 'tacit_crown',
                '承继之冠': 'inherit_crown', '互斥集': 'mutual_exclusion', '同谋': 'conspirator'}
 # ok-sp 知情者名 -> 内核成长累计。ok-sp 把累计成长记在知情者的 red 字段，内核按规则栈结算，二者只取一处。
-GROWTH_STACKS = {'双射之冠': 'shuang_she_crown', '饱和集': 'bao_he_ji'}
+GROWTH_STACKS = {'双射之冠': 'shuang_she_crown', '饱和集': 'bao_he_ji',
+                 '孤行之冠': 'gu_xing_crown', '稳定结构': 'wen_ding_jie_gou'}
 # ok-sp 商店可买、内核原项目没有对应规则的三名知情者。
 LOCAL_RULES = {'苦修': 'ku_xiu', '节俭': 'jie_jian', '跳跃': 'tiao_yue'}
 VALID_RANKS = frozenset('23456789TJQKA')

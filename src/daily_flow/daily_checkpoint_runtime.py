@@ -1,7 +1,7 @@
 """一键日常实际运行时的断点进度落盘器（Part of #376）。
 
 边界与约定：
-- 复用 daily_resume.py（#408）的 from_daily_report / CheckpointStore / BudgetSnapshot / compute_config_digest，
+- 复用 daily_resume.py（#408）的 from_daily_report / CheckpointStore / compute_config_digest，
   不另写预算、脱敏或待核规则，不重复实现任务队列。
 - 纯流程层独立模块，不导入 OK、Qt、pywin32、任务入口或界面代码，与开放中的 #435 / #448 / #449 零冲突。
 - 仅在真正取得执行运行权后才允许写入；未取得运行权、并发重复启动、过期轮次回调和原子写失败绝不覆盖有效旧断点。
@@ -10,7 +10,9 @@
 """
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import replace
+from math import isfinite
 from pathlib import Path
 from threading import Lock
 from typing import Callable, Iterable
@@ -18,7 +20,6 @@ from typing import Callable, Iterable
 from src.daily_flow import daily_order
 from src.daily_flow.contracts import ModuleResult, ModuleStatus
 from src.daily_flow.daily_resume import (
-    BudgetSnapshot,
     CheckpointError,
     CheckpointStore,
     DEFAULT_CHECKPOINT_PATH,
@@ -26,35 +27,66 @@ from src.daily_flow.daily_resume import (
     compute_config_digest,
     from_daily_report,
 )
+from src.daily_flow.journal import (
+    ActionJournal,
+    DEFAULT_PENDING_PATH,
+    LEGACY_ESTATE_PENDING_PATH,
+)
+from src.daily_flow import roam_topup
 from src.daily_flow.report import DailyReport
+from src.daily_flow.resume_budget import (
+    SHARED_BUDGET_ENABLED_KEY, SHARED_BUDGET_LIMIT_KEYS, BudgetSnapshot, snapshot_shared_budget,
+)
 from src.daily_flow.window_retry import INTERRUPTIONS
 
-# 与已合入主线的 src/daily_resume_dialog.py 保持一致的白名单配置摘要键（不含账号、UID、凭据或自由文本）
+# 基础日常与历练配置摘要白名单键（不含账号、UID、凭据或自由文本）
 DIGEST_OPTION_KEYS = (
     '自动历练', '历练目标', '日常筹备', '潜质探索', '行装整顿', '手法积累', '重案回顾',
     '领取倍率', '本轮精力预算（0仅单场）', '预留精力（0不预留）', '体力药上限（每次运行，0不用）',
-    '保存执行报告', '总超时（秒）',
+    '保存执行报告', '总超时（秒）', roam_topup.ENABLED_KEY, roam_topup.WOLF, roam_topup.HOTEL,
 )
 
-# 待 #435 / #448 合入后统一并入双端摘要的消费授权与共享预算白名单键
+# 主任务消费授权与跨任务共享预算白名单键（对齐 gift_plan / training_run / #435 reward_budget）
 SPENDING_DIGEST_OPTION_KEYS = (
-    '允许消耗精力领奖',
-    '每日送礼', '每天送几个人', '每人送几件', '礼物不够就去买', '先买哪种', '古董币至少留多少', '最多花多少古董币', '不喜欢的也送',
+    '允许消耗精力领奖', roam_topup.IDLE, roam_topup.ENERGY,
+    '每日送礼', '每天送几个人', '每人送几件', '礼物不够就去买', '先买哪种',
+    '古董币至少留多少', '最多花多少古董币', '只送给这些人', '不送这些人', '不喜欢的也送',
     '跨任务共享预算', '共享精力上限', '共享精力预留', '共享空闲行程上限', '共享空闲行程预留',
 )
 
-# 追加玩法中影响消费与领取授权的白名单标量键
-EXTRA_SPEND_KEYS = (
-    '领取次数',
-    '消耗模式',
-    '部分领取次数',
-    '刷取次数',
-    '自动领取宝箱奖励',
-    '领奖倍率',
-)
+# 已选追加玩法中影响消费、领奖、印章与倍率的按模块白名单键（未勾选玩法的设置不纳入本轮摘要）
+EXTRA_SPENDING_KEYS_BY_MODULE: dict[str, tuple[str, ...]] = {
+    'extra_hotel': ('刷取次数', '自动领取宝箱奖励', '领奖倍率', '四层速刷', '自动点会员特权'),
+    'extra_coffee': ('领取次数',),
+    'extra_idle': ('消耗模式', '部分领取次数'),
+    'extra_vine': ('领取次数',),
+    'extra_street': ('领取次数', '抓几个就停'),
+}
+
+# 追加玩法白名单总键集合（向后兼容旧常量导入）
+EXTRA_SPEND_KEYS = tuple(dict.fromkeys(
+    key for keys in EXTRA_SPENDING_KEYS_BY_MODULE.values() for key in keys
+))
 
 _ACTIVE_RUN_LOCK = Lock()
 _ACTIVE_RUN_TOKEN: object | None = None
+
+
+def _safe_digest_value(value: object) -> tuple[bool, object]:
+    """仅提取可稳定序列化且不含复杂对象的白名单配置值（只参与单向哈希，绝不落盘原文）。"""
+    if value is None or isinstance(value, (bool, int, str)):
+        return True, value
+    if isinstance(value, float):
+        return (True, value) if isfinite(value) else (False, None)
+    if isinstance(value, (list, tuple)):
+        items = []
+        for item in value:
+            if item is None or isinstance(item, (bool, int, str)):
+                items.append(item)
+            elif isinstance(item, float) and isfinite(item):
+                items.append(item)
+        return True, items
+    return False, None
 
 
 def checkpoint_path_for(config_file: Path | str | None = None, *, config_folder: Path | str | None = None) -> Path:
@@ -66,47 +98,148 @@ def checkpoint_path_for(config_file: Path | str | None = None, *, config_folder:
     return DEFAULT_CHECKPOINT_PATH
 
 
-def extra_spending_options(daily, config: dict | None) -> dict[str, object]:
-    """只读采集当前已勾选追加玩法的消费/领奖设置白名单标量，不落盘完整配置或自由文本。"""
-    if daily is None or not isinstance(config, dict):
-        return {}
-    executor = getattr(daily, 'executor', None)
-    tasks = getattr(executor, 'onetime_tasks', None) or ()
-    if not tasks:
+def extra_spending_options(
+    daily,
+    config: Mapping | None,
+    *,
+    extra_configs: Mapping[str, Mapping] | None = None,
+    ordered_ids: Iterable[str] | None = None,
+) -> dict[str, object]:
+    """只读采集当前已勾选追加玩法的消费/领奖设置白名单值，不落盘完整配置或自由文本。
+
+    仅采集已勾选追加玩法自身对应的白名单键；未勾选玩法的设置变化不影响本轮摘要。
+    显式传入 extra_configs 时优先覆盖对应模块，其余已勾选模块从 daily.executor.onetime_tasks 读取。
+    """
+    if not isinstance(config, Mapping):
         return {}
     from src.daily_flow import extras  # 局部导入，避免包级循环依赖
+
+    selected_ids: list[str] = []
+    if ordered_ids is not None:
+        for mod_id in ordered_ids:
+            if mod_id in daily_order.EXTRAS and mod_id not in selected_ids:
+                selected_ids.append(mod_id)
+    else:
+        for label in extras.chosen(config):
+            mod_id = extras.IDS.get(label)
+            if mod_id and mod_id not in selected_ids:
+                selected_ids.append(mod_id)
+        for mod_id, label in daily_order.EXTRAS.items():
+            if config.get(label) is True and mod_id not in selected_ids:
+                selected_ids.append(mod_id)
+
+    if not selected_ids:
+        return {}
+
+    executor = getattr(daily, 'executor', None) if daily is not None else None
+    has_tasks = bool(getattr(executor, 'onetime_tasks', None))
     collected: dict[str, object] = {}
-    for label in extras.chosen(config):
-        mod_id = extras.IDS.get(label)
-        if not mod_id:
+
+    for mod_id in sorted(selected_ids):
+        allowed_keys = EXTRA_SPENDING_KEYS_BY_MODULE.get(mod_id, ())
+        if not allowed_keys:
             continue
-        other = extras.task_of(daily, label)
-        other_cfg = getattr(other, 'config', None)
-        if not isinstance(other_cfg, dict):
+        other_cfg = None
+        if isinstance(extra_configs, Mapping) and mod_id in extra_configs:
+            candidate = extra_configs.get(mod_id)
+            if isinstance(candidate, Mapping):
+                other_cfg = candidate
+        elif has_tasks:
+            label = daily_order.EXTRAS.get(mod_id)
+            if label and label in extras.TASKS:
+                other = extras.task_of(daily, label)
+                candidate = getattr(other, 'config', None)
+                if isinstance(candidate, Mapping):
+                    other_cfg = candidate
+        if not isinstance(other_cfg, Mapping):
             continue
-        for key in EXTRA_SPEND_KEYS:
+        for key in allowed_keys:
             if key not in other_cfg:
                 continue
-            val = other_cfg.get(key)
-            if isinstance(val, (bool, int, float, str, type(None))):
-                collected[f'extra:{mod_id}:{key}'] = val
+            ok, safe_val = _safe_digest_value(other_cfg.get(key))
+            if ok:
+                collected[f'extra:{mod_id}:{key}'] = safe_val
     return collected
 
 
+# 历练精力消耗计划（#488）：计划生效时，模式、次数消耗/全部消耗清单（含目标顺序）与「领取倍率」
+# 共同决定本轮实际授权与扣费，任一项改变都必须让旧断点失效。只在计划真正生效时追加；「旧版预算」
+# 与旧式普通设置继续由上面的旧预算/预留/授权/倍率/旧目标键描述，不因升级新增的默认键（全部消耗
+# + 两份空清单）而失效；畸形清单也按原值入摘要，绝不放宽为可执行。
+def training_plan_digest_options(config: Mapping | None) -> dict[str, object]:
+    """按生效中的历练消耗计划提取模式、两份清单（保持配置顺序）与倍率，供保存与预览共用摘要。"""
+    if not isinstance(config, Mapping):
+        return {}
+    from src.daily_flow import consumption_plan as plan
+    if roam_topup.ENERGY in roam_topup.allowed(config):
+        config = {**config, '自动历练': True}
+    if not plan.new_plan_active(config):
+        return {}
+    mode = config.get(plan.TRAIN_MODE_KEY)
+    options: dict[str, object] = {plan.TRAIN_MODE_KEY: mode}
+    entries = plan.training_count_entries_from_config(config)
+    if entries is None:
+        options[plan.TRAIN_COUNT_PLAN_KEY] = str(config.get(plan.TRAIN_COUNT_PLAN_KEY, ''))
+    else:
+        # 列表顺序就是执行顺序：副本与对应预计消耗任何变化都要改变摘要。
+        options[plan.TRAIN_COUNT_PLAN_KEY] = [[target, energy] for target, energy in entries]
+    targets = plan.training_all_targets_from_config(config)
+    if targets is None:
+        options[plan.TRAIN_ALL_PLAN_KEY] = str(config.get(plan.TRAIN_ALL_PLAN_KEY, ''))
+    else:
+        options[plan.TRAIN_ALL_PLAN_KEY] = list(targets)
+    ok, rate = _safe_digest_value(config.get(plan.RATE_KEY))
+    if ok:
+        options[plan.RATE_KEY] = rate
+    return options
+
+
+# 重案回顾（每周）的新消耗计划：只有真正会执行时，开关/模式/生效次数/阶段才代表
+# 本轮授权。默认关闭、未选择消耗方式或清单无效时整项不追加，保证旧断点（包括升级后
+# 才补上的 False/「未选择」/0 次默认键）摘要不因新增默认值而失效；一旦开始生效，
+# 任一生效值改动都必须让旧授权失效，与历练计划共用这套保存/预览摘要。
+_WEEKLY_TOGGLE_KEY = '自动重案回顾'
+_WEEKLY_STAGE_KEY = '重案回顾阶段'
+
+
+def weekly_plan_digest_options(config: Mapping | None) -> dict[str, object]:
+    """按生效中的重案回顾计划提取开关、方式、实际次数/顺序与阶段，供断点摘要使用。"""
+    if not isinstance(config, Mapping):
+        return {}
+    from src.daily_flow import consumption_plan as plan
+    toggle_present = _WEEKLY_TOGGLE_KEY in config
+    if toggle_present and config.get(_WEEKLY_TOGGLE_KEY) is not True:
+        return {}
+    weekly = plan.weekly_plan(config)
+    if not weekly.ok:
+        return {}
+    # weekly_plan 已按实际优先级选用旧逐行清单或界面上的两个次数；摘要也只看
+    # 这份生效结果，被覆盖的闲置次数改动不会无谓地让有效断点失效。
+    allocations = tuple((str(dungeon), int(count)) for dungeon, count in weekly.allocations)
+    options: dict[str, object] = {plan.WEEK_MODE_KEY: config.get(plan.WEEK_MODE_KEY)}
+    if toggle_present:
+        options[_WEEKLY_TOGGLE_KEY] = True
+    for dungeon, key in plan.WEEK_COUNT_KEYS.items():
+        options[key] = sum(count for target, count in allocations if target == dungeon)
+    options[plan.WEEK_COUNT_PLAN_KEY] = [[target, count] for target, count in allocations if count > 0]
+    options[_WEEKLY_STAGE_KEY] = config.get(_WEEKLY_STAGE_KEY, '最高已解锁')
+    return options
+
+
 def plan_order_and_digest(
-    config: dict | None,
+    config: Mapping | None,
     *,
     daily=None,
-    extra_configs: dict[str, dict] | None = None,
+    extra_configs: Mapping[str, Mapping] | None = None,
     fallback_order: Iterable[str] = (),
-    include_spending_keys: bool = False,
+    include_spending_keys: bool = True,
 ) -> tuple[tuple[str, ...], str]:
-    """按 daily_order.arranged(config) 提取本轮有序模块标识及稳定配置摘要。
+    """按 daily_order.arranged(config) 提取本轮有序模块标识及稳定配置摘要（保存端与预览端共用）。
 
-    默认键集合与已合入的 daily_resume_dialog.current_order_and_digest 完全一致；
-    include_spending_keys=True 供后续与 #435/#448 双端对齐时纳入消费授权与共享预算键。
+    默认包含主任务消费授权、跨任务共享预算以及已选追加玩法的消费与倍率设置，
+    确保任一消费授权变动都会改变摘要，旧授权不得静默沿用。
     """
-    if not isinstance(config, dict):
+    if not isinstance(config, Mapping):
         ordered = tuple(dict.fromkeys(str(m) for m in fallback_order if m))
         return ordered, compute_config_digest(ordered)
 
@@ -126,23 +259,25 @@ def plan_order_and_digest(
             if text and text not in ordered_ids:
                 ordered_ids.append(text)
 
-    keys = (*DIGEST_OPTION_KEYS, *SPENDING_DIGEST_OPTION_KEYS) if include_spending_keys else DIGEST_OPTION_KEYS
-    options: dict[str, object] = {k: config.get(k) for k in keys if k in config}
-    if include_spending_keys:
-        if extra_configs:
-            for mod_id in sorted(extra_configs.keys()):
-                if mod_id not in ordered_ids:
-                    continue
-                cfg = extra_configs.get(mod_id)
-                if not isinstance(cfg, dict):
-                    continue
-                for key in EXTRA_SPEND_KEYS:
-                    if key in cfg and isinstance(cfg[key], (bool, int, float, str, type(None))):
-                        options[f'extra:{mod_id}:{key}'] = cfg[key]
-        elif daily is not None:
-            options.update(extra_spending_options(daily, config))
-
     ordered = tuple(ordered_ids)
+    keys = (*DIGEST_OPTION_KEYS, *SPENDING_DIGEST_OPTION_KEYS) if include_spending_keys else DIGEST_OPTION_KEYS
+    options: dict[str, object] = {}
+    for key in keys:
+        # 旧设置补入默认值后，关闭补满的断点仍可沿用。
+        if key in roam_topup.DEFAULTS and not roam_topup.enabled(config):
+            continue
+        if key not in config:
+            continue
+        ok, safe_val = _safe_digest_value(config.get(key))
+        if ok:
+            options[key] = safe_val
+    if include_spending_keys:
+        options.update(extra_spending_options(
+            daily, config, extra_configs=extra_configs, ordered_ids=ordered,
+        ))
+        options.update(training_plan_digest_options(config))
+        options.update(weekly_plan_digest_options(config))
+
     return ordered, compute_config_digest(ordered, options)
 
 
@@ -255,6 +390,17 @@ def _extract_partial_remaining(report: DailyReport) -> dict[str, int | None]:
     return out
 
 
+def _extract_budget_config(config: Mapping | None) -> dict[str, object] | None:
+    """只提取白名单中的共享预算开关、上限与预留键值，不持有完整配置。"""
+    if not isinstance(config, Mapping):
+        return None
+    out: dict[str, object] = {}
+    for key in (SHARED_BUDGET_ENABLED_KEY, *SHARED_BUDGET_LIMIT_KEYS):
+        if key in config:
+            out[key] = config.get(key)
+    return out
+
+
 class RuntimeCheckpointRecorder:
     """管理一轮一键日常的断点保存生命周期。
 
@@ -276,8 +422,11 @@ class RuntimeCheckpointRecorder:
         cycle_key: str = '',
         account_digest: str = '',
         budget_supplier: Callable[[], object] | None = None,
+        budget_config: Mapping | None = None,
+        journal_supplier: Callable[[], ActionJournal | None] | None = None,
         extra_modules_supplier: Callable[[], Iterable[ModuleResult]] | None = None,
         on_error: Callable[[Exception], None] | None = None,
+        persist: bool = True,
     ):
         self.store = store
         self.order = tuple(dict.fromkeys(str(m) for m in order if m))
@@ -285,13 +434,19 @@ class RuntimeCheckpointRecorder:
         self.cycle_key = str(cycle_key or '')
         self.account_digest = str(account_digest or '')
         self._budget_supplier = budget_supplier
+        self._budget_config = _extract_budget_config(budget_config)
+        self._journal_supplier = journal_supplier
         self._extra_modules_supplier = extra_modules_supplier
         self._on_error = on_error
+        # 独立入口（如单独运行重案回顾周本）仍可取得共享轮次权、执行待核预检，
+        # 但不得写入或改动一键日常的 daily-resume.json。
+        self.persist = persist is True
         self._token = object()
         self._owns_run = False
         self._activated = False
         self._closed = False
         self._last_signature: tuple | None = None
+        self._last_budget: BudgetSnapshot | None = None
         self.save_count = 0
 
     @property
@@ -333,9 +488,13 @@ class RuntimeCheckpointRecorder:
 
     def _current_budget(self) -> BudgetSnapshot:
         raw = self._budget_supplier() if callable(self._budget_supplier) else None
-        if raw is None:
-            return BudgetSnapshot(enabled=True, confirmed=False, source='unconnected')
-        return BudgetSnapshot.from_shared_budget(raw)
+        journal = self._journal_supplier() if callable(self._journal_supplier) else None
+        return snapshot_shared_budget(
+            raw,
+            config=self._budget_config,
+            journal=journal,
+            checkpoint_budget=self._last_budget,
+        )
 
     def save(
         self,
@@ -346,6 +505,8 @@ class RuntimeCheckpointRecorder:
     ) -> bool:
         """原子保存当前最少必要进度。未授权、已关闭、无变化或保存失败时安全返回 False。"""
         if (
+            not self.persist
+            or
             not self._owns_run
             or self._closed
             or _ACTIVE_RUN_TOKEN is not self._token
@@ -373,6 +534,7 @@ class RuntimeCheckpointRecorder:
                 return False
             self.store.save(checkpoint)
             self._last_signature = sig
+            self._last_budget = checkpoint.budget
             self.save_count += 1
             return True
         except (CheckpointError, OSError, ValueError) as error:
@@ -393,13 +555,16 @@ class RuntimeCheckpointRecorder:
 
 def create_recorder_for_task(
     task,
-    config: dict | None,
+    config: Mapping | None,
     *,
     fallback_order: Iterable[str] = (),
+    extra_configs: Mapping[str, Mapping] | None = None,
     store: CheckpointStore | None = None,
+    journal: ActionJournal | None = None,
     cycle_key: str = '',
     account_digest: str = '',
-    include_spending_keys: bool = False,
+    include_spending_keys: bool = True,
+    persist: bool = True,
 ) -> RuntimeCheckpointRecorder:
     """按任务配置构造与同配置目录绑定的运行时断点记录器，缺可靠依据时保持未知。"""
     active_store = store or getattr(task, 'checkpoint_store', None)
@@ -409,6 +574,7 @@ def create_recorder_for_task(
     order, digest = plan_order_and_digest(
         config,
         daily=task,
+        extra_configs=extra_configs,
         fallback_order=fallback_order,
         include_spending_keys=include_spending_keys,
     )
@@ -418,6 +584,18 @@ def create_recorder_for_task(
         if callable(log_warning):
             log_warning(f'断点进度写入失败（已保留原有记录）：{type(err).__name__}', screenshot=False)
 
+    def _resolve_journal() -> ActionJournal | None:
+        if journal is not None:
+            return journal
+        attached = getattr(task, 'checkpoint_journal', None)
+        if attached is not None:
+            return attached
+        folder = active_store.path.parent
+        return ActionJournal(
+            folder / DEFAULT_PENDING_PATH.name,
+            legacy_path=folder / LEGACY_ESTATE_PENDING_PATH.name,
+        )
+
     return RuntimeCheckpointRecorder(
         active_store,
         order,
@@ -425,6 +603,9 @@ def create_recorder_for_task(
         cycle_key=cycle_key,
         account_digest=account_digest,
         budget_supplier=lambda: getattr(task, 'shared_budget', None),
+        budget_config=config,
+        journal_supplier=_resolve_journal,
         extra_modules_supplier=lambda: getattr(task, '_build_skips', ()),
         on_error=_warn,
+        persist=persist,
     )

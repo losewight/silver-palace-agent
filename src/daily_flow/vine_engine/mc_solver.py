@@ -182,7 +182,7 @@ class _FastHandScorer:
             self.has_fu_she: bool = ("fu_she" in slot_rids)
             self.has_qun_xiang: bool = ("qun_xiang" in slot_rids)
             self.has_unscored_rule: bool = (not self.has_fu_she) and (
-                "qi_zi_crown" in slot_rids or "gu_xing_crown" in slot_rids
+                "qi_zi_crown" in slot_rids or "gu_xing_crown" in slot_rids or "wen_ding_jie_gou" in slot_rids
             )
         else:
             self.card_rules = {k: v for k, v in self.rules.items() if k in CARD_PHASE_RULES}
@@ -190,7 +190,9 @@ class _FastHandScorer:
             self.has_fu_she = self.rules.get("fu_she", 0) > 0
             self.has_qun_xiang = self.rules.get("qun_xiang", 0) > 0
             self.has_unscored_rule = (not self.has_fu_she) and (
-                self.rules.get("qi_zi_crown", 0) > 0 or self.rules.get("gu_xing_crown", 0) > 0
+                self.rules.get("qi_zi_crown", 0) > 0
+                or self.rules.get("gu_xing_crown", 0) > 0
+                or self.rules.get("wen_ding_jie_gou", 0) > 0
             )
 
         r_ji = self.card_rules.get("ji_shu_zhi_shang", 0)
@@ -350,7 +352,12 @@ class _FastHandScorer:
                         first = rid not in seen_g
                         seen_g.add(rid)
                         base = float(self.stacks.get(rid, 0)) if first else 0.0
-                        ops.append(("c_gu_xing", base))
+                        ops.append(("c_gu_xing", 5.0 + base))
+                    elif rid == "wen_ding_jie_gou":
+                        first = rid not in seen_g
+                        seen_g.add(rid)
+                        base = float(self.stacks.get(rid, 0)) if first else 0.0
+                        ops.append(("c_wen_ding", base))
                     elif rid == "qi_zi_crown":
                         ops.append(("r_unsc", 20))
                     elif rid == "zui_hou_yi_zhan":
@@ -399,6 +406,7 @@ class _FastHandScorer:
             unsc_c = 0.0
             er_jin_c = 0.0
             bao_he_c = 0.0
+            wen_ding_c = 0.0
             for rid, cnt in self.rules.items():
                 if rid == "qi_zi_crown":
                     unsc_r += 20 * cnt
@@ -408,10 +416,13 @@ class _FastHandScorer:
                     er_jin_c += 15.0 * cnt
                 elif rid == "bao_he_ji":
                     bao_he_c += 4.0 * cnt
+                elif rid == "wen_ding_jie_gou":
+                    wen_ding_c += 10.0 * cnt
             self._legacy_unsc_r = unsc_r
             self._legacy_unsc_c = unsc_c
             self._legacy_er_jin_c = er_jin_c
             self._legacy_bao_he_c = bao_he_c
+            self._legacy_wen_ding_c = wen_ding_c
             for ht in range(9):
                 nm = _HT_NAMES[ht]
                 is_f = _HT_IS_FLUSH[ht]
@@ -465,6 +476,8 @@ class _FastHandScorer:
                     elif rid == "jie_lv_crown":
                         rb += int(self.stacks.get(rid, 0) + (15 * cnt if is_s else 0))
                     elif rid == "gu_xing_crown":
+                        ca += float(5 * cnt + self.stacks.get(rid, 0))
+                    elif rid == "wen_ding_jie_gou":
                         ca += float(self.stacks.get(rid, 0))
                     elif rid == "zui_hou_yi_zhan":
                         if self.zui_hou_active:
@@ -505,6 +518,8 @@ class _FastHandScorer:
                 cred += self._legacy_er_jin_c
             if sc_len == 5 and self._legacy_bao_he_c:
                 cred += self._legacy_bao_he_c
+            if unscored == 2 and self._legacy_wen_ding_c:
+                cred += self._legacy_wen_ding_c
             return int(rumor_total * cred + 1e-9)
 
         if self.has_ordered_card_phase:
@@ -596,6 +611,8 @@ class _FastHandScorer:
                 rumor_total += op[1] * unscored
             elif tag == "c_gu_xing":
                 cred += op[1] + 4.0 * unscored
+            elif tag == "c_wen_ding":
+                cred += op[1] + (10.0 if unscored == 2 else 0.0)
         return int(rumor_total * cred + 1e-9)
 
     def _best_score_exact(self, cids: List[int], cap: Optional[int] = None) -> int:
@@ -1622,7 +1639,7 @@ def _attach_free_kickers(
     if max_extra <= 0 or len(hand) <= len(play_cards):
         return play_cards, []
     rules = mods.owned_rules or {}
-    if any(r in rules for r in ("qi_zi_crown", "gu_xing_crown", "fu_she")):
+    if any(r in rules for r in ("qi_zi_crown", "gu_xing_crown", "wen_ding_jie_gou", "fu_she")):
         return play_cards, []
 
     smeared = bool(rules.get("tong_meng"))

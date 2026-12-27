@@ -87,7 +87,7 @@ class AgentBridgeCatalogTests(unittest.TestCase):
         self.assertEqual(hotel_fields['自动续打下一难度'], {'type': 'bool', 'default': False})
         vine_fields = tasks['VineTask']['fields']
         self.assertEqual(vine_fields['快速连选多张牌'], {'type': 'bool', 'default': True})
-        self.assertEqual(vine_fields['自动开启二倍速'], {'type': 'bool', 'default': True})
+        self.assertEqual(vine_fields['两倍速出牌'], {'type': 'bool', 'default': True})
 
 
 class DailyStatusClassificationTests(unittest.TestCase):

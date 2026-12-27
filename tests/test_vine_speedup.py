@@ -1,30 +1,20 @@
-"""红藤快速连选多张牌与自动二倍速（合成测试）。
+"""红藤快速连选多张牌（合成测试）。
 
 仅合成测试：复用 tests/test_vine_receipt.py 的 Table / H0 / H1 / 点击键位，
 run_activity、vine.Player、vine_recog.selection_matches、WindowRetry 均为真实实现。
+倍速切换已统一使用上游模板方案 vine_speed.TableSpeed（见 tests/test_vine_speed.py）。
 """
 import unittest
-from types import SimpleNamespace as NS
-from unittest.mock import Mock, patch
 
-import numpy as np
-
-from src.daily_flow.actions import acquire_window_lease
-from src.daily_flow.activities import _VineRecheckMiss, run_activity
-from src.daily_flow.modules import vine
 from src.daily_flow.modules.vine_recog import card_center_x
 from src.daily_flow.window_retry import WindowTemporarilyBlocked
 from tests.test_vine_receipt import (
-    DISCARD_KEY, H0, H1, NOTICE, PLAY_KEY, Table, select,
+    DISCARD_KEY, H0, H1, PLAY_KEY, Table, select,
 )
 
 DISCARD3 = ('discard', (0, 1, 2), '弃牌', 0)
 PLAY1 = ('play', (0,), '散证', 30)
 PLAY5 = ('play', (0, 1, 2, 3, 4), '同族', 50)
-SPEED_POINT = (206, 58)
-SPEED_KEY = ('activity_speed', SPEED_POINT)
-SCORE_BOX = (1496, 137, 1896, 181)
-SIZE_BOX = (897, 979, 1031, 1048)
 
 
 def deselect(i):
@@ -51,39 +41,6 @@ class RecordingTable(Table):
 
     def op_labels(self):
         return [c.args[1] for c in self.task.info_set.call_args_list if c.args[0] == '当前操作']
-
-
-class SpeedTable(RecordingTable):
-    """牌桌左上倍速 OCR 替身；点击倍速按钮后返回 2.0x。"""
-
-    def __init__(self, *args, speed='1.0x', **kw):
-        super().__init__(*args, **kw)
-        self.speed = speed
-        self.speed_reads = 0
-        self.task.ocr = Mock(return_value=[])
-
-    def click(self, key, point, guard):
-        super().click(key, point, guard)
-        if key == 'activity_speed' and tuple(point) == SPEED_POINT:
-            self.speed = '2.0x'
-
-    def run(self):
-        def text(frame, task, box):
-            scene = self.scene_of(frame)
-            if box[:2] == SCORE_BOX[:2]:
-                return scene.text.get('score', '我方1200对方8000' if scene.cards else '')
-            if box == SIZE_BOX:
-                return scene.text.get('size', '')
-            if box == vine.SPEED_BOX:
-                self.speed_reads += 1
-                return self.speed
-            return ''
-        with patch('src.daily_flow.activities.monotonic', side_effect=lambda: self.clock.now), \
-                patch.object(vine, '_text', new=text), \
-                patch.object(vine, 'read_round', new=lambda text: 1), \
-                acquire_window_lease() as lease:
-            return run_activity(self.task, self.native, lease, NS(assert_clear=Mock()), 'vine',
-                                self.make_player, ())
 
 
 class BatchSelectTests(unittest.TestCase):
@@ -213,74 +170,6 @@ class ForeignRaiseTable(RecordingTable):
                 and point[0] == card_center_x(8, 2)):
             self.foreign_added = True
             self.raised = tuple(sorted(set(self.raised) | {5}))
-
-
-class ReadSpeedTests(unittest.TestCase):
-    @staticmethod
-    def frame():
-        return np.zeros((1080, 1920, 3), np.uint8)
-
-    @staticmethod
-    def task(text):
-        return NS(ocr=lambda frame=None, threshold=0, log=True, screenshot=True, **kw:
-                  [NS(name=text)] if text else [])
-
-    def test_read_speed_formats(self):
-        cases = (('1.0x', '1.0x'), ('1x', '1.0x'), ('2.0x', '2.0x'), ('2x', '2.0x'),
-                 ('1.0x/2.0x', None), ('', None))
-        for text, expected in cases:
-            with self.subTest(text=text):
-                self.assertEqual(vine.read_speed(self.frame(), self.task(text)), expected)
-        self.assertIsNone(vine.read_speed(self.frame(), None))
-        self.assertIsNone(vine.read_speed(np.zeros((720, 1280, 3), np.uint8), self.task('1.0x')))
-
-
-class SpeedToggleTests(unittest.TestCase):
-    def test_one_x_is_read_twice_with_recheck_then_toggled_once_and_plays_hand(self):
-        t = SpeedTable([H0], {H0: PLAY1}, speed='1.0x')
-        t.task.config['自动开启二倍速'] = True
-        result = t.run()
-        self.assertEqual(t.speed_reads, 3)
-        self.assertEqual(t.inputs, [SPEED_KEY, select(0), PLAY_KEY])
-        self.assertEqual(t.submits(), [PLAY_KEY])
-        self.assertEqual(t.speed, '2.0x')
-        self.assertEqual([c.args[1] for c in t.task.info_set.call_args_list if c.args[0] == '红藤倍速'],
-                         ['检测到 1.0x，已点击切换至 2.0x'])
-        self.assertIn('确认提示', result)
-
-    def test_already_two_x_stops_checking_after_one_read(self):
-        t = SpeedTable([H0], {H0: PLAY1}, speed='2.0x')
-        t.task.config['自动开启二倍速'] = True
-        result = t.run()
-        self.assertEqual(t.speed_reads, 1)
-        self.assertEqual(t.inputs, [select(0), PLAY_KEY])
-        self.assertEqual(t.submits(), [PLAY_KEY])
-        self.assertFalse(any(k[0] == 'activity_speed' for k in t.inputs))
-        self.assertIn('确认提示', result)
-
-    def test_empty_ocr_stops_checking_after_three_reads_without_speed_click(self):
-        t = SpeedTable([H0], {H0: PLAY1}, speed='')
-        t.task.config['自动开启二倍速'] = True
-        frames = {'n': 0}
-
-        def fault(h):
-            if h.phase == 'hand':
-                frames['n'] += 1
-                if frames['n'] == 4:
-                    return NOTICE
-        t.fault = fault
-        state = {'missed': False}
-
-        def before_click(h):
-            if not state['missed'] and h.native.point and h.native.point[1] == 965:
-                state['missed'] = True
-                raise _VineRecheckMiss('模拟复核未通过')
-        t.before_click = before_click
-        result = t.run()
-        self.assertEqual(t.speed_reads, 3)
-        self.assertEqual(t.inputs, [])
-        self.assertFalse(any(k[0] == 'activity_speed' for k in t.inputs))
-        self.assertIn('确认提示', result)
 
 
 if __name__ == '__main__':

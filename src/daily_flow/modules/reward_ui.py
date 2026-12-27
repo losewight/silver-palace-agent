@@ -133,24 +133,26 @@ class NativeRewardDriver:
 
 
 class NativeReader:
-    def __init__(self, task, driver, profile, mode):
+    def __init__(self, task, driver, profile, mode, *, page_reader=None):
         from src.daily_flow.frame_gate import FrameGate
         self.task, self.driver, self.profile, self.mode = task, driver, profile, mode
         self.gate = FrameGate()
-        self.stamp = None
+        self.stamp = self.frame = None
+        self.read_page = page_reader(mode) if page_reader else None
 
-    def __call__(self):
+    def __call__(self, *, exit_page=None):
         self.driver.guard()
         native = self.driver.native
         native.check()
-        frame = self.task.next_frame()
+        # 待核验时直接向框架取帧，避免任务取帧时自动点击「模式切换」弹窗。
+        frame = self.task.executor.next_frame() if exit_page else self.task.next_frame()
         # A real path needs a reviewed source timestamp, not an object-only fallback.
         stamp = getattr(self.task.executor, '_last_frame_time', None)
         if (not isinstance(stamp, (int, float)) or not isfinite(stamp) or stamp <= 0
                 or (self.stamp is not None and stamp <= self.stamp)):
             raise RuntimeError('无独立新帧证据')
         frame = self.gate.accept(frame, self.task.executor, client_size=native.size)
-        self.stamp = stamp
+        self.stamp, self.frame = stamp, frame
         from src.resolution import supported_size
         if (frame.shape[:2] != (1080,1920) or not supported_size(native.size) or
                 abs(frame.shape[1]/frame.shape[0] - 16/9) >= .045 or
@@ -160,13 +162,17 @@ class NativeReader:
         features = self.task.executor.feature_set
         if self.profile.execution_scope == PC:
             from src.daily_flow.modules.pc_ui import read_pc
-            result = read_pc(frame, self.task, features, self.mode)
+            if exit_page:
+                from src.daily_flow.mode_prompt import dialog_buttons
+                if dialog_buttons(frame):
+                    return Snapshot()
+            result = read_pc(frame, self.task, features, self.mode, read_page=self.read_page, exit_page=exit_page)
             self.driver.guard()
             native.check()
             return result
         snapshot, hit = classify(frame, features, self.profile, self.mode)
         if self.mode == 'signin' and snapshot.page == SIGN:
-            from src.daily_flow.modules.signin import parse_sign
+            from src.daily_flow.modules.signin_reader import parse_sign
             boxes = self.task.ocr(frame=frame, threshold=.75, log=False, screenshot=False)
             words = tuple(words_from_boxes(boxes, frame.shape[1], frame.shape[0]))
             icons = {day: unique_hit(frame, features, spec)
@@ -174,7 +180,7 @@ class NativeReader:
                      if f'signin:day{day:02}' in self.profile.verified_steps}
             snapshot = parse_sign(words, snapshot, icons)
         elif self.mode == 'mail' and snapshot.page == MAIL:
-            from src.daily_flow.modules.mail import read_mail_snapshot
+            from src.daily_flow.modules.mail_reader import read_mail_snapshot
             snapshot = read_mail_snapshot(frame, self.task, features, snapshot, hit, self.profile)
         self.driver.guard()
         native.check()

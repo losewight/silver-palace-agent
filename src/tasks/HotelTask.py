@@ -5,10 +5,12 @@ from src import task_settings
 from src.daily_flow import stop_outcome
 from src.tasks.CombatTask import TIMEOUT, CombatTask
 from src.daily_flow.modules import combat, hotel_difficulty, hotel_fight, hotel_roster, hotel_strategy, hotel_policy, hotel_special
-from src.daily_flow.modules.hotel import run_hotel
+from src.daily_flow.modules.hotel import GO_ON_NOTE, HAND_NOTE, run_hotel
 from src.daily_flow.modules.hotel_free import CFG_FREE
 from src.daily_flow.modules.hotel_perks import CFG_PERKS
 from src.daily_flow.modules.hotel_progress import HotelRound
+from src.daily_flow.modules.hotel_reward import BUTTONS
+from src.daily_flow.reward_budget import shared_resource
 
 CFG_RUN_COUNT = '刷取次数'
 CFG_ADVANCE = '自动续打下一难度'
@@ -74,7 +76,7 @@ class HotelTask(CombatTask):
                 CFG_PERKS: '打完攒的会员印章自动加点，不花别的货币',
                 CFG_FREE: '最后一轮退房后只领每周报酬和积分兑换，会员特权单独设置。',
                 CFG_RUN_COUNT: '连续刷取次数（1~99），1 只刷一轮；中途停机则终止。',
-                CFG_ADVANCE: '旅馆难度选「最高」时生效：一轮打完回到登记页，解锁了更高难度就自动再打一轮，直到没有新解锁。',
+                CFG_ADVANCE: '难度选「最高」时，回登记页发现新解锁更高难度就自动再打一轮。',
                 hotel_special.CFG_CLAIM_REWARD: '开启后按领奖倍率领取 5/12、12/12 宝箱（消耗精力）。',
                 hotel_special.CFG_REWARD_MULT: '自动领奖倍率：单倍 60 精力，双倍 120 精力。',
                 hotel_special.CFG_FOUR_FLOOR: '开启后在第四层精英房（5/12）自动结束本局。',
@@ -112,6 +114,12 @@ class HotelTask(CombatTask):
     def task_journal(self, journal):
         return journal.for_module('hotel') if self.config.get(hotel_special.CFG_CLAIM_REWARD) is True else journal
 
+    def shared_short(self):
+        """要领奖而共享精力额度已不够一箱时的原因：不为领不了的奖励再开一轮。"""
+        shared = shared_resource(self, 'energy') if self.config.get(hotel_special.CFG_CLAIM_REWARD) is True else None
+        multiple = self.config.get(hotel_special.CFG_REWARD_MULT, hotel_special.REWARD_MULT_SINGLE)
+        return shared.exhausted(BUTTONS[multiple][0]) if shared is not None and multiple in BUTTONS else ''
+
     def run_flow(self, native, lease, journal):
         configured = max(1, min(99, int(self.config.get(CFG_RUN_COUNT, 1) or 1)))
         total = configured
@@ -126,6 +134,8 @@ class HotelTask(CombatTask):
         try:
             while True:
                 idx += 1
+                if idx > 1 and (why := self.shared_short()):
+                    return f'已完成 {completed}/{total} 轮旅馆（末轮：{last_result}）；{why}，不再开下一轮。'
                 self._hotel_deadline = monotonic() + timeout
                 self.info_set('旅馆轮次', f'{idx}/{total}')
                 receipt = HotelRound(collect_free=idx == total and self.config.get(CFG_FREE, True) is True,
@@ -151,3 +161,12 @@ class HotelTask(CombatTask):
             return f'已完成 {completed}/{total} 轮旅馆（末轮：{last_result}）。'
         finally:
             self._hotel_deadline = None
+
+    @staticmethod
+    def show_hotel_handoff(*, waiting):
+        """等待玩家过门时持续刷新大字提示，恢复自动操作时只提示一次。"""
+        from src import log_overlay
+        if waiting:
+            log_overlay.alert(((log_overlay.WARN, HAND_NOTE[0]), (log_overlay.INFO, HAND_NOTE[1])), 4.)
+        else:
+            log_overlay.alert([(log_overlay.GOOD, GO_ON_NOTE)], 5.)

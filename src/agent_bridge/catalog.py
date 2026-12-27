@@ -24,6 +24,7 @@ from src.daily_flow.modules import (
     vine_roles,
     vine_sale,
     vine_shop,
+    vine_speed,
 )
 
 TASK_ALIASES: dict[str, str] = {
@@ -241,7 +242,7 @@ def get_catalog() -> dict:
                 vine.PAID_ADVANCE_OPTION: {'type': 'bool', 'default': True},
                 vine.RETRY_OPTION: {'type': 'int', 'min': 0, 'max': 4, 'default': 3},
                 vine.BATCH_SELECT_OPTION: {'type': 'bool', 'default': True},
-                vine.SPEED_2X_OPTION: {'type': 'bool', 'default': True},
+                vine_speed.OPTION: {'type': 'bool', 'default': True},
                 '通关后进入下一关': {'type': 'bool', 'default': True},
                 '当前关为末关': {'type': 'bool', 'default': False},
                 '末关额外次数': {'type': 'int', 'min': 0, 'max': 30, 'default': 0},

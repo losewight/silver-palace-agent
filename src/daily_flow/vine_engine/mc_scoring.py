@@ -48,6 +48,8 @@ ITEM_TO_RULE: Dict[str, str] = {
     "同盟": "tong_meng",              # 月牙=蔷薇、雪花=羽毛
     "弃子之冠": "qi_zi_crown",        # 每张不计分的打出牌 +20 传闻
     "孤行之冠": "gu_xing_crown",      # 每张不计分的打出牌永久 +4 可信度
+    "稳定结构": "wen_ding_jie_gou",   # 恰有2张不计分的打出牌永久 +10 可信度
+    "白银生长": "bai_yin_sheng_zhang",# 回合末增加线索，无直接计分加成
     "辐射": "fu_she",                 # 每张打出的牌均计分
     "上流阶层": "shang_liu_jie_ceng", # 计分时每张人物传闻 +30 传闻
     "群像": "qun_xiang",              # 所有传闻均视为人物传闻
@@ -201,7 +203,11 @@ def _rule_shang_liu(hn, sc, mods, cnt):
 
 
 def _rule_gu_xing(hn, sc, mods, cnt):
-    return (0, float(int(mods.rule_stacks.get("gu_xing_crown", 0))), 1.0)
+    return (0, float(5 * cnt + int(mods.rule_stacks.get("gu_xing_crown", 0))), 1.0)
+
+
+def _rule_wen_ding(hn, sc, mods, cnt):
+    return (0, float(int(mods.rule_stacks.get("wen_ding_jie_gou", 0))), 1.0)
 
 
 def _rule_gong_xin(hn, sc, mods, cnt):
@@ -238,6 +244,7 @@ MODIFIER_RULES: Dict[str, RuleFn] = {
     "jie_lv_crown": _rule_jie_lv,
     "shang_liu_jie_ceng": _rule_shang_liu,
     "gu_xing_crown": _rule_gu_xing,
+    "wen_ding_jie_gou": _rule_wen_ding,
 }
 
 
@@ -335,7 +342,12 @@ def _eval_growing_slot_delta(
         first = seen_growth.get(rid, 0) == 0
         seen_growth[rid] = seen_growth.get(rid, 0) + 1
         base = int(mods.rule_stacks.get(rid, 0)) if first else 0
-        return (0, float(base + 4 * unscored), 1.0)
+        return (0, float(5 + base + 4 * unscored), 1.0)
+    if rid == "wen_ding_jie_gou":
+        first = seen_growth.get(rid, 0) == 0
+        seen_growth[rid] = seen_growth.get(rid, 0) + 1
+        base = int(mods.rule_stacks.get(rid, 0)) if first else 0
+        return (0, float(base + (10 if unscored == 2 else 0)), 1.0)
     if rid == "qi_zi_crown":
         return (20 * unscored, 0.0, 1.0)
     if rid == "zui_hou_yi_zhan":
@@ -586,7 +598,10 @@ def score_hand(
                 rule_rumor += 20 * unscored * cnt
                 continue
             if rid == "gu_xing_crown":
-                rule_cred_add += float(int(mods.rule_stacks.get("gu_xing_crown", 0)) + 4 * unscored * cnt)
+                rule_cred_add += float(5 * cnt + int(mods.rule_stacks.get("gu_xing_crown", 0)) + 4 * unscored * cnt)
+                continue
+            if rid == "wen_ding_jie_gou":
+                rule_cred_add += float(int(mods.rule_stacks.get("wen_ding_jie_gou", 0)) + (10 * cnt if unscored == 2 else 0))
                 continue
             fn = MODIFIER_RULES.get(rid)
             if fn is None:

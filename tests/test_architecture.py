@@ -1,8 +1,10 @@
 """只解析源码，不导入游戏、Qt 或 OK。依赖边界见 docs/architecture.md。"""
 import ast
+import builtins
 from collections import deque
 from importlib.util import resolve_name
 from pathlib import Path
+import symtable
 import unittest
 
 
@@ -49,9 +51,7 @@ GATEWAYS = ('src.start_queue', 'src.windows', 'src.child_session_runtime')
 # 页面只持有任务入口和返回值类型，不在 UI 内执行识图、翻页或键鼠逻辑。
 PAGE_HANDOFF = {('src.gacha.page', GACHA_RUNTIME + '.run'), ('src.gacha.page', GACHA_RUNTIME + '.Result')}
 # 每个既有导入只放行一次。新调用方、其他符号及间接路径均不继承；旧引用消失要去掉记录。
-LEGACY = {
-    (MODULES + '.hotel', 'src.log_overlay'),  # 交还人工时显示提示，改由上层注入后删除
-}
+LEGACY = set()
 
 
 def check_edge(source, target):
@@ -124,6 +124,18 @@ def dependency_errors(graph, legacy=()):
 
 
 class ArchitectureTests(unittest.TestCase):
+    def test_global_names_are_defined(self):
+        for path in (ROOT / 'src').rglob('*.py'):
+            module = symtable.symtable(path.read_text(encoding='utf-8-sig'), str(path), 'exec')
+            defined = set(vars(builtins)) | {'__file__'}
+            defined.update(s.get_name() for s in module.get_symbols() if s.is_local() or s.is_imported())
+            scopes = [module]
+            for scope in scopes:
+                scopes.extend(scope.get_children())
+                used = {s.get_name() for s in scope.get_symbols() if s.is_global() and s.is_referenced()}
+                if missing := used - defined:
+                    self.fail(f'{path.relative_to(ROOT)}:{scope.get_lineno()} {scope.get_name()} 未定义 {sorted(missing)}')
+
     def test_dependency_direction(self):
         graph = dict(module_edges(path.relative_to(ROOT), path.read_bytes())
                      for path in sorted((ROOT / 'src').rglob('*.py')))
@@ -211,10 +223,12 @@ class ArchitectureTests(unittest.TestCase):
             origin + ':2 [src.bridge] -> src/bridge.py:1 [src.task_settings.ADVANCED]'])
         self.assertIn('历史依赖已消失', dependency_errors({}, {old})[0])
 
-    def test_shared_keys_cannot_reintroduce_page_or_runtime_dependencies(self):
+    def test_removed_references_cannot_reintroduce_page_or_runtime_dependencies(self):
         for source, target in (
             (FLOW + '.daily_presets', 'src.task_settings.ADVANCED'),
             (FLOW + '.stop_outcome', GACHA_RUNTIME + '.PROGRESS'),
+            (MODULES + '.hotel', 'src.log_overlay'),
+            (MODULES + '.hotel', 'src.log_overlay.alert'),
         ):
             with self.subTest(source=source):
                 self.assertTrue(check_edge(source, target))

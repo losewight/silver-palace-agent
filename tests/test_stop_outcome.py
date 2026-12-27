@@ -193,7 +193,7 @@ class CombatTests(RunCase):
                     self.raised = error
                     raise
         self.raised = None
-        with patch.object(combat, 'run_combat', run):
+        with patch.object(combat, 'run_combat', autospec=True, side_effect=run):
             sim, result, _ = fights.play('独立战斗', fights.frames(sequence), config=task.config, **options)
         if not options.get('fail_release'):
             self.assertEqual(sim.down, set(), '停止后仍有键按住')
@@ -267,12 +267,18 @@ class CombatTests(RunCase):
                         self.assertIs(self.error, value)
                 self.assertIn(f'｜{kind}：', line)
 
-    def signal(self):
+    def test_held_key_signal_keeps_the_key_and_advice(self):
+        line = self.signal('检测到按键或鼠标持续按下（Shift），停止输入。')
+        self.assertIn('手动接管：检测到按键或鼠标持续按下（Shift）', line)
+        self.assertIn('按一下再松开', line)
+        self.assertIn('Shift', self.shown[0].detail)
+
+    def signal(self, message='没有登记过的接管说明'):
         task = self.make('CombatTask')
         self.bind(task, NS(hwnd_window=self.window), NS())
 
         def run(*args):
-            raise hard_stop('没有登记过的接管说明')  # 只能从信号认出
+            raise hard_stop(message)
         task.run_flow = run
         return self.finish(task, RuntimeError)
 
@@ -425,6 +431,17 @@ class CombatTests(RunCase):
 
 
 class HotelTests(RunCase):
+    def test_door_handoff_alerts_keep_their_text_level_and_duration(self):
+        from src import log_overlay
+        task = self.make('HotelTask')
+        with patch.object(log_overlay, 'alert') as alert:
+            task.show_hotel_handoff(waiting=True)
+            alert.assert_called_once_with(((log_overlay.WARN, '请手动走进下一扇门'),
+                                           (log_overlay.INFO, '进门后松手就接着打（最多等 3 分钟）')), 4.)
+            alert.reset_mock()
+            task.show_hotel_handoff(waiting=False)
+            alert.assert_called_once_with([(log_overlay.GOOD, '自动接着打了，键盘鼠标先别动')], 5.)
+
     def stay(self, scenes, error=None, info=None, settings=None, **options):
         """用 tests/test_hotel_flow.py 的画面替身，但从 HotelTask.run 进入真实 run_hotel。"""
         real = hotel.run_hotel
@@ -666,6 +683,13 @@ class HotelTests(RunCase):
         self.assertIn('等待超时', line)
         self.assertNotIn('住宿激励', line)
         self.assertFalse(self.shown[-1].record)
+
+    def test_hotel_stop_keeps_the_full_room_reading(self):
+        scene = hotels.scene
+        self.stay([scene('unknown', (9, 12), 'II'), scene('unknown'), scene('paid')], settings={'旅馆难度': '难度 II'})
+        evidence = '本帧房号未读到；确认房号=(9, 12)，本帧=None，本帧难度=未读到；'
+        self.assertEqual(self.task.info['旅馆定位'], evidence)
+        self.assertIn('停止前证据：' + evidence, self.shown[0].detail)
 
     def test_evidence_row_is_redacted_before_the_details(self):
         evidence = '没读到选门提示，直接找门；确认房号=(1, 10)，本帧=(1, 10)；'
@@ -909,7 +933,7 @@ class TrainingSingleTests(Training):
                     self.native.click_client, self.native.activity_keys = self.game.click, self.game.keys
                     self.native.send_reward_esc, self.native.send_reward_point = self.game.esc, self.game.point
                     with patch.object(tr, 'monotonic', self.game.clock), patch.object(training_nav, 'monotonic', self.game.clock), \
-                            patch.object(tr.combat, 'run_combat', self.game.combat):
+                            patch.object(tr.combat, 'run_combat', autospec=True, side_effect=self.game.combat):
                         task.sleep = self.game.sleep
                         task.run()
         self.assertEqual(task.info[tr.STOP], '未确认历练下一步，停止操作')
@@ -1291,8 +1315,6 @@ class VineTests(RunCase):
             ('已到最后一个挑战角色，不重复循环', '已结束'), ('到达结算页，未领取。本轮核验消耗 0 点空闲行程', '已结束'),
             ('新手牌确认超过提交后 20 秒（过场，复核 2 次），未接受迟到画面，停止操作', '等待超时'),
             ('出牌或弃牌后画面未恢复（等待演出，已等 30 秒，追加复核 3 轮，复核 1 次），停止操作', '等待超时'),
-            ('新手牌确认超过提交后 30 秒（手牌 10 张的牌位还没有用实机画面核对，暂不操作，复核 0 次），未接受迟到画面，停止操作', '运行停止'),
-            ('已重新识别 3 次，手牌 10 张的牌位还没有用实机画面核对，暂不操作，停止操作', '运行停止'),
             ('已重新识别 3 次，手牌数量不清，停止操作', '页面未识别'), ('未确认出牌或弃牌次数减少，停止操作', '等待超时'),
             ('「继续」后界面未变化（已点但未换页，重试 3 次），已停止', '等待超时'),
             ('「继续」继续提示未确认（发送前复核 3 次未通过），未点击，停止操作', '识别冲突'),
@@ -1338,6 +1360,11 @@ class VineTests(RunCase):
 
 
 class KnownTextTests(unittest.TestCase):
+    def test_locked_todo_is_not_a_failure(self):
+        from src.daily_flow.failure import Kind, known_cause
+        from src.daily_flow.menu import TODO_LOCKED
+        self.assertEqual(known_cause(TODO_LOCKED).kind, Kind.NOT_RUN)
+
     def test_every_known_message_still_exists_in_the_source(self):
         """原文改了就在这里失败，而不是悄悄变成「原因未确定」。"""
         import re
@@ -1365,6 +1392,7 @@ class KnownTextTests(unittest.TestCase):
         'daily_flow/modules/activity_nav.py': ('navigate',), 'daily_flow/modules/coffee_nav.py': ('check',),
         'daily_flow/modules/combat.py': ('run_combat',), 'daily_flow/modules/hotel_fight.py': ('handoff',),
         'daily_flow/modules/hotel.py': ('stop_reason',),
+        'daily_flow/modules/hotel_wait.py': (),
         'daily_flow/modules/hotel_special.py': ('stop_reason',), 'daily_flow/modules/hotel_entry.py': (),
         'daily_flow/modules/hotel_difficulty.py': (), 'daily_flow/modules/hotel_door.py': (), 'daily_flow/modules/hotel_walk.py': (),
         'daily_flow/modules/training_run.py': ('execute', 'run_rounds', 'run_training'),
@@ -1377,11 +1405,30 @@ class KnownTextTests(unittest.TestCase):
         'daily_flow/modules/bounty.py': ('finish',), 'daily_flow/modules/estate_assist.py': (),
         'daily_flow/modules/street_hunt.py': ('finish',),
         'daily_flow/window_lease.py': (),
+        'daily_flow/modules/menu_rewards.py': (),
         'tasks/StreetHuntTask.py': (),
         'gacha/importer.py': ('run',), 'tasks/GachaTask.py': ()}
     # 已逐条看过、不归类的文字。值为样例时表示原文由变量拼成，样例必须能归类；值为说明时按「原因未确定：原句」显示。
     GUARD, OTHER, DOUBT, RECEIPT = '程序内部防护，正常不会出现', '八个手动任务走不到', '由类型或记录判断', '由历练回执判断'
     REVIEWED = {
+        '检测到按键或鼠标按下（…），停止输入。': ['检测到按键或鼠标按下（鼠标右键），停止输入。'],
+        '检测到按键或鼠标持续按下（…），停止输入。': ['检测到按键或鼠标持续按下（Shift、Ctrl），停止输入。'],
+        # 共享额度或预留用完（#374），原因由 ResourceBudget 拼成。
+        '…，没有开始': ['共享额度剩余 0，不足 20，没有开始'],
+        '已核验领取 …/…，消耗 … 点空闲行程；…剩余 …/300，…': [
+            '已核验领取 1/15，消耗 20 点空闲行程；共享额度剩余 0，不足 20，不再开下一局；剩余 180/300，已点击「退出」',
+            '已核验领取 1/15，消耗 20 点空闲行程；余额 80 扣除 20 后低于预留 70，不再开下一局；剩余 80/300，未确认营业列表',
+            '已核验领取 0/15，消耗 0 点空闲行程；剩余 19/300，已点击「退出」',
+            '已核验领取 2/2，消耗 40 点空闲行程；剩余 151/300，已点击「退出」',
+            '已核验领取 1/15，消耗 20 点空闲行程；剩余 8/300，未确认营业列表',
+            '已核验领取 1/15，消耗 20 点空闲行程；剩余 8/300，未确认退出提示'],
+        '已核验领取 …，消耗 … 点空闲行程；…，这一份没有领；剩余 …/300，…': [
+            '已核验领取 0/3，消耗 0 点空闲行程；共享额度剩余 19，不足 20，这一份没有领；剩余 200/300，已点击「退出」',
+            '已核验领取 1/3，消耗 6 点空闲行程；共享额度剩余 3，不足 6，这一份没有领；剩余 200/300，未确认跳过并退出'],
+        '已核验领取 …，消耗 … 点空闲行程；…，不再开下一局': ['已核验领取 1/3，消耗 6 点空闲行程；共享额度剩余 5，不足 6，不再开下一局'],
+        '已核验领取 …，消耗 … 点空闲行程；…，跳过领奖…': [
+            '已核验领取 0/3，消耗 0 点空闲行程；余额 240 扣除 5 后低于预留 238，跳过领奖',
+            '已核验领取 8/10，其中 1 笔道具数量未读清，消耗 40 点空闲行程；共享额度剩余 0，不足 5，跳过领奖；未确认「跳过」'],
         # 退出结果是动态文字，分别核对零消费、已到账及各个停手位置。
         '已核验领取 …/…，消耗 … 点空闲行程；剩余 …/300，…': [
             '已核验领取 0/15，消耗 0 点空闲行程；剩余 19/300，已点击「退出」',
@@ -1411,6 +1458,9 @@ class KnownTextTests(unittest.TestCase):
             '奖励或行程未确认，已核验领取 8/10，其中 1 笔道具数量未读清，消耗 40 点空闲行程'],
         '已核验领取 …，未确认重新挑战，停止': [
             '已核验领取 1/2，未确认重新挑战，停止', '已核验领取 8/10，其中 1 笔道具数量未读清，未确认重新挑战，停止'],
+        '已核验领取 …，…，未确认可以重新挑战，停止': [
+            '已核验领取 1/10，只认出「退出」，未确认可以重新挑战，停止',
+            '已核验领取 8/10，其中 1 笔道具数量未读清，两个按钮都没认出，未确认可以重新挑战，停止'],
         '红藤…（已等 … 秒），未点击，停止操作': [
             '红藤回合胜利页已出现，继续提示未确认（已等 30 秒），未点击，停止操作',
             '红藤回合开始页已出现，标题未确认（已等 18 秒），未点击，停止操作'],

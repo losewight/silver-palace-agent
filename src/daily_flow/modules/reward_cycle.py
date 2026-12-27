@@ -1,5 +1,6 @@
 """Bounded reward flow over existing ActionGateway, not a second scheduler."""
 from dataclasses import dataclass
+from src.daily_flow.menu import TODO_LOCKED
 from src.daily_flow.actions import check_task_runtime, input_enabled
 from src.daily_flow.contracts import ActionPlan, EvidenceLevel, ModuleResult, ModuleStatus
 from src.daily_flow.journal import PendingOperationError
@@ -64,6 +65,7 @@ class Progress:
 class RewardModule:
     supports_menu = False
     resume_pages = frozenset()
+    page_reader = collect = None
     # 分阶段报告与提交前有限复核，只由声明 staged 的模块启用（#80，侦探行令）。
     staged = False
     jitter_retries = 0
@@ -118,6 +120,10 @@ class RewardModule:
         if scope == FULL:
             return self.profile.permits(self.required_steps)
         return False
+
+    def claim_effect(self, before, key, task, journal, frame):
+        """写进待核记录的预期变化。能在重启后核对同一笔的模块另写明是哪一项、哪一天和哪个账号。"""
+        return '等待界面回执'
 
     def result(self, status, counts, home, note):
         return ModuleResult(self.module_id, status, self.title, self.evidence_level,
@@ -205,10 +211,12 @@ class RewardModule:
             # Compare whole structural snapshot, including page, state and same-frame target.
             kwargs = {'continuation_token': continuation} if continuation else {}
             retries = self.jitter_retries if staged else 0
+            effect = (self.claim_effect(before, key, task, gateway.journal, getattr(read, 'frame', None))
+                      if claim else '等待界面回执')
             for attempt in range(retries + 1):
                 counts.sequence += 1
                 plan = ActionPlan(self.module_id, f'{self.module_id}-{counts.sequence}',
-                                  before.page, key, '等待界面回执', timeout=5.0, mutating=claim)
+                                  before.page, key, effect, timeout=5.0, mutating=claim)
                 seen = []
                 def fresh():
                     current = sample()
@@ -269,8 +277,9 @@ class RewardModule:
             if pc:
                 from src.daily_flow.modules.pc_cycle import run_pc
                 current = stable(lambda v: v.page == HOME or v.page in self.resume_pages or (
-                    v.page == MENU and v.target(ENTRY[self.mode]) is not None), budget=36)
-                result = run_pc(self, current, task, gateway, counts, stable, send, check, keep_menu=keep_menu)
+                    v.page == MENU and (v.target(ENTRY[self.mode]) is not None
+                                        or v.payload == (TODO_LOCKED,))), budget=36)
+                result = run_pc(self, current, task, gateway, counts, stable, send, check, keep_menu=keep_menu, reader=read)
                 if staged and progress.carried:
                     # 同一轮窗口恢复后接着做：保留被打断前已核验的领取，不当作无待领。
                     result.note = f'{result.note}，被打断前已核验领取 {progress.carried} 次'.lstrip('，')
@@ -436,7 +445,7 @@ class RewardModule:
             allowed = (set() if scope == OBSERVE_SIGNIN else
                        {'signin_claim'} if scope == SINGLE_CLAIM_MANUAL_DISMISS else None)
             driver = NativeRewardDriver(native, task, lease, gateway, allowed_actions=allowed)
-            reader = NativeReader(task, driver, self.profile, self.mode)
+            reader = NativeReader(task, driver, self.profile, self.mode, page_reader=self.page_reader)
             if scope == OBSERVE_SIGNIN:
                 return self.observe(task, reader)
             return self.execute(task, lease, gateway, driver, reader,

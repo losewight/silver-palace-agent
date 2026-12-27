@@ -161,8 +161,13 @@ class VineMcScoringTests(unittest.TestCase):
                 if n == '苦修':
                     rec['mult'] = round(1 + .3 * rng.randint(0, 3), 2)
                 knowers.append(rec)
-            levels = {hn: (rng.randint(10, 200), rng.randint(1, 30))
-                      for hn in rng.sample(list(rules.VALUES), rng.randint(0, 3))}
+            lager_by_kind = {kind: (db, dr) for kind, db, dr in market.LAGER.values()}
+            levels = {}
+            for hn in rng.sample(list(rules.VALUES), rng.randint(0, 3)):
+                bb, br = rules.VALUES[hn]
+                db, dr = lager_by_kind[hn]
+                up = rng.randint(1, 5)
+                levels[hn] = (bb + up * db, br + up * dr)
             discards, plays = rng.randint(0, 4), rng.randint(1, 4)
             mods = mc_adapter.build_modifiers(knowers, levels, discards)
             ev = score_hand(cards, mods, discards_left=discards, plays_left=plays)
