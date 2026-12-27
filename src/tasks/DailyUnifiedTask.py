@@ -314,9 +314,12 @@ class DailyUnifiedTask(BaseSPTask):
             raise
         except Exception:
             return
-        # 仅当当前明确处于 (button_kind, title) 形式的已知子页面时才执行安全返回。
+        # 仅当当前明确处于 (button_kind, title) 形式的已知子页面或主菜单第二页时才执行安全返回。
         if isinstance(place, tuple) and len(place) == 2:
             self.info_set('自动返回', f'检测到 {place[1]}，先退回大世界')
+            runner.run()
+        elif place == 'reward_menu' and runner._menu_second(frame):
+            self.info_set('自动返回', '检测到 主菜单第二页，先退回大世界')
             runner.run()
 
     def _ensure_home_before_daily(self, journal):

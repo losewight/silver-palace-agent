@@ -31,11 +31,29 @@ class HomeRun(BountyRun):
         super().__init__(task, native, lease, journal, None)
         self.leave, self.exit = leave, None     # exit：结算页上「退出」在哪
 
+    def _menu_second(self, frame):
+        """主菜单第二页（含左翻页箭头与成就入口）：同样可按 Esc 直接退回大世界。"""
+        features = getattr(getattr(self.task, 'executor', None), 'feature_set', None)
+        if not features:
+            return False
+        from src.daily_flow.template_match import Feature, unique_hit
+
+        def hit(name, x, y, r, b, threshold, **kw):
+            return unique_hit(frame, features, Feature('sp_auto_' + name, (x/1920, y/1080, r/1920, b/1080)), threshold, **kw)
+
+        return bool(
+            hit('menu_anchor', 250, 255, 475, 355, .84)
+            and (hit('menu_arrow', 214, 490, 268, 544, .85) or hit('menu_arrow', 214, 490, 268, 544, .85, below=10))
+            and hit('achievement_entry', 1420, 398, 1514, 510, .85)
+        )
+
     def place(self, frame):
-        """大世界、主菜单、（叉号还是返回箭头，标题）或结算页。都不是时为 None。"""
+        """大世界、主菜单（含第二页）、（叉号还是返回箭头，标题）或结算页。都不是时为 None。"""
         page = self.task.main_page(frame, 'detective')
         if page:
             return page
+        if self._menu_second(frame):
+            return MENU
         # 大世界里右上角的图标偶尔也像叉号，那里左上角是小地图，读不出标题。
         kind = _button(frame)
         title = _text(frame, self.task, HEADER) if kind else ''
