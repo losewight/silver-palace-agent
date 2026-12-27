@@ -934,7 +934,8 @@ class _FastHandScorer:
                     | (1 << (s_cards[3] >> 2))
                     | (1 << (s_cards[4] >> 2))
                 )
-                if fmask.bit_count() == 1:
+                # 同一花色 5 张牌仅有 1 种点数为五条（未验证），2 种点数必为四条或三二互证（均高于同族）。
+                if fmask.bit_count() <= 2:
                     continue
                 is_sf = fmask in self.straight_masks
                 sc = self.eval_cids(8 if is_sf else 4, tuple(s_cards), fmask.bit_count() == 5)
@@ -951,7 +952,7 @@ class _FastHandScorer:
                             s_cards[idxs[3]], s_cards[idxs[4]],
                         )
                         fmask = (1 << (c0 >> 2)) | (1 << (c1 >> 2)) | (1 << (c2 >> 2)) | (1 << (c3 >> 2)) | (1 << (c4 >> 2))
-                        if fmask.bit_count() == 1:
+                        if fmask.bit_count() <= 2:
                             continue
                         is_sf = fmask in self.straight_masks
                         sc = self.eval_cids(8 if is_sf else 4, (c0, c1, c2, c3, c4), fmask.bit_count() == 5)
@@ -963,7 +964,7 @@ class _FastHandScorer:
                     s_sorted = sorted(s_cards, key=c_prio.__getitem__, reverse=True)
                     top5 = tuple(s_sorted[:5])
                     fmask = (1 << (top5[0] >> 2)) | (1 << (top5[1] >> 2)) | (1 << (top5[2] >> 2)) | (1 << (top5[3] >> 2)) | (1 << (top5[4] >> 2))
-                    if fmask.bit_count() > 1:
+                    if fmask.bit_count() >= 3:
                         sc = self.eval_cids(8 if fmask in self.straight_masks else 4, top5, fmask.bit_count() == 5)
                         if sc > best:
                             best = sc

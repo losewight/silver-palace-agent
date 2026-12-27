@@ -276,6 +276,25 @@ class VineMcScoringTests(unittest.TestCase):
         self.assertEqual(fast, exact)
         self.assertEqual(fast, 1380)
 
+    def test_fast_scorer_does_not_score_suited_quads_or_full_house_as_flush(self):
+        # 重复牌下同花 5 张仅 2 种点数时实为四条/三二互证（均高于同族），快路径不得误按同族计分。
+        raw = [('A', 'F'), ('K', 'F'), ('10', 'M'), ('9', 'M'), ('9', 'M'),
+               ('9', 'M'), ('9', 'M'), ('3', 'M'), ('2', 'F')]
+        hand = [Card(r, s, i) for i, (r, s) in enumerate(raw)]
+        knowers = [ok_knower(n) for n in ('金月之冠', '同盟', '储君之冠', '加冕', '群像', '上流阶层', '饱和集', '安可')]
+        mods = mc_adapter.build_modifiers(knowers, {}, 2)
+        fast = _FastHandScorer(mods, discards_left=2, plays_left=4).best_score([_card_to_cid(c) for c in hand])
+        exact = max(score_hand(list(c), mods, 2, 4).score
+                    for k in range(1, 6) for c in combinations(hand, k)
+                    if not (k == 5 and len({x.rank for x in c}) == 1))
+        self.assertEqual(fast, exact)
+        self.assertEqual(fast, 27600)
+        # 恰好 5 张同花三二互证（3+2）。
+        fh_hand = [Card('9', 'M', 0), Card('9', 'M', 1), Card('9', 'M', 2), Card('3', 'M', 3), Card('3', 'M', 4)]
+        plain = mc_adapter.build_modifiers([], {}, 0)
+        self.assertEqual(_FastHandScorer(plain, 0, 2).best_score([_card_to_cid(c) for c in fh_hand]),
+                         score_hand(fh_hand, plain, 0, 2).score)
+
     def test_fast_scorer_matches_exact_scoring(self):
         rng = random.Random(7)
         pool = list(market.WEIGHTS)
