@@ -214,6 +214,10 @@ def _tier_title(frame, task, selected):
         if not difficulty.two_bars(ink.sum(axis=0)):
             return None
         title = _text(frame,task,(1420,130,1540,180))
+        if title != '难度II':
+            # 窃语与秘辛登记页实测：两个宽裁区都把 II 读成罗马数字「Ⅱ」加一条 I（NFKC 后同为「难度III」），
+            # 窄裁区读回「难度II」；笔画仍由 two_bars 与 title_matches 复核。
+            title = _text(frame,task,(1430,136,1524,169))
     # 缩放后宽裁区会把 III 读为 IIII/IIIII，或截掉竖线。只对 I 系列补读，
     # 最终仍要求 OCR、逐列笔画以及唯一高亮档三者一致。
     if (selected == 'III' and title != '难度III'

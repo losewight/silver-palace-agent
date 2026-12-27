@@ -285,6 +285,21 @@ class HotelEntryTests(unittest.TestCase):
         self.frame[146:162,1508:1511] = 170  # 标题确有第三条竖线
         self.assertIsNone(self.read())
 
+    def test_registration_rechecks_ii_read_as_roman_two(self):
+        """窃语与秘辛登记页：两个宽裁区把 II 读成「ⅡI」（NFKC 后同为难度III），窄裁区读回难度II。"""
+        self.task.config = {difficulty.MODE:'最高-X'}
+        self.registration(1)
+        self.words[(1430,132,1565,174)] = '难度III'
+        self.words[(1420,130,1540,180)] = '难度III'
+        self.assertIsNone(self.read())
+        self.words[(1430,136,1524,169)] = '难度II'
+        self.assertEqual(self.read(),('登记入住难度II',(1518,988)))
+        self.words[(1430,136,1524,169)] = '难度III'
+        self.assertIsNone(self.read())
+        self.frame[146:162,1508:1511] = 170  # 标题确有第三条竖线
+        self.words[(1430,136,1524,169)] = '难度II'
+        self.assertIsNone(self.read())
+
     def test_renewing_a_kept_run_rechecks_ii_misread_as_iii(self):
         """保留进度后再进，续订页的难度标题和登记页在同一处，2K 下同样会多读一条。"""
         self.registration(1)
