@@ -1,6 +1,6 @@
 """历练战后奖励标记判断：仅消费帧和匹配回调，不发输入。"""
 # 保留原有导入接口，历练和离线回放仍使用同一份实现。
-from src.daily_flow.key_vision import KEY_INSIDE, button_key, f_prompt, hud_key, key_inside, prompt_key
+from src.daily_flow.key_vision import KEY_INSIDE, button_key, f_prompt, hud_fold, hud_key, key_inside, prompt_key
 from src.daily_flow.modules.training_vision import Scene
 
 
@@ -127,13 +127,22 @@ def observe_reward_marker(frame, hit, edge_hit=None, evidence=None, *, near_hint
             evidence[source] = tuple(map(int, point))
         return point
     edge_hit = edge_hit or hit
+    folded = None
+
+    def fold_ok():
+        nonlocal folded
+        if folded is None:
+            folded = hud_fold(frame)
+        return folded
+
     def world(find):
         return (find('hud_h',310,25,365,88,.84)
-                and (find('hud_alt',1780,77,1895,135,.81) or find('hud_esc',1780,77,1895,135,.81)))
+                and (find('hud_alt',1780,77,1895,135,.81) or find('hud_esc',1780,77,1895,135,.81)
+                     or fold_ok()))
 
-    # 靠近奖励时光晕会罩到左上角的 H：改比键帽内部，并要求右上角 Alt 很清楚。
+    # 靠近奖励时光晕会罩到左上角的 H：改比键帽内部，并要求右上角 Alt 很清楚或顶栏收起为「<」。
     original_world = world(hit) or bool(
-        bright_key is not None and hit('hud_alt',1780,77,1895,135,.90) and bright_key())
+        bright_key is not None and (hit('hud_alt',1780,77,1895,135,.90) or fold_ok()) and bright_key())
     gray_world = original_world or world(edge_hit)
     # The fallback may only propose a bounded edge turn. It never supplies
     # the movement or claim UI state, and still needs both world HUD anchors.

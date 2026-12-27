@@ -62,6 +62,19 @@ class HudFoldTests(unittest.TestCase):
         self.assertEqual(battle_mode.classify(bm_hit, fold_key=lambda: hud_fold(frame)), ('world', None))
         self.assertIsNone(battle_mode.classify(bm_hit, fold_key=lambda: False))
 
+    def test_training_reward_vision_accepts_fold_as_world(self):
+        from src.daily_flow.modules.training_reward_vision import observe_reward_marker
+        frame = _synthetic_fold((190, 135, 80))
+        blank = np.zeros((1080, 1920, 3), np.uint8)
+        hit = lambda name, *_a: (335, 54) if name == 'hud_h' else None
+        self.assertEqual(observe_reward_marker(frame, hit).page, 'reward_world')
+        self.assertEqual(observe_reward_marker(blank, hit).page, 'unknown')
+        # 强光冲淡 H 键时，bright_key + 收起箭头也须认出大世界；无收起箭头时拒绝。
+        self.assertEqual(observe_reward_marker(frame, lambda *_: None, bright_key=lambda: True).page, 'reward_world')
+        self.assertEqual(observe_reward_marker(blank, lambda *_: None, bright_key=lambda: True).page, 'unknown')
+        # 顶栏收起且无 H 键时仍必须拒绝。
+        self.assertEqual(observe_reward_marker(frame, lambda *_: None).page, 'unknown')
+
 
 if __name__ == '__main__':
     unittest.main()
