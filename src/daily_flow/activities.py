@@ -27,6 +27,7 @@ AREAS = {
              'round_win': [(940,953,981,986)],
              'loss_summary': [(936,986,985,1022)],
              'hand': [(576,672,621,711),(1099,672,1143,711)],
+             'speed': [(188,42,224,74)],
              'shop': [(1175,942,1248,996)]},
 }
 
@@ -241,10 +242,19 @@ def _play(task, native, lease, journal, mode, player_cls, templates):
     role_switched = False
     repeat_limit = repeats
     stay = False    # 领取次数没满、又没有下一关可去：不再退出结算，到账后直接「重新挑战」
+    vine_speed_done = False
+    vine_speed_1x = False
+    vine_speed_misses = 0
+    vine_batch_opt = None
+    vine_speed_opt = None
     if mode == 'vine':
-        from src.daily_flow.modules.vine import RETRY_OPTION, continue_paid, entry_gap, free_retry
+        from src.daily_flow.modules.vine import (
+            BATCH_SELECT_OPTION, RETRY_OPTION, SPEED_2X_OPTION, SPEED_POINT,
+            continue_paid, entry_gap, free_retry, read_speed,
+        )
         from src.daily_flow.modules.vine_roles import (AUTO_ROLE_OPTION, ROLES, RoleAdvance,
                                                       next_role_arrow, same_arrow, same_entry_action)
+        vine_batch_opt, vine_speed_opt = BATCH_SELECT_OPTION, SPEED_2X_OPTION
         role_flow = RoleAdvance()
         loss_limit = task.config.get(RETRY_OPTION, 0)
         task.vine_hand_count = None
@@ -796,6 +806,57 @@ def _play(task, native, lease, journal, mode, player_cls, templates):
         if waiting_animation:
             task.info_set('牌局状态', '牌局画面已恢复，继续核对操作')
             waiting_animation = False
+        if (mode == 'vine' and page == 'hand' and not vine_speed_done
+                and task.config.get(vine_speed_opt) is True
+                and not state.get('selected') and callable(getattr(task, 'ocr', None))):
+            spd = read_speed(frame, task)
+            if spd == '2.0x':
+                vine_speed_done = True
+            elif spd == '1.0x':
+                if not vine_speed_1x:
+                    vine_speed_1x = True
+                    task.sleep(.08)
+                    continue
+                if point_allowed('vine', 'speed', SPEED_POINT):
+                    journal.assert_clear()
+
+                    def speed_guard():
+                        guard()
+                        if getattr(native, 'point', None) is None:
+                            return
+                        fresh = read_frame()
+                        now_state = player.step(fresh, task, matcher(fresh))
+                        guard()
+                        if now_state.get('page') != 'hand' or read_speed(fresh, task) != '1.0x':
+                            raise _VineRecheckMiss('倍速按钮状态已变化')
+
+                    try:
+                        native.click_client('activity_speed', SPEED_POINT, speed_guard)
+                    except WindowTemporarilyBlocked as blocked:
+                        blocked_at = monotonic()
+                        previous = result_before = None
+                        vine_speed_1x = False
+                        try:
+                            window_retry.pause(blocked)
+                        except RetryExhausted as error:
+                            return str(error)
+                        changed, last_seen = resume_wait(blocked_at)
+                        continue
+                    except _VineRecheckMiss:
+                        vine_speed_1x = False
+                        vine_speed_done = True
+                    else:
+                        vine_speed_done = True
+                        previous = None
+                        changed = monotonic()
+                        task.info_set('红藤倍速', '检测到 1.0x，已点击切换至 2.0x')
+                        task.sleep(.18)
+                        continue
+            else:
+                vine_speed_1x = False
+                vine_speed_misses += 1
+                if vine_speed_misses >= 3:
+                    vine_speed_done = True
         if page == 'result':
             old_loss = settling == 'loss_summary'
             if not can_settle:
@@ -1016,6 +1077,21 @@ def _play(task, native, lease, journal, mode, player_cls, templates):
                     if [b.name.strip() for b in nearby] != [label]:
                         return '下一关附近有其他提示，未点击'
             journal.assert_clear()
+            batch_slots = ()
+            batch_points = ()
+            batch_clicked = []
+            if (mode == 'vine' and card and not retry and not read_pass
+                    and task.config.get(vine_batch_opt) is True
+                    and isinstance(state.get('choice'), (tuple, list))
+                    and isinstance(state.get('selected'), (tuple, list))
+                    and not (set(state['selected']) - set(state['choice']))):
+                missing_slots = tuple(sorted(set(state['choice']) - set(state['selected'])))
+                if len(missing_slots) >= 2:
+                    from src.daily_flow.modules.vine_recog import card_center_x
+                    hand_n = len(state.get('cards', ()))
+                    pts = tuple((card_center_x(hand_n, s), 965) for s in missing_slots)
+                    if pts[0] == point and all(point_allowed('vine', 'hand', p) for p in pts):
+                        batch_slots, batch_points = missing_slots, pts
             try:
                 guard()
                 if mode == 'coffee' and page in (
@@ -1146,9 +1222,30 @@ def _play(task, native, lease, journal, mode, player_cls, templates):
                         if advancing and page == 'stage' and not next_stage_ready(fresh, state.get('chapter', (1, 8))[1], allow_first=role_switched):
                             raise RuntimeError('新关卡选择已变化，未进入竞秘')
                     native.click_client('activity_'+page, point, still_on_page)
+                    if batch_slots:
+                        batch_clicked.append(batch_slots[0])
+                        if own_raised is not None:
+                            own_raised.add(batch_slots[0])
+                        for s_next, pt_next in zip(batch_slots[1:], batch_points[1:]):
+                            task.sleep(.04)
+                            journal.assert_clear()
+                            guard()
+                            native.click_client('activity_hand', pt_next, guard)
+                            batch_clicked.append(s_next)
+                            if own_raised is not None:
+                                own_raised.add(s_next)
                 else:
                     native.click_client('activity_'+page, point, guard)
             except WindowTemporarilyBlocked as blocked:
+                if batch_clicked:
+                    if hasattr(player, 'after_click'):
+                        if len(batch_clicked) >= 2:
+                            player.after_click(state, clicked_slots=tuple(batch_clicked))
+                        else:
+                            player.after_click(state)
+                    fresh_hand = False
+                    pending_hand = None
+                    last_click = identity
                 blocked_at = monotonic()
                 previous = result_before = None
                 try:
@@ -1197,7 +1294,10 @@ def _play(task, native, lease, journal, mode, player_cls, templates):
                     vine_archive_failed = False
                     vine_shop_hold = '新局尚未确认' if vine_new_game_started else VINE_THIS_GAME
                 if hasattr(player, 'after_click'):
-                    player.after_click(state)
+                    if len(batch_clicked) >= 2:
+                        player.after_click(state, clicked_slots=tuple(batch_clicked))
+                    else:
+                        player.after_click(state)
                 if page in ('win_settle', 'win_summary', 'skip_reward', 'exit_win'):
                     losses = 0
                 if page == 'skip_reward':
@@ -1229,7 +1329,7 @@ def _play(task, native, lease, journal, mode, player_cls, templates):
                 if page != 'hand' or point[1] == 692:
                     # 提交后由 pending_hand 保护；离开牌桌（回合、商店、结算）后次数可合法变化。
                     hand_counts = own_raised = None
-                elif own_raised is not None:
+                elif own_raised is not None and not batch_clicked:
                     from src.daily_flow.modules.vine_recog import card_center_x
                     slot = next((i for i in range(len(state.get('cards', ())))
                                  if card_center_x(len(state['cards']), i) == point[0]), None)
@@ -1242,7 +1342,9 @@ def _play(task, native, lease, journal, mode, player_cls, templates):
                 elif card or page in ('round', 'round_win', 'loss_summary', 'win_settle', 'win_summary',
                                      'skip_reward', 'exit_win', 'shop', 'result'):
                     pending_hand = None
-            task.info_set('当前操作', label)
+            op_label = (f'连选第{"、".join(str(s+1) for s in batch_clicked)}张'
+                        if len(batch_clicked) >= 2 else label)
+            task.info_set('当前操作', op_label)
             if mode == 'vine' and page == 'round':
                 round_started(identity)
             else:
@@ -1277,7 +1379,7 @@ def _play(task, native, lease, journal, mode, player_cls, templates):
                     task.info_set('剩余领取次数', count-completed)
                 else:
                     task.info_set('剩余重复次数', repeats)
-            task.sleep(.12 if card else .30 if mode=='vine' else .14)
+            task.sleep(.22 if len(batch_clicked) >= 2 else .12 if card else .30 if mode=='vine' else .14)
         elif 'keys' in state:
             if (mode, page) == ('coffee', 'enter'):
                 if entered_coffee or state['keys'] != ('f',) or state['seconds'] != .06:

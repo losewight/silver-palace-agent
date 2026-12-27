@@ -601,8 +601,8 @@ def read_hand(frame, hit, count=8):
         return _scan(frame, hit, count)
 
 
-def selection_matches(frame, before, after) -> bool:
-    """逐次核验点选；旧状态可已有抬起牌。必须由新画面证实唯一变化。"""
+def selection_matches(frame, before, after, *, batch_clicked=None) -> bool:
+    """核验点选；旧状态可已有抬起牌。必须由新画面证实唯一变化（或连选已派发槽位的非空子集）。"""
     if not all(isinstance(s, dict) and s.get('page') == 'hand' for s in (before, after)):
         return False
     count = before.get('hand_size')
@@ -621,14 +621,31 @@ def selection_matches(frame, before, after) -> bool:
                 or any(type(i) is not int or not 0 <= i < count or cards[i] == MASKED for i in slots)
                 or len(set(slots)) != len(slots)):
             return False
-    changed = set(old) ^ set(new)
-    if not choice or len(changed) != 1:
+    if not choice:
         return False
-    i = changed.pop()
-    if (i in new) != (i in choice):
-        return False
-    if before.get('click') != (card_center_x(count, i), 780 if i in old else 965):
-        return False
+    old_set, new_set, choice_set = set(old), set(new), set(choice)
+    if batch_clicked is not None:
+        if (not isinstance(batch_clicked, (tuple, list)) or len(batch_clicked) < 2
+                or len(set(batch_clicked)) != len(batch_clicked)
+                or any(type(i) is not int or not 0 <= i < count or cards[i] == MASKED
+                       or i not in choice_set or i in old_set for i in batch_clicked)):
+            return False
+        if not old_set <= new_set:
+            return False
+        added = new_set - old_set
+        if not added or not added <= set(batch_clicked):
+            return False
+        if before.get('click') != (card_center_x(count, batch_clicked[0]), 965):
+            return False
+    else:
+        changed = old_set ^ new_set
+        if len(changed) != 1:
+            return False
+        i = changed.pop()
+        if (i in new_set) != (i in choice_set):
+            return False
+        if before.get('click') != (card_center_x(count, i), 780 if i in old_set else 965):
+            return False
     # after 已通过当前帧的 OK 唯一匹配，再独立重读牌角、花色、灰纹和上下位置。
     if _scan(frame, None, count) != (cards, new):
         return False

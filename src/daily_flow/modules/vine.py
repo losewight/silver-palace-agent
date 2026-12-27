@@ -138,6 +138,28 @@ def skip_to_next(task):
 
 
 PAID_ADVANCE_OPTION = '胜利领奖后继续下一关'
+BATCH_SELECT_OPTION = '快速连选多张牌'
+SPEED_2X_OPTION = '自动开启二倍速'
+SPEED_BOX = (168, 33, 240, 81)
+SPEED_POINT = (206, 58)
+
+
+def read_speed(frame, task):
+    """识别红藤牌桌左上倍速按钮文字；仅在无歧义时返回 '1.0x' 或 '2.0x'，否则返回 None。"""
+    if (task is None or not callable(getattr(task, 'ocr', None))
+            or not hasattr(frame, '__array_interface__')
+            or getattr(frame, 'shape', None) is None or frame.shape[:2] != (1080, 1920)):
+        return None
+    text = _text(frame, task, SPEED_BOX).lower()
+    if not text:
+        return None
+    has_2 = '2.0' in text or '2x' in text
+    has_1 = '1.0' in text or '1x' in text
+    if has_2 and not has_1:
+        return '2.0x'
+    if has_1 and not has_2:
+        return '1.0x'
+    return None
 
 
 def continue_paid(task):
@@ -299,6 +321,7 @@ class Player:
         self._shop_seen = False
         self.strategy = Strategy()
         self._submitted = self._receipt = self._selecting = self._confirmed = None
+        self._batch_clicked = None
         self._numbers = {}
         self._target_probe = None
         self._verified_target = None
@@ -461,6 +484,7 @@ class Player:
         """换到新回合：清空上一手的点选、决策和回合读数。本程序点了「回合开始」或商店的下一回合，
         以及玩家自己点掉提示后读到新回合，都走这里。已提交的出牌或弃牌不在此清除，由回执处理。"""
         self._selecting = self._confirmed = self._choice = None
+        self._batch_clicked = None
         self._numbers.clear()
         self.strategy.seen.clear()
         self.strategy.refreshes = 0
@@ -480,12 +504,13 @@ class Player:
         number = read_round(_text(frame, task, ROUND_BOX)) if self.strategy.round else None
         return bool(number and number != self.strategy.round)
 
-    def after_click(self, state):
+    def after_click(self, state, *, clicked_slots=None):
         """只登记输入意图。新牌和次数变化、回合胜利才能确认出牌。"""
         page = state['page']
         if self.record and (page == 'result' or page == 'stage' and state.get('label') == '开始竞秘'):
             self.record.clear()
         self._selecting = self._confirmed = None
+        self._batch_clicked = None
         self._challenge_sent = page == 'challenge'
         self._round_clicked = page == 'round'
         if page != 'hand' or state['click'][1] == 692:
@@ -512,6 +537,8 @@ class Player:
             self._emit_audit('submitted', state)
         elif page == 'hand':
             self._selecting = state
+            if clicked_slots and len(clicked_slots) >= 2:
+                self._batch_clicked = tuple(clicked_slots)
         elif page in ('round_win', 'win_settle', 'shop', 'round'):
             self._finish_round()
             if page in ('shop', 'round'):
@@ -949,10 +976,10 @@ class Player:
                  'hand_size': len(cards), 'scores': scores, 'choice': chosen, 'action': action,
                  'kind': kind, 'estimate': points, 'plays': plays, 'discards': discards,
                  'audit': self._audit}
-        # 原画面未变化时只允许循环有限重试原牌。其余情况必须逐张确认，
+        # 原画面未变化时只允许循环有限重试原牌。其余情况必须逐张（或按已派发连选槽位）确认，
         # 包括最后一张；不能因实际选牌恰好与期望相同就认定画面可靠。
         if self._selecting and self._selecting != state:
-            if not selection_matches(frame, self._selecting, state):
+            if not selection_matches(frame, self._selecting, state, batch_clicked=self._batch_clicked):
                 return {'page': 'unknown', 'reason': '选牌后牌面、位置或次数不一致，未提交'}
             self._confirmed = state
         self.discard_basis = 'lettering' if review else 'template'

@@ -102,20 +102,20 @@ def build_modifiers(knowers, levels, discards_left=0):
     return mods
 
 
-def build_deck(seen):
-    """已见牌（ok-sp convert() 写法）换算成本局剩余牌堆。无法解析的旧记录跳过。"""
-    deck = DeckTracker()
+def build_deck(seen, *, deck_mode='standard'):
+    """已消耗牌（ok-sp convert() 写法）换算成本局剩余牌堆。无法解析的旧记录跳过。"""
+    deck = DeckTracker(deck_mode=deck_mode)
     cards = []
     for text in seen or ():
         try:
             cards.append(_card(text))
         except ValueError:
             continue
-    deck.mark_seen(cards)
+    deck.mark_consumed(cards)
     return deck
 
 
-def choose(cards, discards, plays, needed, knowers, levels, seen=()):
+def choose(cards, discards, plays, needed, knowers, levels, seen=(), *, deck_mode='standard'):
     """为当前手牌选择出牌或弃牌。
 
     cards 为 ok-sp convert() 后的牌面，按牌位顺序排列；返回 action、0 起牌位、估分与诊断。
@@ -123,7 +123,7 @@ def choose(cards, discards, plays, needed, knowers, levels, seen=()):
     """
     hand = [_card(text, slot=i) for i, text in enumerate(cards)]
     mods = build_modifiers(knowers, levels, discards)
-    deck = build_deck(seen)
+    deck = build_deck(seen, deck_mode=deck_mode)
     plan = decide_move(hand, mods, 0, needed, plays, discards, deck)
     slots = [int(s) for s in plan.slots]
     if (plan.action not in ('play', 'discard') or not 1 <= len(slots) <= 5 or len(set(slots)) != len(slots)

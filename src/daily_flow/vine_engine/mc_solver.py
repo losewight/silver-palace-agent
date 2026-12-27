@@ -51,7 +51,70 @@ _JUMP_WINDOWS: Tuple[Tuple[int, Tuple[int, ...]], ...] = tuple(
     for combo in combinations(range(13), 5)
     if all(1 <= b - a <= 2 for a, b in zip(combo, combo[1:]))
 )
+_JUMP_ONLY_WINDOWS: Tuple[Tuple[int, Tuple[int, ...]], ...] = tuple(
+    (m, w) for m, w in _JUMP_WINDOWS if m not in _STRAIGHT_MASKS_SET
+)
 _JUMP_MASKS_SET = frozenset(m for m, _ in _JUMP_WINDOWS)
+_STRAIGHT_MATCH_CACHE: Dict[int, Tuple[Tuple[int, ...], ...]] = {}
+_JUMP_MATCH_CACHE: Dict[int, Tuple[Tuple[int, ...], ...]] = {}
+
+
+def _straight_matches(mask: int) -> Tuple[Tuple[int, ...], ...]:
+    res = _STRAIGHT_MATCH_CACHE.get(mask)
+    if res is not None:
+        return res
+    if mask.bit_count() < 5:
+        out: Tuple[Tuple[int, ...], ...] = ()
+    else:
+        out = tuple(w for m, w in _STRAIGHT_WINDOWS if (mask & m) == m)
+    _STRAIGHT_MATCH_CACHE[mask] = out
+    return out
+
+
+def _jump_matches(mask: int) -> Tuple[Tuple[int, ...], ...]:
+    """返回 mask 中所有非连续跳跃顺子（差值 1~2 且跨度 >4），按 gap<=2 分段剪枝并缓存。"""
+    res = _JUMP_MATCH_CACHE.get(mask)
+    if res is not None:
+        return res
+    if mask.bit_count() < 5:
+        out: Tuple[Tuple[int, ...], ...] = ()
+    else:
+        ranks = [i for i in range(13) if (mask >> i) & 1]
+        found: List[Tuple[int, ...]] = []
+        seg_start = 0
+        n_r = len(ranks)
+        while seg_start < n_r:
+            seg_end = seg_start + 1
+            while seg_end < n_r and ranks[seg_end] - ranks[seg_end - 1] <= 2:
+                seg_end += 1
+            seg = ranks[seg_start:seg_end]
+            seg_len = len(seg)
+            if seg_len >= 5:
+                if seg_len == 5:
+                    if seg[4] - seg[0] > 4:
+                        found.append((seg[0], seg[1], seg[2], seg[3], seg[4]))
+                else:
+                    def _dfs(idx: int, path: List[int]) -> None:
+                        rem = 5 - len(path)
+                        if rem == 0:
+                            if path[4] - path[0] > 4:
+                                found.append((path[0], path[1], path[2], path[3], path[4]))
+                            return
+                        prev = path[-1]
+                        limit = seg_len - rem + 1
+                        for j in range(idx, limit):
+                            rv = seg[j]
+                            if rv - prev > 2:
+                                break
+                            path.append(rv)
+                            _dfs(j + 1, path)
+                            path.pop()
+                    for i0 in range(seg_len - 4):
+                        _dfs(i0 + 1, [seg[i0]])
+            seg_start = seg_end
+        out = tuple(found)
+    _JUMP_MATCH_CACHE[mask] = out
+    return out
 
 _COMBOS_5: Dict[int, Tuple[Tuple[int, int, int, int, int], ...]] = {
     n: tuple(combinations(range(n), 5)) for n in range(5, 14)
@@ -617,18 +680,28 @@ class _FastHandScorer:
         n = len(cids)
         if n == 0:
             return 0
-        if self.has_fu_she or self.has_unscored_rule or self.has_ordered_card_phase:
+        if self.has_fu_she or self.has_unscored_rule:
             return self._best_score_exact(cids, cap=cap)
+        ordered = self.has_ordered_card_phase
         c_prio = self.c_prio
         smeared = self.has_tong_meng
         by_rank: List[List[int]] = [[] for _ in range(13)]
         by_suit: List[List[int]] = [[], [], [], []]
+        rank_order: List[int] = []
         rank_mask = 0
+        rank_grouped = True
+        prev_ri = -1
         best = 0
 
         for cid in cids:
             ri = cid >> 2
             si = _SMEARED_SUIT_IDX[cid & 3] if smeared else (cid & 3)
+            if ordered and ri != prev_ri:
+                if rank_mask & (1 << ri):
+                    rank_grouped = False
+                else:
+                    rank_order.append(ri)
+                prev_ri = ri
             by_rank[ri].append(cid)
             by_suit[si].append(cid)
             rank_mask |= (1 << ri)
@@ -636,91 +709,185 @@ class _FastHandScorer:
             if sc > best:
                 best = sc
 
-        # Sort each rank's cards by card bonus descending when suit rules apply.
-        if self.has_suit_rule:
+        if ordered and not rank_grouped:
+            return self._best_score_exact(cids, cap=cap)
+        if cap is not None and best >= cap:
+            return best
+
+        # Sort each rank's cards by card bonus descending when suit rules apply (unordered mode only).
+        if not ordered and self.has_suit_rule:
             for lst in by_rank:
                 if len(lst) > 1:
                     lst.sort(key=c_prio.__getitem__, reverse=True)
 
+        if ordered:
+            rank_pos = [0] * 13
+            for idx, ri in enumerate(rank_order):
+                rank_pos[ri] = idx
+            iter_ranks: Iterable[int] = rank_order
+        else:
+            rank_pos = []
+            iter_ranks = range(13)
+
+        ordered_suit = ordered and self.has_suit_rule
+        c_add = self.c_cred_add
+        p_combos: Dict[int, List[Tuple[int, ...]]] = {}
+        t_combos: Dict[int, List[Tuple[int, ...]]] = {}
         pair_ranks: List[int] = []
         trip_ranks: List[int] = []
-        quad_ranks: List[int] = []
-        for ri in range(13):
-            cnt = len(by_rank[ri])
+        for ri in iter_ranks:
+            lst = by_rank[ri]
+            cnt = len(lst)
             if cnt >= 2:
                 pair_ranks.append(ri)
-                c0 = by_rank[ri][0]
-                c1 = by_rank[ri][1]
-                sc = self.eval_cids(1, (c0, c1), False)
-                if sc > best:
-                    best = sc
-                if cnt >= 3:
-                    trip_ranks.append(ri)
-                    c2 = by_rank[ri][2]
-                    sc = self.eval_cids(3, (c0, c1, c2), False)
+                if ordered_suit and cnt > 2:
+                    seen_sig: Set[Tuple[float, ...]] = set()
+                    uniq_p: List[Tuple[int, ...]] = []
+                    for p in combinations(lst, 2):
+                        sig = (c_add[p[0]], c_add[p[1]])
+                        if sig not in seen_sig:
+                            seen_sig.add(sig)
+                            uniq_p.append(p)
+                            sc = self.eval_cids(1, p, False)
+                            if sc > best:
+                                best = sc
+                    p_combos[ri] = uniq_p
+                else:
+                    p0 = (lst[0], lst[1])
+                    if ordered_suit:
+                        p_combos[ri] = [p0]
+                    sc = self.eval_cids(1, p0, False)
                     if sc > best:
                         best = sc
-                    if cnt >= 4:
-                        quad_ranks.append(ri)
-                        sc = self.eval_cids(7, (c0, c1, c2, by_rank[ri][3]), False)
+                if cnt >= 3:
+                    trip_ranks.append(ri)
+                    if ordered_suit and cnt > 3:
+                        seen_t: Set[Tuple[float, ...]] = set()
+                        uniq_t: List[Tuple[int, ...]] = []
+                        for t in combinations(lst, 3):
+                            sig_t = (c_add[t[0]], c_add[t[1]], c_add[t[2]])
+                            if sig_t not in seen_t:
+                                seen_t.add(sig_t)
+                                uniq_t.append(t)
+                                sc = self.eval_cids(3, t, False)
+                                if sc > best:
+                                    best = sc
+                        t_combos[ri] = uniq_t
+                    else:
+                        t0 = (lst[0], lst[1], lst[2])
+                        if ordered_suit:
+                            t_combos[ri] = [t0]
+                        sc = self.eval_cids(3, t0, False)
                         if sc > best:
                             best = sc
+                    if cnt >= 4:
+                        if ordered_suit and cnt > 4:
+                            seen_q: Set[Tuple[float, ...]] = set()
+                            for q in combinations(lst, 4):
+                                sig_q = (c_add[q[0]], c_add[q[1]], c_add[q[2]], c_add[q[3]])
+                                if sig_q not in seen_q:
+                                    seen_q.add(sig_q)
+                                    sc = self.eval_cids(7, q, False)
+                                    if sc > best:
+                                        best = sc
+                        else:
+                            sc = self.eval_cids(7, (lst[0], lst[1], lst[2], lst[3]), False)
+                            if sc > best:
+                                best = sc
+        if cap is not None and best >= cap:
+            return best
 
         # Two pair (双发)
         npairs = len(pair_ranks)
         if npairs >= 2:
-            for i in range(npairs):
-                ri = pair_ranks[i]
-                ci0, ci1 = by_rank[ri][0], by_rank[ri][1]
-                for j in range(i + 1, npairs):
-                    rj = pair_ranks[j]
-                    sc = self.eval_cids(2, (ci0, ci1, by_rank[rj][0], by_rank[rj][1]), False)
-                    if sc > best:
-                        best = sc
+            if ordered_suit:
+                for i in range(npairs):
+                    pi_list = p_combos[pair_ranks[i]]
+                    for j in range(i + 1, npairs):
+                        pj_list = p_combos[pair_ranks[j]]
+                        for pi in pi_list:
+                            for pj in pj_list:
+                                sc = self.eval_cids(2, pi + pj, False)
+                                if sc > best:
+                                    best = sc
+            else:
+                for i in range(npairs):
+                    ri = pair_ranks[i]
+                    ci0, ci1 = by_rank[ri][0], by_rank[ri][1]
+                    for j in range(i + 1, npairs):
+                        rj = pair_ranks[j]
+                        sc = self.eval_cids(2, (ci0, ci1, by_rank[rj][0], by_rank[rj][1]), False)
+                        if sc > best:
+                            best = sc
+            if cap is not None and best >= cap:
+                return best
 
         # Full house (三二互证)
         if trip_ranks and npairs >= 2:
-            for r3 in trip_ranks:
-                t0, t1, t2 = by_rank[r3][0], by_rank[r3][1], by_rank[r3][2]
-                for r2 in pair_ranks:
-                    if r2 == r3:
-                        continue
-                    sc = self.eval_cids(6, (t0, t1, t2, by_rank[r2][0], by_rank[r2][1]), False)
-                    if sc > best:
-                        best = sc
+            if ordered_suit:
+                for r3 in trip_ranks:
+                    ti_list = t_combos[r3]
+                    pos3 = rank_pos[r3]
+                    for r2 in pair_ranks:
+                        if r2 == r3:
+                            continue
+                        pj_list = p_combos[r2]
+                        r3_first = pos3 < rank_pos[r2]
+                        for ti in ti_list:
+                            for pj in pj_list:
+                                sc = self.eval_cids(6, (ti + pj) if r3_first else (pj + ti), False)
+                                if sc > best:
+                                    best = sc
+            else:
+                for r3 in trip_ranks:
+                    t0, t1, t2 = by_rank[r3][0], by_rank[r3][1], by_rank[r3][2]
+                    for r2 in pair_ranks:
+                        if r2 == r3:
+                            continue
+                        p0, p1 = by_rank[r2][0], by_rank[r2][1]
+                        tup = (p0, p1, t0, t1, t2) if (ordered and rank_pos[r2] < rank_pos[r3]) else (t0, t1, t2, p0, p1)
+                        sc = self.eval_cids(6, tup, False)
+                        if sc > best:
+                            best = sc
+            if cap is not None and best >= cap:
+                return best
 
-        # Straights (连环 / 同花顺)
-        for w_mask, w_ranks in _STRAIGHT_WINDOWS:
-            if (rank_mask & w_mask) == w_mask:
-                tup = (
-                    by_rank[w_ranks[0]][0],
-                    by_rank[w_ranks[1]][0],
-                    by_rank[w_ranks[2]][0],
-                    by_rank[w_ranks[3]][0],
-                    by_rank[w_ranks[4]][0],
-                )
-                s0 = _SMEARED_SUIT_IDX[tup[0] & 3] if smeared else (tup[0] & 3)
-                same_suit = (
-                    (_SMEARED_SUIT_IDX[tup[1] & 3] if smeared else (tup[1] & 3)) == s0
-                    and (_SMEARED_SUIT_IDX[tup[2] & 3] if smeared else (tup[2] & 3)) == s0
-                    and (_SMEARED_SUIT_IDX[tup[3] & 3] if smeared else (tup[3] & 3)) == s0
-                    and (_SMEARED_SUIT_IDX[tup[4] & 3] if smeared else (tup[4] & 3)) == s0
-                )
-                sc = self.eval_cids(8 if same_suit else 5, tup, True)
-                if sc > best:
-                    best = sc
-
-        if self.jump:
-            for w_mask, w_ranks in _JUMP_WINDOWS:
-                if (rank_mask & w_mask) == w_mask:
-                    tup = tuple(by_rank[ri][0] for ri in w_ranks)
-                    s0 = _SMEARED_SUIT_IDX[tup[0] & 3] if smeared else (tup[0] & 3)
-                    same_suit = all(
-                        (_SMEARED_SUIT_IDX[c & 3] if smeared else (c & 3)) == s0 for c in tup[1:]
-                    )
-                    sc = self.eval_cids(8 if same_suit else 5, tup, True)
-                    if sc > best:
-                        best = sc
+        # Straights & Jump Straights (连环 / 同花顺)
+        if rank_mask.bit_count() >= 5:
+            str_wins = _straight_matches(rank_mask)
+            jmp_wins = _jump_matches(rank_mask) if self.jump else ()
+            if str_wins or jmp_wins:
+                if ordered_suit:
+                    best_r = [max(lst, key=c_add.__getitem__) if len(lst) > 1 else (lst[0] if lst else 0) for lst in by_rank]
+                else:
+                    best_r = [lst[0] if lst else 0 for lst in by_rank]
+                for wins in (str_wins, jmp_wins):
+                    for w_ranks in wins:
+                        if ordered:
+                            w_ord = sorted(w_ranks, key=rank_pos.__getitem__)
+                            c0, c1, c2, c3, c4 = (
+                                best_r[w_ord[0]], best_r[w_ord[1]], best_r[w_ord[2]], best_r[w_ord[3]], best_r[w_ord[4]]
+                            )
+                        else:
+                            c0, c1, c2, c3, c4 = (
+                                best_r[w_ranks[0]], best_r[w_ranks[1]], best_r[w_ranks[2]], best_r[w_ranks[3]], best_r[w_ranks[4]]
+                            )
+                        if smeared:
+                            s0 = _SMEARED_SUIT_IDX[c0 & 3]
+                            same_suit = (
+                                _SMEARED_SUIT_IDX[c1 & 3] == s0
+                                and _SMEARED_SUIT_IDX[c2 & 3] == s0
+                                and _SMEARED_SUIT_IDX[c3 & 3] == s0
+                                and _SMEARED_SUIT_IDX[c4 & 3] == s0
+                            )
+                        else:
+                            s0 = c0 & 3
+                            same_suit = (c1 & 3) == s0 and (c2 & 3) == s0 and (c3 & 3) == s0 and (c4 & 3) == s0
+                        sc = self.eval_cids(8 if same_suit else 5, (c0, c1, c2, c3, c4), True)
+                        if sc > best:
+                            best = sc
+                            if cap is not None and best >= cap:
+                                return best
 
         # Flushes & Straight Flushes (同族 / 同花顺)
         for s_cards in by_suit:
@@ -735,10 +902,14 @@ class _FastHandScorer:
                     | (1 << (s_cards[3] >> 2))
                     | (1 << (s_cards[4] >> 2))
                 )
+                if fmask.bit_count() == 1:
+                    continue
                 is_sf = fmask in self.straight_masks
                 sc = self.eval_cids(8 if is_sf else 4, tuple(s_cards), fmask.bit_count() == 5)
                 if sc > best:
                     best = sc
+                    if cap is not None and best >= cap:
+                        return best
             else:
                 if self.has_odd_even_or_face_bonus or self.has_suit_rule or self.has_mutex_rule:
                     # Enumerate exact 5-card flush subsets when card-specific bonuses or 互斥集 can flip ordering.
@@ -748,17 +919,24 @@ class _FastHandScorer:
                             s_cards[idxs[3]], s_cards[idxs[4]],
                         )
                         fmask = (1 << (c0 >> 2)) | (1 << (c1 >> 2)) | (1 << (c2 >> 2)) | (1 << (c3 >> 2)) | (1 << (c4 >> 2))
+                        if fmask.bit_count() == 1:
+                            continue
                         is_sf = fmask in self.straight_masks
                         sc = self.eval_cids(8 if is_sf else 4, (c0, c1, c2, c3, c4), fmask.bit_count() == 5)
                         if sc > best:
                             best = sc
+                            if cap is not None and best >= cap:
+                                return best
                 else:
                     s_sorted = sorted(s_cards, key=c_prio.__getitem__, reverse=True)
                     top5 = tuple(s_sorted[:5])
                     fmask = (1 << (top5[0] >> 2)) | (1 << (top5[1] >> 2)) | (1 << (top5[2] >> 2)) | (1 << (top5[3] >> 2)) | (1 << (top5[4] >> 2))
-                    sc = self.eval_cids(8 if fmask in self.straight_masks else 4, top5, fmask.bit_count() == 5)
-                    if sc > best:
-                        best = sc
+                    if fmask.bit_count() > 1:
+                        sc = self.eval_cids(8 if fmask in self.straight_masks else 4, top5, fmask.bit_count() == 5)
+                        if sc > best:
+                            best = sc
+                            if cap is not None and best >= cap:
+                                return best
                     smask = 0
                     s_by_r: Dict[int, int] = {}
                     for cid in s_sorted:
@@ -766,50 +944,110 @@ class _FastHandScorer:
                         smask |= (1 << ri)
                         if ri not in s_by_r:
                             s_by_r[ri] = cid
-                    sf_windows = (_STRAIGHT_WINDOWS + _JUMP_WINDOWS) if self.jump else _STRAIGHT_WINDOWS
-                    for w_mask, w_ranks in sf_windows:
-                        if (smask & w_mask) == w_mask:
+                    if smask.bit_count() >= 5:
+                        for w_ranks in _straight_matches(smask):
                             sf_tup = tuple(s_by_r[ri] for ri in w_ranks)
                             sc = self.eval_cids(8, sf_tup, True)
                             if sc > best:
                                 best = sc
+                                if cap is not None and best >= cap:
+                                    return best
+                        if self.jump:
+                            for w_ranks in _jump_matches(smask):
+                                sf_tup = tuple(s_by_r[ri] for ri in w_ranks)
+                                sc = self.eval_cids(8, sf_tup, True)
+                                if sc > best:
+                                    best = sc
+                                    if cap is not None and best >= cap:
+                                        return best
         return best
 
 
 class DeckTracker:
-    """Tracks the remaining deck within a round (52 cards, or 40 cards when no_face=True)."""
+    """Tracks the remaining deck within a round.
 
-    def __init__(self, no_face: bool = False) -> None:
-        self.no_face = bool(no_face)
+    Modes:
+      - "standard": 52 cards (13 ranks x 4 suits x 1 copy)
+      - "no_face":  40 cards (03 劳伦: excludes J/Q/K, 4 suits x 1 copy)
+      - "kuladi":   52 cards (06 库拉蒂: 26M + 26F, 13 ranks x 2 suits x 2 copies)
+    """
+
+    def __init__(self, no_face: bool = False, deck_mode: str = "standard") -> None:
+        if no_face and deck_mode == "standard":
+            deck_mode = "no_face"
+        self.deck_mode = str(deck_mode)
+        self.no_face = (self.deck_mode == "no_face")
         self.reset_round()
 
+    def _deck_spec(self) -> Tuple[Tuple[str, ...], Tuple[str, ...], int]:
+        if self.deck_mode == "kuladi":
+            return tuple(RANKS), ("M", "F"), 2
+        if self.deck_mode == "no_face":
+            return tuple(r for r in RANKS if r not in ("J", "Q", "K")), tuple(SUITS), 1
+        return tuple(RANKS), tuple(SUITS), 1
+
     def _active_ranks(self) -> Tuple[str, ...]:
-        if self.no_face:
-            return tuple(r for r in RANKS if r not in ("J", "Q", "K"))
-        return tuple(RANKS)
+        return self._deck_spec()[0]
 
     def reset_round(self) -> None:
         self.seen: Set[Tuple[str, str]] = set()
+        self.consumed: Counter[Tuple[str, str]] = Counter()
+        self._hand_seen: Counter[Tuple[str, str]] = Counter()
+
+    def mark_consumed(self, items: Iterable) -> None:
+        for item in items:
+            key = item.key() if isinstance(item, Card) else (str(item[0]), str(item[1]))
+            self.consumed[key] += 1
+            self.seen.add(key)
 
     def mark_seen(self, cards: Iterable[Card]) -> None:
+        _, _, copies = self._deck_spec()
+        hc: Counter[Tuple[str, str]] = Counter()
         for c in cards:
-            self.seen.add(c.key())
+            k = c.key()
+            hc[k] += 1
+            self.seen.add(k)
+        if copies > 1:
+            self._hand_seen = hc
+
+    def _effective_seen_counts(self) -> Counter[Tuple[str, str]]:
+        _, _, copies = self._deck_spec()
+        if copies == 1:
+            out: Counter[Tuple[str, str]] = Counter()
+            for k in self.seen:
+                out[k] = 1
+            for k, v in self.consumed.items():
+                if v > 0:
+                    out[k] = 1
+            return out
+        out = Counter(self.consumed)
+        out.update(self._hand_seen)
+        return out
 
     def remaining(self) -> List[Card]:
-        return [
-            Card(r, s)
-            for r in self._active_ranks()
-            for s in SUITS
-            if (r, s) not in self.seen
-        ]
+        ranks, suits, copies = self._deck_spec()
+        eff = self._effective_seen_counts()
+        rem: List[Card] = []
+        for r in ranks:
+            for s in suits:
+                left = copies - eff.get((r, s), 0)
+                for _ in range(max(0, left)):
+                    rem.append(Card(r, s))
+        return rem
 
     def remaining_suit_count(self, suit: str) -> int:
-        return sum(1 for r in self._active_ranks() if (r, suit) not in self.seen)
+        ranks, suits, copies = self._deck_spec()
+        if suit not in suits:
+            return 0
+        eff = self._effective_seen_counts()
+        return sum(max(0, copies - eff.get((r, suit), 0)) for r in ranks)
 
     def remaining_rank_count(self, rank: str) -> int:
-        if self.no_face and rank in ("J", "Q", "K"):
+        ranks, suits, copies = self._deck_spec()
+        if rank not in ranks:
             return 0
-        return sum(1 for s in SUITS if (rank, s) not in self.seen)
+        eff = self._effective_seen_counts()
+        return sum(max(0, copies - eff.get((rank, s), 0)) for s in suits)
 
 
 def _prob_at_least(pool_size: int, successes: int, draw_n: int, need: int) -> float:
@@ -1273,7 +1511,7 @@ def _paired_mc_discard(
     cap_int = int(cap) if cap == int(cap) else int(cap) + 1
     is_final_play = (plays_left == 1)
 
-    exact_mode = scorer_post.has_fu_she or scorer_post.has_unscored_rule or scorer_post.has_ordered_card_phase
+    exact_mode = scorer_post.has_fu_she or scorer_post.has_unscored_rule
     if exact_mode and len(hand) >= 10:
         eff_samples = min(n_samples, 24)
     elif exact_mode and len(hand) == 9:

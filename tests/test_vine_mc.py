@@ -4,6 +4,7 @@
 ok-sp 知情者/牌型等级/已见牌到内核状态的换算、快速位掩码估分与精确计分一致、
 以及作为 `红藤出牌策略` 第四项接入 Strategy 后的动作、回退与商店分支。
 """
+from collections import Counter
 import random
 import unittest
 from itertools import combinations
@@ -17,12 +18,24 @@ from src.daily_flow.modules.vine_shop import Offer
 from src.daily_flow.vine_engine import advise, es_value, market, mc_adapter
 from src.daily_flow.vine_engine.mc_models import Card, ModifierState
 from src.daily_flow.vine_engine.mc_scoring import ITEM_TO_RULE, classify_hand, score_hand
-from src.daily_flow.vine_engine.mc_solver import DeckTracker, _FastHandScorer, _card_to_cid, best_play, decide_move
+from src.daily_flow.vine_engine.mc_solver import (
+    DeckTracker, _FastHandScorer, _GAME_SUIT_ORDER, _JUMP_ONLY_WINDOWS, _card_to_cid,
+    _jump_matches, best_play, decide_move,
+)
 
 RANKS = ('2', '3', '4', '5', '6', '7', '8', '9', '10', 'J', 'Q', 'K', 'A')
 DECK = [r + s for r in RANKS for s in 'RSFM']
 REVERSE = {'同花顺': '族中秘闻', '四条': '四家族', '三条': '三方'}
 SPECIAL_IDS = {'穷途之冠': 'qiongtu', '同盟': 'alliance', '辐射': 'radiate', '苦修': 'kuxiu'}
+CARD_PHASE_KNOWERS = ('首秀', '安可', '储君之冠', '偶合之冠', '血蔷之冠',
+                      '霜雪之冠', '长风之冠', '金月之冠', '上流阶层', '群像')
+EXTRA_FUZZ_KNOWERS = ('跳跃', '同盟', '苦修', '双射之冠', '饱和集')
+
+
+def _sorted_cards(cards):
+    cids = [_card_to_cid(c) for c in cards]
+    order = sorted(range(len(cards)), key=lambda i: (-(cids[i] >> 2), _GAME_SUIT_ORDER[cids[i] & 3]))
+    return [Card(cards[i].rank, cards[i].suit, slot=j) for j, i in enumerate(order)]
 
 
 def cards_of(*text):
@@ -253,6 +266,143 @@ class VineMcScoringTests(unittest.TestCase):
                     best = max(best, score_hand(list(combo), mods, discards_left=discards, plays_left=plays).score)
             self.assertEqual(fast, best, (hand, [k['name'] for k in knowers], discards, plays))
 
+    def test_jump_matches_matches_window_enumeration_for_all_masks(self):
+        bad = []
+        for mask in range(8192):
+            got = _jump_matches(mask)
+            want = tuple(w for wm, w in _JUMP_ONLY_WINDOWS if (mask & wm) == wm)
+            if got != want:
+                bad.append((mask, got, want))
+        self.assertEqual(bad, [])
+
+    def test_fast_scorer_matches_exact_scoring_on_sorted_fuzz_hands(self):
+        rng = random.Random(20261227)
+        standard_deck = [Card(r, s) for r in RANKS for s in 'RSFM']
+        kuladi_deck = [Card(r, s) for r in RANKS for s in ('M', 'F') for _ in range(2)]
+        mismatches, cap_mismatches = [], []
+        seen_names = set()
+        duplicate_hands = 0
+        for i in range(320):
+            kuladi = i % 3 == 0
+            deck = kuladi_deck if kuladi else standard_deck
+            size = 9 if rng.random() < .35 else 8
+            if kuladi:
+                raw = [rng.choice(deck) for _ in range(size)]
+                if len({(c.rank, c.suit) for c in raw}) < len(raw):
+                    duplicate_hands += 1
+            else:
+                raw = rng.sample(deck, size)
+            hand = _sorted_cards(raw)
+            cids = [_card_to_cid(c) for c in hand]
+            names = {'加冕', CARD_PHASE_KNOWERS[i % len(CARD_PHASE_KNOWERS)],
+                     EXTRA_FUZZ_KNOWERS[(i // len(CARD_PHASE_KNOWERS)) % len(EXTRA_FUZZ_KNOWERS)]}
+            names.update(rng.sample(CARD_PHASE_KNOWERS, rng.randint(0, 4)))
+            names.update(rng.sample(EXTRA_FUZZ_KNOWERS, rng.randint(0, 3)))
+            order = list(names)
+            rng.shuffle(order)
+            seen_names.update(order)
+            knowers = []
+            for n in order:
+                rec = ok_knower(n)
+                if rng.random() < .25:
+                    rec['blue'] = 50
+                if rng.random() < .25:
+                    rec['red'] = rec.get('red', 0) + 10
+                if rng.random() < .2:
+                    rec['joy'] = 1.5
+                if n == '双射之冠':
+                    rec['red'] = 8 * rng.randint(0, 4)
+                if n == '饱和集':
+                    rec['red'] = 4 * rng.randint(0, 4)
+                if n == '苦修':
+                    rec['mult'] = round(1 + .3 * rng.randint(0, 3), 2)
+                knowers.append(rec)
+            discards, plays = rng.randint(0, 4), rng.randint(1, 4)
+            mods = mc_adapter.build_modifiers(knowers, {}, discards)
+            exact = 0
+            for k in range(1, min(5, len(hand)) + 1):
+                for combo in combinations(hand, k):
+                    if k == 5 and len({c.rank for c in combo}) == 1:
+                        continue
+                    score = score_hand(list(combo), mods, discards_left=discards, plays_left=plays).score
+                    if score > exact:
+                        exact = score
+            scorer = _FastHandScorer(mods, discards_left=discards, plays_left=plays)
+            fast = scorer.best_score(cids)
+            if fast != exact:
+                mismatches.append((i, [str(c) for c in hand], order, discards, plays, fast, exact))
+                continue
+            for cap in sorted({max(1, exact // 2), exact, exact + 1, exact + 13}):
+                got = scorer.best_score(cids, cap=cap)
+                if (got >= cap) != (exact >= cap) or (cap == exact + 1 and got != exact):
+                    cap_mismatches.append(
+                        (i, cap, exact, got, [str(c) for c in hand], order, discards, plays))
+        self.assertEqual(mismatches, [])
+        self.assertEqual(cap_mismatches, [])
+        self.assertGreater(duplicate_hands, 10)
+        self.assertEqual(seen_names, {'加冕', *CARD_PHASE_KNOWERS, *EXTRA_FUZZ_KNOWERS})
+
+    def test_deck_tracker_standard_no_face_and_kuladi_modes(self):
+        standard = DeckTracker()
+        self.assertEqual(standard.deck_mode, 'standard')
+        rem = standard.remaining()
+        self.assertEqual(len(rem), 52)
+        self.assertEqual({c.rank for c in rem}, set(RANKS))
+        self.assertEqual({c.suit for c in rem}, set('RSFM'))
+        self.assertEqual(set(Counter((c.rank, c.suit) for c in rem).values()), {1})
+        standard.mark_consumed([Card('A', 'R')])
+        self.assertEqual(len(standard.remaining()), 51)
+        self.assertEqual(standard.remaining_suit_count('R'), 12)
+        self.assertEqual(standard.remaining_rank_count('A'), 3)
+        standard.mark_seen([Card('K', 'S')])
+        self.assertEqual(len(standard.remaining()), 50)
+        self.assertEqual(standard.remaining_suit_count('S'), 12)
+        self.assertEqual(standard.remaining_rank_count('K'), 3)
+
+        no_face = DeckTracker(no_face=True)
+        self.assertEqual(no_face.deck_mode, 'no_face')
+        self.assertTrue(no_face.no_face)
+        self.assertEqual(DeckTracker(deck_mode='no_face').deck_mode, 'no_face')
+        rem = no_face.remaining()
+        self.assertEqual(len(rem), 40)
+        self.assertEqual({c.rank for c in rem}, set(RANKS) - {'J', 'Q', 'K'})
+        self.assertEqual({c.suit for c in rem}, set('RSFM'))
+        self.assertEqual(no_face.remaining_rank_count('J'), 0)
+        self.assertEqual(no_face.remaining_suit_count('S'), 10)
+        self.assertEqual(no_face.remaining_rank_count('A'), 4)
+        no_face.mark_consumed([Card('A', 'S'), Card('9', 'F')])
+        self.assertEqual(len(no_face.remaining()), 38)
+        self.assertEqual(no_face.remaining_suit_count('S'), 9)
+        self.assertEqual(no_face.remaining_rank_count('A'), 3)
+        self.assertEqual(no_face.remaining_rank_count('9'), 3)
+
+        kuladi = DeckTracker(deck_mode='kuladi')
+        self.assertEqual(kuladi.deck_mode, 'kuladi')
+        rem = kuladi.remaining()
+        self.assertEqual(len(rem), 52)
+        self.assertEqual({c.suit for c in rem}, {'M', 'F'})
+        counts = Counter((c.rank, c.suit) for c in rem)
+        self.assertEqual(len(counts), 26)
+        self.assertEqual(set(counts.values()), {2})
+        self.assertEqual(kuladi.remaining_suit_count('M'), 26)
+        self.assertEqual(kuladi.remaining_suit_count('F'), 26)
+        self.assertEqual(kuladi.remaining_suit_count('R'), 0)
+        self.assertEqual(kuladi.remaining_rank_count('A'), 4)
+        kuladi.mark_consumed([Card('A', 'M'), Card('A', 'M')])
+        self.assertEqual(len(kuladi.remaining()), 50)
+        self.assertEqual(kuladi.remaining_suit_count('M'), 24)
+        self.assertEqual(kuladi.remaining_rank_count('A'), 2)
+        kuladi.mark_seen([Card('K', 'F'), Card('K', 'F')])
+        self.assertEqual(len(kuladi.remaining()), 48)
+        self.assertEqual(kuladi.remaining_suit_count('F'), 24)
+        self.assertEqual(kuladi.remaining_rank_count('K'), 2)
+        kuladi.mark_consumed([Card('Q', 'M')])
+        self.assertEqual(len(kuladi.remaining()), 47)
+        self.assertEqual(kuladi.remaining_suit_count('M'), 23)
+        self.assertEqual(kuladi.remaining_rank_count('Q'), 3)
+        self.assertEqual(kuladi.remaining_suit_count('F'), 24)
+        self.assertEqual(kuladi.remaining_rank_count('K'), 2)
+
     def test_five_of_a_rank_is_never_played(self):
         five = [Card('K', s, slot=i) for i, s in enumerate(('F', 'F', 'R', 'S', 'M'))]
         with self.assertRaises(ValueError):
@@ -316,11 +466,64 @@ class VineMcPolicyTests(unittest.TestCase):
         masked = ('??',) + self.CARDS[1:]
         s.decide(masked, 4, 4, 8000, {})
         self.assertEqual(s.decision_trace['path'], 'upstream_classic')
-        s.role = 6
-        s.decide(self.CARDS, 4, 4, 8000, {})
-        self.assertEqual(s.decision_trace['path'], 'upstream_classic')
         s.decide(self.CARDS, 4, 4, None, {})
         self.assertEqual(s.decision_trace['path'], 'legacy_no_score')
+        for role in (3, 6):
+            s.role = role
+            s.decide(self.CARDS, 4, 4, 8000, {})
+            self.assertEqual(s.decision_trace['path'], 'local_mc', role)
+        # 灰纹牌仍按上游经典回退，不因角色牌堆模式而改变。
+        s.decide(masked, 4, 4, 8000, {})
+        self.assertEqual(s.decision_trace['path'], 'upstream_classic')
+
+    def test_role_three_uses_no_face_deck_mode(self):
+        s = Strategy()
+        s.policy, s.role, s.round, s.target = MC_POLICY, 3, '3/12', 8000
+        s.seen = ['AS', '9R']
+        captured = {}
+        real_decide = mc_adapter.decide_move
+
+        def spy(hand, mods, cur, target, plays, discards, deck=None):
+            captured['mode'] = deck.deck_mode
+            captured['remaining_before'] = len(deck.remaining())
+            plan = real_decide(hand, mods, cur, target, plays, discards, deck)
+            captured['remaining_after'] = len(deck.remaining())
+            return plan
+        cards = ('aR', '9G', '8G', '7Y', '5G', '4G', '3G', '2G')
+        with patch.object(mc_adapter, 'decide_move', side_effect=spy):
+            action, chosen, kind, points = s.decide(cards, 4, 4, 8000, {})
+        self.assertEqual(s.decision_trace['path'], 'local_mc')
+        self.assertEqual(captured['mode'], 'no_face')
+        self.assertEqual(captured['remaining_before'], 38)   # 40 - 2 consumed seen
+        self.assertEqual(captured['remaining_after'], 30)    # -8 distinct hand cards
+        self.assertIn(action, ('play', 'discard'))
+        self.assertTrue(1 <= len(chosen) <= 5 and len(set(chosen)) == len(chosen))
+        self.assertTrue(all(cards[i] != rules.MASKED for i in chosen))
+
+    def test_role_six_uses_kuladi_deck_with_consumed_seen_and_duplicates(self):
+        s = Strategy()
+        s.policy, s.role, s.round, s.target = MC_POLICY, 6, '5/12', 8000
+        s.seen = ['AM', 'AM', 'QF', 'QM']
+        cards = ('kG', 'kG', 'tG', '9Y', '9G', '5G', '4G', '2G')
+        captured = {}
+        real_decide = mc_adapter.decide_move
+
+        def spy(hand, mods, cur, target, plays, discards, deck=None):
+            captured['mode'] = deck.deck_mode
+            captured['remaining_before'] = len(deck.remaining())
+            captured['hand'] = [(c.rank, c.suit) for c in hand]
+            plan = real_decide(hand, mods, cur, target, plays, discards, deck)
+            captured['remaining_after'] = len(deck.remaining())
+            return plan
+        with patch.object(mc_adapter, 'decide_move', side_effect=spy):
+            action, chosen, kind, points = s.decide(cards, 4, 4, 8000, {})
+        self.assertEqual(s.decision_trace['path'], 'local_mc')
+        self.assertEqual(captured['mode'], 'kuladi')
+        self.assertEqual(captured['remaining_before'], 48)    # 52 - 4 consumed seen
+        self.assertEqual(captured['hand'].count(('K', 'F')), 2)  # duplicate kG -> KF twice
+        self.assertEqual(captured['remaining_after'], 40)    # -8 hand cards (2 KF + 6 unique)
+        self.assertIn(action, ('play', 'discard'))
+        self.assertTrue(1 <= len(chosen) <= 5 and len(set(chosen)) == len(chosen))
 
     def test_mc_trace_reports_play_estimate_and_scoring_cards(self):
         s = Strategy()

@@ -143,13 +143,13 @@ class VineTask(_ActivityTask):
         from src.daily_flow.modules.vine_shop import OPTION as SHOP_OPTION, REFRESH_OPTION
         self.default_config.update({POLICY_OPTION: ES_POLICY, SHOP_OPTION: True, REFRESH_OPTION: True, SALE_OPTION: True,
                                     AUTO_ROLE_OPTION: True, vine.PAID_ADVANCE_OPTION: True, vine.RETRY_OPTION: 3,
-                                    TIMEOUT: 7200})
+                                    vine.BATCH_SELECT_OPTION: True, vine.SPEED_2X_OPTION: True, TIMEOUT: 7200})
         self.config_type[POLICY_OPTION] = {'options': list(POLICIES)}
         self.config_type[vine.RETRY_OPTION] = {'min': 0, 'max': 4}
         task_settings.arrange(
             self, [CLAIMS],
             [POLICY_OPTION, SHOP_OPTION, REFRESH_OPTION, SALE_OPTION, AUTO_ROLE_OPTION, vine.PAID_ADVANCE_OPTION,
-             vine.RETRY_OPTION, NEXT, LAST, TIMEOUT],
+             vine.RETRY_OPTION, vine.BATCH_SELECT_OPTION, vine.SPEED_2X_OPTION, NEXT, LAST, TIMEOUT],
             descriptions={
                 CLAIMS: '按份数计，0 不领奖，每份消耗 5 点行程。',
                 POLICY_OPTION: '默认 E_s；本机 MC 求解沿用 E_s 的商店策略。',
@@ -159,6 +159,8 @@ class VineTask(_ActivityTask):
                 AUTO_ROLE_OPTION: '全部通关后切换下一位已解锁角色。',
                 vine.PAID_ADVANCE_OPTION: '胜利到账后打下一关，没有下一关就重打，领满即停。',
                 vine.RETRY_OPTION: '领取次数为 0 时生效，0 关闭。',
+                vine.BATCH_SELECT_OPTION: '多张目标牌连续点选，提交前仍整手核验已抬起牌位。',
+                vine.SPEED_2X_OPTION: '进牌局读到 1.0x 时自动切至 2.0x，减少计分演出耗时。',
                 NEXT: '免费模式胜利后前往下一关。',
                 TIMEOUT: '整轮上限，含重挑战和购物，新配置默认 7200 秒。',
             },

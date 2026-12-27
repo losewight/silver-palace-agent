@@ -118,10 +118,12 @@ class Strategy:
         # 在实机证明平分也能赢之前，沿用本地严格大于目标的规则。
         # 已成的五张同色不拿去赌下一次抽牌；仍可兑现有已核实加成的
         # 更高分牌型。只用完整识别的可见牌，灰纹牌不参与。
-        if self.policy == MC_POLICY and len(known) == len(cards) and self.role not in (3, 6):
-            # 本机 MC 求解：只吃完整识别的可见牌，按已核实知情者和牌型等级估分。
+        if self.policy == MC_POLICY and len(known) == len(cards):
+            # 本机 MC 求解：只吃完整识别的可见牌，按角色牌堆（03 劳伦无人物牌、06 库拉蒂 26M+26F 双份）、
+            # 已核实知情者和牌型等级估分。
+            deck_mode = 'no_face' if self.role == 3 else 'kuladi' if self.role == 6 else 'standard'
             plan = mc_adapter.choose(list(map(convert, known)), discards, plays, needed,
-                                     self.knowers, levels, self.seen)
+                                     self.knowers, levels, self.seen, deck_mode=deck_mode)
             action, indices = plan['action'], [slot + 1 for slot in plan['slots']]
             if action == 'play':
                 # 牌型名沿用 MC 实际结算的牌型（保留跳跃/同盟等效果）；无知情者与升级时与 ok-sp 牌型表核对一致。
