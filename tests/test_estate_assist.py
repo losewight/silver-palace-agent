@@ -461,6 +461,15 @@ class ClaimTests(Fakes):
                 self.assertEqual(game.clicks, ['city', 'estate', 'claim', 'again', 'icon'])
                 self.assertEqual(([row.team for row in game.rows], game.sent), (teams, []))
 
+    def test_claimed_when_one_key_returns_directly_to_overview(self):
+        """实机 2026-12-26/27：点「一键协助」后直接回到协助总览，不再经过地产页。"""
+        game = Game('召回', '召回', done=(0, 1), again='overview')
+        teams = [row.team for row in game.rows]
+        claimed = '已领取滨河公园、仲夏夜宴会厅，原来的人接着去了'
+        self.check(self.play(game), ModuleStatus.COMPLETED, f'协助领取：{claimed}；{NO_PLACE}', 2, 2)
+        self.assertEqual(game.clicks, ['city', 'estate', 'claim', 'again'])
+        self.assertEqual(([row.team for row in game.rows], game.sent), (teams, []))
+
     def test_after_claiming_the_estate_that_is_still_free_gets_people(self):
         game = Game('召回', '协助', done=(0,))
         self.check(self.play(game), ModuleStatus.COMPLETED,
