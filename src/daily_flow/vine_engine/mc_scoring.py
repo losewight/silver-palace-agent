@@ -254,18 +254,19 @@ def _is_straight(orders: List[int]) -> bool:
     uniq = sorted(set(orders))
     if len(uniq) != 5:
         return False
-    # 与 ok-sp / 实机一致：A 只按高位参与顺子（10-J-Q-K-A），不计 A-2-3-4-5。
-    return uniq[-1] - uniq[0] == 4
+    # 与 ok-sp（#568）一致：A 可按高位（10-J-Q-K-A）或低位（A-2-3-4-5）参与顺子，点数仍计 11。
+    return uniq[-1] - uniq[0] == 4 or uniq == [2, 3, 4, 5, 14]
 
 
 def _is_jump_straight(orders: List[int]) -> bool:
-    """跳跃：五张不同点数，相邻点数最多隔一档（如 3 5 6 8 9）。"""
+    """跳跃：五张不同点数，相邻点数最多隔一档（如 3 5 6 8 9 或低位 A 的 A 3 4 5 6）。"""
     if len(orders) != 5:
         return False
     uniq = sorted(set(orders))
     if len(uniq) != 5:
         return False
-    return all(1 <= b - a <= 2 for a, b in zip(uniq, uniq[1:]))
+    uniq_low = sorted(1 if o == 14 else o for o in uniq)
+    return any(all(1 <= b - a <= 2 for a, b in zip(seq, seq[1:])) for seq in (uniq, uniq_low))
 
 
 def classify_hand(cards: List[Card], smeared: bool = False, jump: bool = False) -> Tuple[str, List[Card]]:

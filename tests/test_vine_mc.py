@@ -205,18 +205,57 @@ class VineMcScoringTests(unittest.TestCase):
                 if order in (['加冕', '首秀'], ['首秀', '加冕']):
                     self.assertEqual(ev.score, expected)
 
-    def test_ace_low_straight_is_not_straight(self):
+    def test_ace_low_straight_and_jump_match_ok_sp(self):
         cards = cards_of('AR', '2S', '3F', '4M', '5R')
-        self.assertEqual(classify_hand(cards)[0], '散证')
+        self.assertEqual(classify_hand(cards)[0], '连环')
         mods = mc_adapter.build_modifiers([], {}, 0)
-        self.assertEqual(score_hand(cards, mods).score, 21)
-        self.assertEqual(_FastHandScorer(mods, 0, 1).best_score([_card_to_cid(c) for c in cards]), 21)
-        # 不把 A-2-3-4-5 当 260 分连环斩杀而放弃手里的双发。
+        self.assertEqual(score_hand(cards, mods).score, 260)
+        self.assertEqual(_FastHandScorer(mods, 0, 1).best_score([_card_to_cid(c) for c in cards]), 260)
+        # 5 张同花 A-2-3-4-5 为同花顺（族中秘闻）。
+        sf_cards = cards_of('AR', '2R', '3R', '4R', '5R')
+        self.assertEqual(classify_hand(sf_cards)[0], '同花顺')
+        self.assertEqual(score_hand(sf_cards, mods).score, 1250)
+        self.assertEqual(_FastHandScorer(mods, 0, 1).best_score([_card_to_cid(c) for c in sf_cards]), 1250)
+        # 对齐上游 #568：A-2-3-4-5 作为 260 分连环斩杀，优于手里 120 分双发。
         s = Strategy()
         s.policy, s.role, s.round, s.target = MC_POLICY, 1, '1/14', 150
         action, chosen, kind, points = s.decide(('aR', '8B', '8Y', '5G', '4R', '3B', '2Y', '2G'), 0, 1, 150, {})
-        self.assertEqual((action, kind, points), ('play', '双发', 120))
-        self.assertEqual(chosen, (1, 2, 6, 7))
+        self.assertEqual((action, kind, points), ('play', '连环', 260))
+        self.assertEqual(chosen, (0, 3, 4, 5, 6))
+        # 跳跃同样支持低位 A（如 A-3-4-5-6、A-3-5-7-9），与 advise.evaluate 一致。
+        jump_mods = mc_adapter.build_modifiers([ok_knower('跳跃')], {}, 0)
+        for sample in (('AR', '3S', '4F', '5M', '6R'), ('AR', '3R', '5R', '7R', '9R'), ('AR', '2S', '3F', '5M', '6R')):
+            jc = cards_of(*sample)
+            ev = score_hand(jc, jump_mods)
+            ref = advise.evaluate([to_convert(c) for c in jc],
+                                  dict(levels={}, knowers=[ok_knower('跳跃')], enhanced=True, last_play=False),
+                                  discards=0)
+            self.assertEqual(REVERSE.get(ev.hand_name, ev.hand_name), ref['牌型'])
+            self.assertEqual(ev.score, ref['分数'])
+            self.assertEqual(_FastHandScorer(jump_mods, 0, 2).best_score([_card_to_cid(c) for c in jc]), ev.score)
+        # 非低位/高位顺子仍判散证。
+        bad = cards_of('AR', '4S', '5F', '6M', '7R')
+        self.assertEqual(classify_hand(bad, jump=True)[0], '散证')
+        # 低位顺听牌：手里 2-3-4-5 缺 A 或 6 时，_evaluate_straight_discard 应识别听牌并计入双端补位（A + 6 共 8 张）。
+        from src.daily_flow.vine_engine.mc_solver import _evaluate_straight_discard
+        draw_hand = [Card('2', 'R', 0), Card('3', 'S', 1), Card('4', 'F', 2), Card('5', 'M', 3),
+                     Card('K', 'R', 4), Card('9', 'S', 5), Card('9', 'F', 6), Card('J', 'M', 7)]
+        deck = DeckTracker()
+        deck.mark_consumed(draw_hand)
+        plan = _evaluate_straight_discard(draw_hand, mods, deck, discards_left=1)
+        self.assertIsNotNone(plan)
+        self.assertEqual(plan.hand_name, '弃牌搏连环')
+        self.assertIn('池剩8/44', plan.reason)
+        # A-2-3-4 缺 5 单端听牌：4 张补位。
+        wheel_hand = [Card('A', 'R', 0), Card('2', 'S', 1), Card('3', 'F', 2), Card('4', 'M', 3),
+                      Card('K', 'R', 4), Card('9', 'S', 5), Card('9', 'F', 6), Card('J', 'M', 7)]
+        wheel_deck = DeckTracker()
+        wheel_deck.mark_consumed(wheel_hand)
+        wheel_plan = _evaluate_straight_discard(wheel_hand, mods, wheel_deck, discards_left=1)
+        self.assertIsNotNone(wheel_plan)
+        self.assertEqual(wheel_plan.hand_name, '弃牌搏连环')
+        self.assertIn('差5凑连环', wheel_plan.reason)
+        self.assertIn('池剩4/44', wheel_plan.reason)
 
     def test_jie_jian_tracks_discards_left_dynamically(self):
         mods = mc_adapter.build_modifiers([ok_knower('节俭')], {}, 3)

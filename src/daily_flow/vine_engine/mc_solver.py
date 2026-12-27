@@ -36,21 +36,32 @@ _HT_IS_TWO_PAIR: Tuple[bool, ...] = (False, False, True, False, False, False, Tr
 _HT_IS_FLUSH: Tuple[bool, ...] = (False, False, False, False, True, False, False, False, True)
 _HT_IS_STRAIGHT: Tuple[bool, ...] = (False, False, False, False, False, True, False, False, True)
 
-# 与 ok-sp / 实机一致：A 只按高位参与顺子（10-J-Q-K-A），不计 A-2-3-4-5。
+# 与 ok-sp（#568）一致：A 可按高位（10-J-Q-K-A）或低位（A-2-3-4-5）参与顺子，点数仍计 11。
 _STRAIGHT_WINDOWS: Tuple[Tuple[int, Tuple[int, ...]], ...] = tuple(
     (0b11111 << s, (s, s + 1, s + 2, s + 3, s + 4))
     for s in range(9)
-)
+) + (((1 << 12) | 0b1111, (0, 1, 2, 3, 12)),)
+_STRAIGHT_ORDER_WINDOWS: Tuple[Tuple[int, ...], ...] = tuple(
+    tuple(range(s, s + 5)) for s in range(2, 11)
+) + ((2, 3, 4, 5, 14),)
 _STRAIGHT_MASKS_SET = frozenset(m for m, _ in _STRAIGHT_WINDOWS)
 # 牌桌手牌花色从左到右顺序：月牙(M=3) < 蔷薇(R=0) < 雪花(S=1) < 羽毛(F=2)。
 _GAME_SUIT_ORDER: Tuple[int, ...] = (1, 2, 3, 0)
 
-# 跳跃（jump）：五张不同点数、相邻点数差 1～2 的窗口。
+# 跳跃（jump）：五张不同点数、相邻点数差 1～2 的窗口（含低位 A=-1）。
+_LOW_A_JUMP_WINDOWS: Tuple[Tuple[int, Tuple[int, ...]], ...] = tuple(
+    (sum(1 << i for i in (*combo, 12)), (*combo, 12))
+    for combo in combinations(range(12), 4)
+    if all(1 <= b - a <= 2 for a, b in zip((-1, *combo), combo))
+)
+_LOW_A_JUMP_ONLY_WINDOWS: Tuple[Tuple[int, Tuple[int, ...]], ...] = tuple(
+    (m, w) for m, w in _LOW_A_JUMP_WINDOWS if m not in _STRAIGHT_MASKS_SET
+)
 _JUMP_WINDOWS: Tuple[Tuple[int, Tuple[int, ...]], ...] = tuple(
     (sum(1 << i for i in combo), combo)
     for combo in combinations(range(13), 5)
     if all(1 <= b - a <= 2 for a, b in zip(combo, combo[1:]))
-)
+) + _LOW_A_JUMP_WINDOWS
 _JUMP_ONLY_WINDOWS: Tuple[Tuple[int, Tuple[int, ...]], ...] = tuple(
     (m, w) for m, w in _JUMP_WINDOWS if m not in _STRAIGHT_MASKS_SET
 )
@@ -112,6 +123,10 @@ def _jump_matches(mask: int) -> Tuple[Tuple[int, ...], ...]:
                     for i0 in range(seg_len - 4):
                         _dfs(i0 + 1, [seg[i0]])
             seg_start = seg_end
+        if (mask & 0x1000) and (mask & 0x3):
+            for wm, w in _LOW_A_JUMP_ONLY_WINDOWS:
+                if (mask & wm) == wm:
+                    found.append(w)
         out = tuple(found)
     _JUMP_MATCH_CACHE[mask] = out
     return out
@@ -1346,8 +1361,7 @@ def _evaluate_straight_discard(
     ord_to_rank = {14: "A", 11: "J", 12: "Q", 13: "K"}
     best_plan: Optional[MovePlan] = None
     best_ev = 0.0
-    for start in range(2, 11):
-        window = list(range(start, start + 5))
+    for window in _STRAIGHT_ORDER_WINDOWS:
         present = [o for o in window if o in by_ord]
         missing = [o for o in window if o not in by_ord]
         if len(missing) != 1:
@@ -1375,8 +1389,8 @@ def _evaluate_straight_discard(
             continue
         kept_ords = {c.order for c in kept_cards}
         out_ranks: Set[str] = set()
-        for s2 in range(2, 11):
-            win2 = set(range(s2, s2 + 5))
+        for win_ords in _STRAIGHT_ORDER_WINDOWS:
+            win2 = set(win_ords)
             if len(win2 & kept_ords) == 4:
                 m_o = next(iter(win2 - kept_ords))
                 out_ranks.add(ord_to_rank.get(m_o, str(m_o)))
@@ -1483,7 +1497,7 @@ def _paired_mc_discard(
     # Straight draws: 4-card windows always, 3-card windows when straight build is active.
     order_set = {c.order for c in hand}
     min_run = 3 if has_str_build else 4
-    run_sets: List[Set[int]] = [set(range(low, low + 5)) for low in range(2, 11)]
+    run_sets: List[Set[int]] = [set(w) for w in _STRAIGHT_ORDER_WINDOWS]
     if mods.jump:
         for _, w_ranks in _JUMP_WINDOWS:
             w_set = {ri + 2 for ri in w_ranks}
@@ -1666,8 +1680,8 @@ def _attach_free_kickers(
     )
     min_run = 3 if has_str_build else 4
     order_set = {c.order for c in hand}
-    for low in range(2, 11):
-        run = set(range(low, low + 5))
+    for win_ords in _STRAIGHT_ORDER_WINDOWS:
+        run = set(win_ords)
         if len(order_set & run) >= min_run:
             for c in hand:
                 if c.order in run:
