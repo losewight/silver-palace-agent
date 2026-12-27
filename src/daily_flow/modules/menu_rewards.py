@@ -24,7 +24,7 @@ class MenuReader:
         return region_is(frame, task, (874, 182, 1046, 284), '获得道具')
 
     def __call__(self, frame, task, hit, home, menu, label):
-        title = hit('rep_title' if self.mode == 'reputation' else 'achievement_title', 94, 37, 183, 96)
+        title = _scaled(hit, 'rep_title' if self.mode == 'reputation' else 'achievement_title', 94, 37, 183, 96)
         if title:
             if home or menu or label or frame[51:81, 108:162, :3].max() < 200:
                 return Snapshot()
@@ -53,15 +53,20 @@ def _level(frame, task):
         return int(words[0].text)
 
 
+def _scaled(hit, name, *box, threshold=.84, **part):
+    # 非 1080p 窗口（如 1536×864、2560×1440、1280×720）缩放回来字形会大约 3%（同 #529）；门槛不变，多比一档。
+    return hit(name, *box, threshold=threshold, **part) or hit(name, *box, threshold=threshold, scale=1.03, **part)
+
+
 def _arrow(hit, **side):
     """主菜单左右两侧的翻页箭头。那一页有新内容时，右上角的「新」字盖住箭头上面三分之一，就只比露出来的部分，门槛不变。"""
     place = 'menu_arrow', 214, 490, 268, 544
-    return hit(*place, threshold=.85, **side) or hit(*place, threshold=.85, below=10, **side)
+    return _scaled(hit, *place, threshold=.85, **side) or _scaled(hit, *place, threshold=.85, below=10, **side)
 
 
 def read_menu(frame, task, hit, mode, first):
     back = _arrow(hit)
-    entry = hit('achievement_entry', 1420, 398, 1514, 510, threshold=.85)
+    entry = _scaled(hit, 'achievement_entry', 1420, 398, 1514, 510, threshold=.85)
     if back or entry:
         if first or not (back and entry):
             return Snapshot()
@@ -69,7 +74,7 @@ def read_menu(frame, task, hit, mode, first):
     if not first:
         return Snapshot()
     if mode == 'reputation':
-        if hit('rep_entry', 914, 251, 1006, 300, threshold=.85):
+        if _scaled(hit, 'rep_entry', 914, 251, 1006, 300, threshold=.85):
             level = _level(frame[168:257, 880:1040], task)
             if level:
                 return page(MENU, (Target('rep_entry', (960, 210)),), (level,))
@@ -94,7 +99,7 @@ def button_state(frame, x, y):
 
 
 def read_reputation(frame, task, hit):
-    if not hit('rep_current', 89, 133, 260, 183):
+    if not _scaled(hit, 'rep_current', 89, 133, 260, 183):
         return Snapshot()
     level = _level(frame[177:249, 103:206], task)
     selected = _level(frame[552:655, 1734:1864], task)
@@ -121,7 +126,7 @@ def read_reputation(frame, task, hit):
     # 较低的等级从选中行下方开始。只选最近的一行，切换后按新画面重新读。
     next_level = None
     for y in (698, 758, 818, 878):
-        if hit('rep_tick', 1734, y-17, 1770, y+17):
+        if _scaled(hit, 'rep_tick', 1734, y-17, 1770, y+17):
             continue
         number = _level(frame[y-28:y+28, 1765:1836], task)
         if number and number < selected:
@@ -141,7 +146,7 @@ def _achievement_words(frame, task):
 
 
 def read_achievement(frame, task, hit):
-    if not hit('achievement_total', 102, 920, 249, 986):
+    if not _scaled(hit, 'achievement_total', 102, 920, 249, 986):
         return Snapshot()
     words = tuple(_achievement_words(frame, task))
     if not any(w.text == '达成总数' and w.x < .15 and w.y > .8 for w in words):

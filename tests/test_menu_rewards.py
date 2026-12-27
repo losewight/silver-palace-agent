@@ -226,6 +226,31 @@ class MenuVision(unittest.TestCase):
         del self.marks['events_entry']
         self.assertEqual(self.read('achievement'), OTHER)
 
+    def test_scaled_fallback_matches_rep_and_achievement_templates_at_103(self):
+        """1536×864/2K/720p 缩放回 1080p 时字形大约 3%，原大漏检后须回退到 scale=1.03。"""
+        seen = []
+
+        def find_scaled(frame, features, spec, threshold, **part):
+            name = spec.name.removeprefix('sp_auto_')
+            seen.append((name, part.get('scale', 1.0)))
+            if name in ('rep_entry', 'achievement_title', 'achievement_total'):
+                return self.marks.get(name) if part.get('scale') == 1.03 else None
+            if name == 'menu_arrow' and frame.strides[1] < 0:
+                name = 'right'
+            return self.marks.get(name)
+
+        with patch.object(pc_ui, 'unique_hit', find_scaled):
+            self.marks.update(menu_anchor=True, events_entry=True, rep_entry=(960, 275))
+            self.words[89, 160] = [box('39', 80, 44)]
+            self.assertEqual(self.read().target('rep_entry').point, (960, 210))
+            self.assertIn(('rep_entry', 1.03), seen)
+            self.marks.clear()
+            self.marks.update(achievement_title=(135, 66), achievement_total=(170, 955))
+            self.frame[440, 0, :2], self.frame[440, 760, :2], self.frame[0, 760, :2] = (0, 1), (1, 1), (1, 0)
+            self.words['overview'] = [box('达成总数', 170, 955)]
+            self.assertEqual(self.read('achievement'), GONE)
+            self.assertIn(('achievement_total', 1.03), seen)
+
     def test_run_and_recovery_use_the_same_menu_reader(self):
         from tests.test_daily_flow_estate import FakeDriver, load_task
         task, _ = load_task()
