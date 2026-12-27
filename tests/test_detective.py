@@ -496,6 +496,22 @@ class DetectiveStageTests(StageHarness):
         self.assertEqual(stages, ['', '入口：等待进入侦探行令', '切页：等待切换到行录页',
                                   '返回：等待回到主界面或主菜单'])
 
+    def test_swallowed_track_tab_click_retries_once_and_completes(self):
+        """无弹窗领奖后立刻点行录页签可能被吞掉一次：仍在纪事页且无待核验时补点一次。"""
+        result = self.run_flow([MENU_VIEW], [TASKS_READY], [TASKS_DONE], [TASKS_DONE], [TRACK_DONE], [HOME_VIEW])
+        self.assertEqual(self.driver.sent, ['pass_entry', 'pass_tasks_claim', 'pass_track_tab', 'pass_track_tab', ESC])
+        self.assertEqual(result.status, ModuleStatus.COMPLETED)
+        self.assertEqual(result.verified_actions, 1)
+        self.assertFalse(self.journal.has_pending())
+
+    def test_stuck_track_tab_retries_at_most_once_then_returns_home(self):
+        result = self.run_flow([MENU_VIEW], [TASKS_DONE], [TASKS_DONE], [TASKS_DONE], [HOME_VIEW])
+        self.assertEqual(self.driver.sent, ['pass_entry', 'pass_track_tab', 'pass_track_tab', ESC])
+        self.assertEqual(result.status, ModuleStatus.FAILED)
+        self.assertTrue(result.returned_home)
+        self.assertStopped(result, '切页阶段停止：页面已识别但不是预期页面', '独立新帧复核 52/52 次',
+                           '已回主界面，可继续下一项')
+
 
 @unittest.skipUnless(np is not None, 'NumPy required for FrameGate frames')
 class DetectiveReviewFixTests(StageHarness):

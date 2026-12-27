@@ -222,6 +222,39 @@ def run_pc(module, current, task, gateway, counts, stable, send, check, *, keep_
         send(view, key)
         return stable(lambda v: v.page in pages, budget=52)
 
+    def goto_tab(view, key, pages):
+        # 纪事无弹窗领奖后立刻切页签可能被动画吞掉点击：仅在连续 16 帧确认仍停留在原页
+        # （未出现目标页或未知页）、无待核验且未失焦接管时最多补点 1 次；其他情况沿用 52 帧等待。
+        send(view, key)
+        for attempt in range(2):
+            same, other, retry = 0, False, False
+
+            def arrived(v):
+                nonlocal same, other, retry
+                if v.page in pages:
+                    retry = False
+                    return True
+                if v.page == view.page and v.target(key) is not None:
+                    same += 1
+                    if (attempt == 0 and not other and same >= 16
+                            and not gateway.journal.has_pending()
+                            and INTERRUPTIONS.blocked is None
+                            and INTERRUPTIONS.hard_stop is None):
+                        retry = True
+                        return True
+                else:
+                    other, retry = True, False
+                return False
+
+            found = stable(arrived, budget=52)
+            if not retry or found.page in pages:
+                return found
+            if (gateway.journal.has_pending()
+                    or INTERRUPTIONS.blocked is not None
+                    or INTERRUPTIONS.hard_stop is not None):
+                raise FlowError('切页期间出现待核验记录或中断，未补点')
+            send(found, key)
+
     def move(view, key, arrived):
         # 声望和成就的翻页、选级也留记录，切页确认不计作领取。
         receipt = send(view, key, claim=True)
@@ -380,11 +413,11 @@ def run_pc(module, current, task, gateway, counts, stable, send, check, *, keep_
     elif current.page in (TRACK, TASKS):
         # 先收纪事经验，升级后重读行录。只接受相同页签的新画面回执。
         if current.page == TRACK:
-            current = goto(current, 'pass_tasks_tab', {TASKS})
+            current = goto_tab(current, 'pass_tasks_tab', {TASKS})
         for kind, label in ((TASKS, '纪事'), (TRACK, '行录')):
             if kind == TRACK:
                 xp = current.payload[1:4]
-                current = goto(current, 'pass_track_tab', {TRACK})
+                current = goto_tab(current, 'pass_track_tab', {TRACK})
                 if any(a is not None and b is not None and a != b for a,b in zip(xp,current.payload[1:4])):
                     raise FlowError('行令切页后等级或经验不一致，未提交行录领取')
             state = current.payload[0]
