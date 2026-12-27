@@ -314,6 +314,9 @@ class MenuVision(unittest.TestCase):
         self.assertIsNone(self.rep('领取').target('rep_level'))
         del self.marks['rep_current']
         self.assertEqual(self.read(), Snapshot())
+        # 实机 2026-12-28：非 1080p 缩放会让「当前声望等级」模板落到 0.78，精准 OCR 可在标题已确认时补位。
+        self.words[50, 171] = [box('当前声望等级', 85, 25)]
+        self.assertEqual(self.read().payload, ('ready', 38, 38, None))
 
     def test_no_dim_paid_or_ambiguous_reputation_target(self):
         for labels in (('已领取',), ('未达到该等级',), ('领取', '50'), ('领取', '商城'), ('破幕领取',), ('领取', '领取')):
@@ -339,6 +342,9 @@ class MenuVision(unittest.TestCase):
             self.assertEqual(self.ach(box('一键领取', x, y), bright=60).payload, ('grey',))
         del self.marks['achievement_total']
         self.assertEqual(self.read('achievement'), Snapshot())
+        self.words['overview'] = [box('达成总数', 170, 955)]
+        self.words[66, 147] = [box('达成总数', 73, 33)]
+        self.assertEqual(self.read('achievement'), GONE)
 
     def test_current_client_calls_the_button_claim_all(self):
         button = box('全部领取', 1752, 988)

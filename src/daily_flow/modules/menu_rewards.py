@@ -99,7 +99,8 @@ def button_state(frame, x, y):
 
 
 def read_reputation(frame, task, hit):
-    if not _scaled(hit, 'rep_current', 89, 133, 260, 183):
+    if not (_scaled(hit, 'rep_current', 89, 133, 260, 183)
+            or tuple(w.text for w in _words(frame[133:183, 89:260], task)) == ('当前声望等级',)):
         return Snapshot()
     level = _level(frame[177:249, 103:206], task)
     selected = _level(frame[552:655, 1734:1864], task)
@@ -146,7 +147,8 @@ def _achievement_words(frame, task):
 
 
 def read_achievement(frame, task, hit):
-    if not _scaled(hit, 'achievement_total', 102, 920, 249, 986):
+    if not (_scaled(hit, 'achievement_total', 102, 920, 249, 986)
+            or tuple(w.text for w in _words(frame[920:986, 102:249], task)) == ('达成总数',)):
         return Snapshot()
     words = tuple(_achievement_words(frame, task))
     if not any(w.text == '达成总数' and w.x < .15 and w.y > .8 for w in words):
