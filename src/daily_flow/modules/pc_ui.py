@@ -5,7 +5,7 @@ from src.daily_flow.modules.reward_types import (
     DONE, READY, WAIT, ENTRY, TODO_TRAINING,
 )
 from src.daily_flow.template_match import Feature, unique_hit
-from src.daily_flow.key_vision import hud_key
+from src.daily_flow.key_vision import hud_fold, hud_key
 from src.daily_flow.modules import detective_reader as detective
 from src.daily_flow.modules.pc_page import _red, page
 
@@ -115,12 +115,13 @@ def read_pc(frame, task, features, mode, *, read_page=None, exit_page=None):
     # 收起和展开都保留右下角 Tab。Tab 被遮挡时仍可用左侧任务图标。
     tab = hit('hud_tab', 1780, 1008, 1895, 1069, threshold=.80)
     j = not tab and hit('hud_j', 38, 134, 108, 220, threshold=.81)
-    # Alt 和 Tab 仅作视觉标记，两种主界面共用 Esc 导航。
+    # Alt 和 Tab 仅作视觉标记，两种主界面共用 Esc 导航；右上工具栏收起为「<」时 Esc/Alt 可能隐藏。
     esc = hit('hud_esc', 1780, 77, 1895, 135, threshold=.81)
     alt = not esc and hit('hud_alt', 1780, 77, 1895, 135, threshold=.81)
-    if h and not (tab or j) and (esc or alt):
+    fold = not (esc or alt) and hud_fold(frame)
+    if h and not (tab or j) and (esc or alt or fold):
         tab = hud_key(frame, features, 'hud_tab')
-    home = h and (tab or j) and (esc or alt)
+    home = h and (tab or j) and (esc or alt or fold)
     if exit_page and not (home or menu or label):
         if name := exit_page(frame, task):
             return Snapshot(PENDING_EXIT, payload=(name,))
@@ -153,7 +154,7 @@ def read_pc(frame, task, features, mode, *, read_page=None, exit_page=None):
         if events or mail or footer or roam or training or pass_header:
             return Snapshot()
         if task is not None:
-            task.info_set('主界面复核', f'模板 H,{"Alt" if alt else "Esc"},{"Tab" if tab else "J"}')
+            task.info_set('主界面复核', f'模板 H,{"Alt" if alt else "Fold" if fold else "Esc"},{"Tab" if tab else "J"}')
         return page(HOME)
     if pass_header:
         return detective.read_pass(frame, task, hit)
@@ -219,7 +220,7 @@ def read_pc(frame, task, features, mode, *, read_page=None, exit_page=None):
         return Snapshot()
     if task is not None:
         confirmed = _estate_home(frame, task, features)
-        matched = [name for name, pos in (('H', h), ('Tab', tab), ('J', j), ('Esc', esc), ('Alt', alt)) if pos]
+        matched = [name for name, pos in (('H', h), ('Tab', tab), ('J', j), ('Esc', esc), ('Alt', alt), ('Fold', fold)) if pos]
         task.info_set('主界面复核', f'模板 {",".join(matched) or "无"} · 地产识别 {"通过" if confirmed else "未通过"}')
         if confirmed:
             return page(HOME)

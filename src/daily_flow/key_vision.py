@@ -6,6 +6,11 @@ from src.resolution import BASE, source_size
 
 # 沿用已审核的 F 键模板及文件名，旅馆的灰度粗筛与这里的彩色复核各自缓存。
 F_TEMPLATE = 'sp_auto_training_reward_f_1920x1080_928_548.png'
+# 大世界右上工具栏收起后的「<」箭头（避开右上方红点）。
+FOLD_TEMPLATE = 'sp_auto_hud_fold_1920x1080_1821_35.png'
+FOLD_AREA = (1805, 20, 1870, 90)
+FOLD_SCORE = .85
+FOLD_CONTRAST = 75.0
 
 
 def key_inside(frame, template, area=(310, 25, 365, 88), rows=slice(3, -3), cols=slice(3, -3), size=1.):
@@ -62,3 +67,41 @@ def button_key(frame):
     """旅馆选牌、重塑页右下角「F 确认」的按键是不是 F：和交互提示是同一个图案，小一成。
     录像里 4K、2K 0.98，1080p、720p 0.97；照样子改成 E 的最高 0.90，没有键的最高 0.71。"""
     return key_inside(frame, _f_key(), (1670, 969, 1712, 1009), slice(5, 27), slice(6, 28), .9)
+
+
+@lru_cache(maxsize=1)
+def _fold_parts():
+    import cv2
+    import numpy as np
+    path = Path(__file__).resolve().parents[2]/'assets/templates'/FOLD_TEMPLATE
+    image = cv2.imdecode(np.fromfile(path, np.uint8), cv2.IMREAD_COLOR)
+    if image is None:
+        raise RuntimeError('缺少顶栏收起模板 hud_fold')
+    b, g, r = (image[:, :, i].astype(int) for i in range(3))
+    ivory = (r > 200) & (g > 195) & (b > 140) & (r - b < 90)
+    dark = np.zeros_like(ivory)
+    dark[13:26, 8:26] = (r[13:26, 8:26] < 110) & (g[13:26, 8:26] < 100) & (b[13:26, 8:26] < 90)
+    mask = ((ivory | dark).astype(np.uint8) * 255)
+    return cv2.cvtColor(image, cv2.COLOR_BGR2GRAY), mask, ivory, dark
+
+
+def hud_fold(frame):
+    """大世界右上工具栏自动收起为「<」时，Esc/Alt 图标可能隐藏；按掩码灰度相关与亮暗差确认。
+
+    实测收起态（蓝天/亮墙/暗夜/720p/1440p/合成白云）相关度 0.973～1.000、亮暗差 143～159；
+    展开态与其他页面最高相关度 0.385、亮暗差不超过 32。"""
+    if getattr(frame, 'shape', ())[:2] != (1080, 1920) or not hasattr(frame, '__array_interface__'):
+        return False
+    import cv2
+    import numpy as np
+    gray_t, mask, ivory, dark = _fold_parts()
+    x, y, r, b = FOLD_AREA
+    crop = cv2.cvtColor(frame[y:b, x:r, :3], cv2.COLOR_BGR2GRAY)
+    res = np.nan_to_num(cv2.matchTemplate(crop, gray_t, cv2.TM_CCOEFF_NORMED, mask=mask),
+                        nan=-1.0, posinf=-1.0, neginf=-1.0)
+    _, score, _, (lx, ly) = cv2.minMaxLoc(res)
+    if score < FOLD_SCORE:
+        return False
+    h, w = gray_t.shape
+    patch = crop[ly:ly+h, lx:lx+w].astype(np.float32)
+    return float(patch[ivory].mean() - patch[dark].mean()) >= FOLD_CONTRAST
