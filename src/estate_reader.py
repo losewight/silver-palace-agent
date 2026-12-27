@@ -104,9 +104,12 @@ def inspect(frame, features, read, recognize=None, *, hud_only=False):
 
     def home():
         # 日常模块的回退识别只看两侧按键，避免在未知画面上扫描列表或正文。
+        # 右上工具栏自动收起为「<」时 Esc/Alt 可能隐藏，同时兼容 hud_fold。
+        from src.daily_flow.key_vision import hud_fold
         left = (243, 10, 370, 100) if hud_only else (20, 10, 380, 230)
         right = (1780, 77, 1895, 135) if hud_only else (1700, 0, 1915, 150)
-        if ('H' in names(scan(*left)) or 'estate_hud' in hits) and names(scan(*right)) & {'Esc', 'Alt'}:
+        if (('H' in names(scan(*left)) or 'estate_hud' in hits)
+                and (names(scan(*right)) & {'Esc', 'Alt'} or hud_fold(image))):
             return View(HOME)
         return View()
 
