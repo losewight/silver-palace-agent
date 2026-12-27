@@ -182,6 +182,7 @@ def run_hotel(task, native, lease, journal, receipt=None):
     expected = hotel_difficulty.target(task.config, None)
     chosen = task.config.get(hotel_difficulty.LEVEL, hotel_difficulty.LEVELS[0])
     level = None  # 这一局在哪个层级，以画面为准
+    switching = None  # 登记页层级与设置不符、已提示返回大厅改选时记下那个层级
     last_tier_room = room_tier = None
     previous = last_entry = last_problem = None
     misses = 0
@@ -265,12 +266,39 @@ def run_hotel(task, native, lease, journal, receipt=None):
 
     def at_level(name):
         """记下这一局在哪个层级。停在别的层级里启动时说一句，照画面接着打。"""
-        nonlocal level
+        nonlocal level, switching
         if name in (None, level):
             return
         level = name
-        if name != chosen:
+        if name == chosen:
+            switching = None
+        elif name != chosen:
             task.info_set('旅馆层级', f'现在在「{name}」，和设置里的「{chosen}」不一样，就打现在这个')
+
+    def next_unlocked_tier(frame):
+        """退房回到本层级登记页后，若已解锁比这一轮更高的难度，返回它的档名；否则 None。"""
+        if (level and level != chosen) or expected not in hotel_difficulty.TIERS:
+            return None
+        cur = frame
+        if hotel_entry.page_level(cur, task) != chosen:
+            return None
+        slots = hotel_difficulty.read_slots(cur)
+        if slots is None:
+            # 退房或领完免费奖励刚回到登记页时，底部档位光带与解锁动画可能仍在淡入；短时补看几帧。
+            until = monotonic() + 2.5
+            while slots is None and monotonic() < until:
+                task.sleep(.18)
+                cur, _ = sample()
+                if hotel_entry.page_level(cur, task) != chosen:
+                    return None
+                slots = hotel_difficulty.read_slots(cur)
+        if not slots:
+            return None
+        _, highest = slots
+        if (highest in hotel_difficulty.TIERS
+                and hotel_difficulty.TIERS.index(highest) > hotel_difficulty.TIERS.index(expected)):
+            return highest
+        return None
 
     def stop(message):
         if run.room and last_diagnostic:
@@ -540,8 +568,16 @@ def run_hotel(task, native, lease, journal, receipt=None):
         shape = getattr(cur_frame, 'shape', ())
         return len(shape) == 3 and shape[:2] == (1080, 1920) and shape[2] >= 3 and hasattr(cur_frame, '__array_interface__')
 
+    def wrong_registration_level(cur_frame, cur_hit):
+        """登记页层级与设置不符时返回画面层级名；续订页或已提交返回 None。"""
+        shown = hotel_entry.page_level(cur_frame, task)
+        if (not shown or shown == chosen or registered or roster_registered
+                or not hotel_entry.outside_run(cur_frame, task, cur_hit)):
+            return None
+        return shown
+
     def propose(frame, hit, raw, reason, tier):
-        nonlocal last_entry_reject, reward_misses, reward_seen, register_stuck_frames, page_since
+        nonlocal last_entry_reject, reward_misses, reward_seen, register_stuck_frames, page_since, switching
         last_entry_reject = None
         if raw is not None and raw != run.room:
             if run.room:
@@ -573,6 +609,15 @@ def run_hotel(task, native, lease, journal, receipt=None):
         if not run.room:
             nonlocal roster_ready_msg
             nonlocal card_teleporting, card_left_todo, wagon_entering, wagon_left_prompt
+            shown = wrong_registration_level(frame, hit)
+            if shown:
+                # 登记页层级和设置不符：先返回大厅，再按设置选层级。续订页（保留进度）仍打画面里的层级。
+                if is_real_frame(frame) and hotel_free._button(frame) != 'back':
+                    return None  # 实帧未确认右上返回键时停等，绝不落回原登记页点错误层级
+                if switching != shown:
+                    switching = shown
+                    task.info_set('旅馆层级', f'登记页是「{shown}」，和设置里的「{chosen}」不一样，先返回大厅改打「{chosen}」')
+                return ('返回旅馆大厅', hotel_free.CORNER)
             if roster_registered:  # 选人页已提交登记，等待进房载入
                 decision = (hotel_roster.roster_action(frame, task, recognizer=get_char_recog())
                             if no_answer(raw, reason) else None)
@@ -882,7 +927,10 @@ def run_hotel(task, native, lease, journal, receipt=None):
                 if receipt.complete and receipt.collect_free:
                     note = hotel_free.collect(task, native, journal, lambda: sample()[0], guard)
                     chest = f'住宿激励已领取 {len(receipt.claimed)} 次。' if receipt.claimed else ''
+                    receipt.next_tier = next_unlocked_tier(sample()[0])
                     return f'旅馆已完成，{note}。{chest}'
+                if receipt.complete:
+                    receipt.next_tier = next_unlocked_tier(frame)
                 return leaving
             if monotonic() > leave_deadline:
                 return stop('已点击退出结算，未确认回到旅馆或大世界，本局不计入完成。')
@@ -1188,7 +1236,7 @@ def run_hotel(task, native, lease, journal, receipt=None):
         # 只重试明确仍停在原页的无消费操作。选牌页按键没被收到时补按；其余确认、返回不可重复派发；
         # 传送与入场加载期间严禁重复点击或连按 F；
         # 登记和续订仅在长时间仍确认停留在原来那一页时受限重试。
-        retryable = (label in ('打开主菜单', '打开待办事项', '切换希尔伯特旅馆页签', RESUME[0],
+        retryable = (label in ('打开主菜单', '打开待办事项', '切换希尔伯特旅馆页签', RESUME[0], '返回旅馆大厅',
                                *hotel_entry.OPEN_LEVEL, '开启旅馆战斗', '电话开启随机事件', '清空编队', '领取宝箱奖励')
                      or (label == '点击希尔伯特旅馆卡片' and not card_left_todo)
                      or (label == '进入希尔伯特旅馆' and not wagon_left_prompt)
@@ -1473,6 +1521,11 @@ def run_hotel(task, native, lease, journal, receipt=None):
                                  or any(abs(x - y) > 8 for x, y in zip(latest_entry[1], target)))):
                         raise _ChangedBeforeClick
                     guard()
+                if label == '返回旅馆大厅' and getattr(native, 'point', None) is not None:
+                    fresh, fresh_hit = sample()
+                    if not wrong_registration_level(fresh, fresh_hit):
+                        raise _ChangedBeforeClick
+                    guard()
                 if roster_submitting and getattr(native, 'point', None) is not None:
                     fresh, _ = sample()
                     fresh_dec = hotel_roster.roster_action(fresh, task, recognizer=get_char_recog())
@@ -1546,7 +1599,16 @@ def run_hotel(task, native, lease, journal, receipt=None):
             if label in hotel_entry.OPEN_LEVEL or registering or renewing or roster_submitting:
                 card_teleporting = card_left_todo = False
                 wagon_entering = wagon_left_prompt = False
-            if not run.room:
+            if label == '返回旅馆大厅':
+                # 主动退回大厅重选层级，清理选层级/选档阶段记录，避免回大厅后被回退拦截或误判重复。
+                entry_stage = min(entry_stage, 5)
+                for old_label in tuple(entry_sent):
+                    old_stage = _entry_stage_for(old_label)
+                    if old_stage is not None and old_stage >= 6:
+                        entry_sent.discard(old_label)
+                        retries.pop(old_label, None)
+                        last_sent.pop(old_label, None)
+            if not run.room and label != '返回旅馆大厅':
                 at_level(hotel_entry.page_level(current, task))
             if registering or renewing:
                 team.read_tier(current)

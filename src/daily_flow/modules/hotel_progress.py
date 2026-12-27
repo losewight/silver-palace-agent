@@ -15,6 +15,7 @@ class HotelRound:
     collect_free: bool = False
     between_rounds: bool = False
     perks_failed: bool = False  # 加点没认准，本次启动的后几轮也跳过
+    next_tier: str | None = None  # 退房回到登记页后，已解锁且高于本轮难度的档名；没有则 None
 
     @property
     def complete(self):

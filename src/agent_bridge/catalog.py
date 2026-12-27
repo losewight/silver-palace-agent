@@ -255,6 +255,7 @@ def get_catalog() -> dict:
                 hotel_difficulty.MODE: {'type': 'enum', 'options': list(hotel_difficulty.OPTIONS), 'default': hotel_difficulty.OPTIONS[0]},
                 hotel_difficulty.OFFSET: {'type': 'int', 'min': 1, 'max': len(hotel_difficulty.TIERS) - 1, 'default': 1},
                 '刷取次数': {'type': 'int', 'min': 1, 'max': 99, 'default': 1},
+                '自动续打下一难度': {'type': 'bool', 'default': False},
                 hotel_perks.CFG_PERKS: {'type': 'bool', 'default': True},
                 hotel_free.CFG_FREE: {'type': 'bool', 'default': True},
                 hotel_special.CFG_CLAIM_REWARD: {'type': 'bool', 'default': False},

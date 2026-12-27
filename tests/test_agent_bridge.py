@@ -83,6 +83,8 @@ class AgentBridgeCatalogTests(unittest.TestCase):
         self.assertEqual(training['红圈 F 追击'], {'type': 'bool', 'default': False})
         self.assertEqual(training['体力药上限（每次运行，0不用）'],
                          {'type': 'int', 'min': 0, 'max': 10, 'default': 0})
+        hotel_fields = tasks['HotelTask']['fields']
+        self.assertEqual(hotel_fields['自动续打下一难度'], {'type': 'bool', 'default': False})
 
 
 class DailyStatusClassificationTests(unittest.TestCase):

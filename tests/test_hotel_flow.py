@@ -7,7 +7,7 @@ import numpy as np
 
 from src.daily_flow.modules import hotel
 from src.daily_flow.modules.hotel_door import parse_progress
-from src.daily_flow.modules.hotel_progress import HotelProgress
+from src.daily_flow.modules.hotel_progress import HotelProgress, HotelRound
 from src.daily_flow.modules.hotel_walk import GONE, PASSED, RUNS, Door, Look
 from src.daily_flow.modules.marker_walk import ARRIVED, Intent, stop
 
@@ -251,7 +251,7 @@ class HotelFlowTests(unittest.TestCase):
         self.assertEqual(actions, [])
 
     def test_the_level_on_the_screen_counts_not_the_setting(self):
-        """设置只管从大厅进去时打哪个层级。停在别的层级里启动就打那个，说一句；存好进度重进时也回那里。"""
+        """房间或续订页里启动打画面里的层级并说一句，存好进度重进也回那里；登记页层级和设置不符时另见下一项。"""
         chosen = {hotel.hotel_difficulty.LEVEL: '摩登时代'}
         door, lost = scene('door',(2,12),'I'), scene('lost',(2,12),'I')
         for level, notes in (('窃语与秘辛', ['现在在「窃语与秘辛」，和设置里的「摩登时代」不一样，就打现在这个']), ('摩登时代', [])):
@@ -267,9 +267,91 @@ class HotelFlowTests(unittest.TestCase):
                                            +[scene('renew')]*5+[door]*5+[scene('paid')]*3, count=1, config=chosen)
                 self.assertEqual(actions, ['w','esc','hotel_保留进度',f'hotel_选择{level}层级','hotel_续订客房','w'])
                 self.assertEqual(said(), notes)
-                _, actions = self.simulate([scene('tier'), scene('register'), scene('paid')], config=chosen)
-                self.assertEqual(actions, ['hotel_选择难度I','hotel_登记入住难度I'])
-                self.assertEqual(said(), notes)
+                if level == '摩登时代':
+                    _, actions = self.simulate([scene('tier'), scene('register'), scene('paid')], config=chosen)
+                    self.assertEqual(actions, ['hotel_选择难度I','hotel_登记入住难度I'])
+                    self.assertEqual(said(), notes)
+
+    def test_a_registration_page_of_another_level_goes_back_to_the_lobby_for_the_setting(self):
+        """登记页层级和设置不符：点右上返回键回大厅，再选设置的层级；只提示一次；续订页仍打画面里的层级。"""
+        chosen = {hotel.hotel_difficulty.LEVEL: '摩登时代'}
+        seen = lambda f, task: '窃语与秘辛' if f[0] in ('tier', 'renew') else ('摩登时代' if f[0] == 'register' else None)
+        with self.subTest('从不符层级的登记页启动'), patch.object(hotel.hotel_entry, 'page_level', new=seen):
+            message, actions = self.simulate(
+                [scene('tier')]*5 + [scene('lobby')]*3 + [scene('register')]*5 + [scene('paid')]*3,
+                count=1, config=chosen)
+            self.assertEqual(actions, ['hotel_返回旅馆大厅', 'hotel_选择摩登时代层级', 'hotel_登记入住难度I'])
+            self.assertIn('非免费', message)
+            said = [c.args[1] for c in self.info.call_args_list if c.args[0] == '旅馆层级']
+            self.assertEqual(said, ['登记页是「窃语与秘辛」，和设置里的「摩登时代」不一样，先返回大厅改打「摩登时代」'])
+        with self.subTest('大厅点开后落在不符层级，返回大厅后仍可重选设置层级'), patch.object(hotel.hotel_entry, 'page_level', new=seen):
+            message, actions = self.simulate(
+                [scene('lobby')]*3 + [scene('tier')]*5 + [scene('lobby')]*3 + [scene('register')]*5 + [scene('paid')]*3,
+                count=1, config=chosen)
+            self.assertEqual(actions, ['hotel_选择摩登时代层级', 'hotel_返回旅馆大厅', 'hotel_选择摩登时代层级', 'hotel_登记入住难度I'])
+            self.assertIn('非免费', message)
+        with (self.subTest('从不符层级的续订页启动仍打画面层级'),
+              patch.object(hotel.hotel_entry, 'page_level', new=seen)):
+            message, clicks, infos = self._run_register_scenario(
+                lambda t: scene('renew') if t < 1 else scene('paid'), config=chosen)
+            self.assertEqual([label for _, label, _ in clicks], ['hotel_续订客房'])
+            self.assertIn('非免费', message)
+            said = [v for k, v in infos if k == '旅馆层级']
+            self.assertEqual(said, ['现在在「窃语与秘辛」，和设置里的「摩登时代」不一样，就打现在这个'])
+        with (self.subTest('实帧未确认右上返回键时不盲点也不误登错误层级'),
+              patch.object(hotel.hotel_entry, 'page_level', new=seen),
+              patch('src.daily_flow.ocr._words', return_value=())):
+            class Page(np.ndarray):
+                def __getitem__(self, key):
+                    return scene('tier')[key] if key in (0, 1) or key == slice(1, None) else np.asarray(self)[key]
+            no_arrow = np.zeros((1080, 1920, 3), np.uint8).view(Page)
+            _, actions = self.simulate([no_arrow]*5 + [scene('paid')]*3, count=1, config=chosen)
+            self.assertEqual(actions, [])
+            with_arrow = np.zeros((1080, 1920, 3), np.uint8).view(Page)
+            with_arrow[47:56, 1832:1842] = with_arrow[63:72, 1862:1870] = with_arrow[76:80, 1831:1859] = (130, 190, 225)
+            _, actions = self.simulate([with_arrow]*5 + [scene('lobby')]*3 + [scene('register')]*5 + [scene('paid')]*3,
+                                       count=1, config=chosen)
+            self.assertEqual(actions, ['hotel_返回旅馆大厅', 'hotel_选择摩登时代层级', 'hotel_登记入住难度I'])
+
+    def test_leaving_back_on_the_registration_page_records_a_newly_unlocked_tier(self):
+        """退房回到本层登记页：最高解锁档高于这一轮打的档时记到回执上供自动续打；同档、读不到或非设置层级不记。"""
+        special = hotel.hotel_special
+        decide = lambda frame, task: {'far': ('走向退房离店', 'checkout_walk'),
+                                      'check': ('退房离店', 'f')}.get(frame[0])
+        self.near = {'退房离店': ('check',)}
+        pages = [scene('unknown', (8, 8), 'I'), scene('battle'), scene('far', (8, 8), 'I'),
+                 scene('check', (8, 8), 'I'), scene('check', (8, 8), 'I'), scene('end'), scene('register')]
+        for name, slots, next_tier in (('解锁了难度 II', ('II', 'II'), 'II'), ('最高仍是难度 I', ('I', 'I'), None),
+                                       ('登记页读不到档位', None, None)):
+            with (self.subTest(name),
+                  patch.object(special, 'checkout_action', side_effect=decide),
+                  patch.object(special, 'summary_exit', side_effect=lambda f, *a: special.SUMMARY_EXIT if f[0] == 'end' else None),
+                  patch.object(hotel.hotel_entry, 'page_level', new=lambda f, task: '辉煌岁月' if f[0] == 'register' else None),
+                  patch.object(hotel.hotel_difficulty, 'read_slots', new=lambda f: slots if f[0] == 'register' else None)):
+                receipt = HotelRound()
+                result, actions = self.simulate(pages, receipt=receipt)
+                self.assertIn('退出', result)
+                self.assertEqual(receipt.next_tier, next_tier)
+        with (self.subTest('登记页淡入两帧后读出难度 II'),
+              patch.object(special, 'checkout_action', side_effect=decide),
+              patch.object(special, 'summary_exit', side_effect=lambda f, *a: special.SUMMARY_EXIT if f[0] == 'end' else None),
+              patch.object(hotel.hotel_entry, 'page_level', new=lambda f, task: '辉煌岁月' if f[0] == 'register' else None)):
+            reads = iter([None, None, ('II', 'II')])
+            with patch.object(hotel.hotel_difficulty, 'read_slots', new=lambda f: next(reads, ('II', 'II')) if f[0] == 'register' else None):
+                receipt = HotelRound()
+                result, _ = self.simulate(pages, receipt=receipt)
+                self.assertIn('退出', result)
+                self.assertEqual(receipt.next_tier, 'II')
+        with (self.subTest('房间内打了非设置层级不触发本设置续打'),
+              patch.object(special, 'checkout_action', side_effect=decide),
+              patch.object(special, 'summary_exit', side_effect=lambda f, *a: special.SUMMARY_EXIT if f[0] == 'end' else None),
+              patch.object(hotel.hotel_door, 'room_level', new=lambda f, task: '窃语与秘辛' if f[1] else None),
+              patch.object(hotel.hotel_entry, 'page_level', new=lambda f, task: '窃语与秘辛' if f[0] == 'register' else None),
+              patch.object(hotel.hotel_difficulty, 'read_slots', new=lambda f: ('II', 'II') if f[0] == 'register' else None)):
+            receipt = HotelRound()
+            result, _ = self.simulate(pages, receipt=receipt, config={hotel.hotel_difficulty.LEVEL: '摩登时代'})
+            self.assertIn('退出', result)
+            self.assertIsNone(receipt.next_tier)
 
     def test_reenter_goes_only_through_the_sign_and_the_page_of_the_level_it_saved(self):
         """自己走进了设置以外的层级，再存进度重进：读到那个层级的牌子才点，设置里那块认不认得出都一样；续订页写着别的层级就不点。"""

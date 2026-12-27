@@ -11,6 +11,7 @@ from src.daily_flow.modules.hotel_perks import CFG_PERKS
 from src.daily_flow.modules.hotel_progress import HotelRound
 
 CFG_RUN_COUNT = '刷取次数'
+CFG_ADVANCE = '自动续打下一难度'
 
 
 class HotelTask(CombatTask):
@@ -33,6 +34,7 @@ class HotelTask(CombatTask):
         hotel_roster.configure(self)
         hotel_policy.configure(self)
         self.default_config[CFG_RUN_COUNT] = 1
+        self.default_config[CFG_ADVANCE] = False
         self.default_config[CFG_FREE] = True
         self.default_config[CFG_PERKS] = True
         self.config_type[CFG_RUN_COUNT] = {'min': 1, 'max': 99}
@@ -59,7 +61,7 @@ class HotelTask(CombatTask):
             if key in descriptions}
         task_settings.arrange(
             self, [hotel_difficulty.LEVEL, hotel_difficulty.MODE, hotel_roster.CFG_AUTO_ROSTER, hotel_policy.MODE],
-            [CFG_RUN_COUNT, CFG_PERKS, CFG_FREE, hotel_special.CFG_CLAIM_REWARD, hotel_special.CFG_REWARD_MULT,
+            [CFG_RUN_COUNT, CFG_ADVANCE, CFG_PERKS, CFG_FREE, hotel_special.CFG_CLAIM_REWARD, hotel_special.CFG_REWARD_MULT,
              hotel_special.CFG_FOUR_FLOOR,
              hotel_roster.CFG_LINEUP, hotel_roster.CFG_ELEMENT, hotel_roster.CFG_STYLE,
              hotel_roster.CFG_AUTO_REGISTER, hotel_strategy.CFG_SMART_CARDS, hotel_policy.TRACK,
@@ -72,6 +74,7 @@ class HotelTask(CombatTask):
                 CFG_PERKS: '打完攒的会员印章自动加点，不花别的货币',
                 CFG_FREE: '最后一轮退房后只领每周报酬和积分兑换，会员特权单独设置。',
                 CFG_RUN_COUNT: '连续刷取次数（1~99），1 只刷一轮；中途停机则终止。',
+                CFG_ADVANCE: '旅馆难度选「最高」时生效：一轮打完回到登记页，解锁了更高难度就自动再打一轮，直到没有新解锁。',
                 hotel_special.CFG_CLAIM_REWARD: '开启后按领奖倍率领取 5/12、12/12 宝箱（消耗精力）。',
                 hotel_special.CFG_REWARD_MULT: '自动领奖倍率：单倍 60 精力，双倍 120 精力。',
                 hotel_special.CFG_FOUR_FLOOR: '开启后在第四层精英房（5/12）自动结束本局。',
@@ -83,9 +86,10 @@ class HotelTask(CombatTask):
             },
             tips={
                 **combat.TIPS, **moved,
-                hotel_difficulty.LEVEL: '停在某个层级的登记页或房间里启动时，就打那个层级。',
+                hotel_difficulty.LEVEL: '登记页层级与设置不符时先返回大厅改打设置的层级；在房间或续订页里启动时仍打画面里的层级。',
                 hotel_difficulty.MODE: '最高-X 最低降到难度 I。',
                 CFG_RUN_COUNT: '打赢、按设置处理完宝箱并确认退出后，才算一轮并开始下一局；否则停在本局。',
+                CFG_ADVANCE: '自动续打的轮次不计入「刷取次数」，每轮仍受总超时限制；登记页层级和设置不符时会先返回大厅改打设置的层级。',
                 hotel_special.CFG_CLAIM_REWARD: '开启后在 5/12 与 12/12 自动靠近紫色宝箱「住宿激励」按 F 并按「领奖倍率」领取（消耗精力）；关闭时 5/12 仅借紫箱定位后跳过、12/12 直接找退房离店门。',
                 hotel_special.CFG_REWARD_MULT: '开启自动领取宝箱奖励时生效：单倍领取消耗 60 精力，双倍领取消耗 120 精力。',
                 hotel_special.CFG_FOUR_FLOOR: '开启后在第四层打完精英房（5/12）自动结束：开了领奖则领完再退，没开直接退出。',
@@ -109,13 +113,19 @@ class HotelTask(CombatTask):
         return journal.for_module('hotel') if self.config.get(hotel_special.CFG_CLAIM_REWARD) is True else journal
 
     def run_flow(self, native, lease, journal):
-        total = max(1, min(99, int(self.config.get(CFG_RUN_COUNT, 1) or 1)))
+        configured = max(1, min(99, int(self.config.get(CFG_RUN_COUNT, 1) or 1)))
+        total = configured
+        advance = (self.config.get(CFG_ADVANCE, False) is True
+                   and self.config.get(hotel_difficulty.MODE) == '最高'
+                   and self.config.get(hotel_special.CFG_FOUR_FLOOR, False) is not True)
         timeout = int(self.config['总超时（秒）'])
         last_result = ''
         completed = 0
         perks_failed = False
+        idx = 0
         try:
-            for idx in range(1, total + 1):
+            while True:
+                idx += 1
                 self._hotel_deadline = monotonic() + timeout
                 self.info_set('旅馆轮次', f'{idx}/{total}')
                 receipt = HotelRound(collect_free=idx == total and self.config.get(CFG_FREE, True) is True,
@@ -125,8 +135,19 @@ class HotelTask(CombatTask):
                 if not receipt.complete:  # 没打赢、没按设置领完或没确认退出，都停在本局，不开下一轮
                     return last_result if total == 1 else f'第 {idx}/{total} 轮中止：{last_result}'
                 completed += 1
-                if idx < total:
+                if advance and receipt.next_tier:
+                    # 登记页显示解锁了更高的难度：自动加打一轮，不计入刷取次数。
+                    total = max(total, idx + 1)
+                    self.info_set('旅馆续打', f'登记页显示难度 {receipt.next_tier} 已解锁，自动续打一轮')
                     self.sleep(2.5)
-            return last_result if total == 1 else f'已完成 {completed}/{total} 轮旅馆（末轮：{last_result}）。'
+                    continue
+                if idx >= total:
+                    break
+                self.sleep(2.5)
+            if total == 1:
+                return last_result
+            if total > configured:
+                return f'已完成 {completed} 轮旅馆（自动续打新解锁难度，末轮：{last_result}）。'
+            return f'已完成 {completed}/{total} 轮旅馆（末轮：{last_result}）。'
         finally:
             self._hotel_deadline = None

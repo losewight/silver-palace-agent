@@ -538,6 +538,44 @@ class HotelTests(RunCase):
                 self.assertEqual('停在第 1/3 轮' in line, not done)
                 self.assertEqual('无需操作' in line, done)
 
+    def test_auto_advance_continues_only_into_newly_unlocked_higher_tiers(self):
+        """「自动续打下一难度」+ 难度「最高」：每轮结束看登记页有没有更高档解锁，有就自动加打一轮（不计刷取次数）。"""
+        module = importlib.import_module('src.tasks.HotelTask')
+        cases = (
+            ('解锁后连续续打', {module.CFG_RUN_COUNT: 1, module.CFG_ADVANCE: True, hotel.hotel_difficulty.MODE: '最高'},
+             ['II', 'III', None], 3, [True, True, True], '已完成 3 轮旅馆（自动续打新解锁难度'),
+            ('没有新解锁就停', {module.CFG_RUN_COUNT: 1, module.CFG_ADVANCE: True, hotel.hotel_difficulty.MODE: '最高'},
+             [None], 1, [True], '旅馆已完成'),
+            ('开关关闭不续打', {module.CFG_RUN_COUNT: 1, module.CFG_ADVANCE: False, hotel.hotel_difficulty.MODE: '最高'},
+             ['II'], 1, [True], '旅馆已完成'),
+            ('不是最高不续打', {module.CFG_RUN_COUNT: 1, module.CFG_ADVANCE: True, hotel.hotel_difficulty.MODE: '最低'},
+             ['II'], 1, [True], '旅馆已完成'),
+            ('四层速刷不续打', {module.CFG_RUN_COUNT: 1, module.CFG_ADVANCE: True, hotel.hotel_difficulty.MODE: '最高',
+                               hotel.hotel_special.CFG_FOUR_FLOOR: True},
+             ['II'], 1, [True], '旅馆已完成'),
+            ('配置多轮时解锁档由下一轮消化', {module.CFG_RUN_COUNT: 2, module.CFG_ADVANCE: True, hotel.hotel_difficulty.MODE: '最高'},
+             ['II', None], 2, [False, True], '已完成 2/2 轮旅馆'),
+        )
+        for name, settings, unlocks, rounds, free, text in cases:
+            with self.subTest(name):
+                task = self.task = self.make('HotelTask', **settings)
+                self.bind(task, NS(hwnd_window=self.window), NS())
+                task.sleep, played, tiers = lambda n: None, [], iter(unlocks)
+
+                def run(task, native, lease, journal, receipt):
+                    played.append(receipt)
+                    receipt.won.add((12, 12))
+                    receipt.skipped.add((12, 12))
+                    receipt.left = True
+                    receipt.next_tier = next(tiers, None)
+                    return '旅馆已完成，没有可领的免费奖励。'
+                with patch.object(module, 'run_hotel', run):
+                    line = self.finish(task)
+                self.assertEqual(len(played), rounds)
+                self.assertEqual([r.collect_free for r in played], free)
+                self.assertIn(text, line)
+                self.assertIn('｜已结束：', line)
+
     def test_a_stay_joined_after_its_last_fight_is_followed_by_the_next(self):
         """末房早就打完才接手：没有要领的宝箱，退房后第 2 轮照样登记入住。末房是自己打的、没领到宝箱，仍停在第 1 轮。"""
         scene, special, last = hotels.scene, hotel.hotel_special, (12, 12)

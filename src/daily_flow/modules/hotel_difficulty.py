@@ -18,7 +18,7 @@ def configure(task):
     task.config_type[MODE] = {'type': 'drop_down', 'options': list(OPTIONS),
                               'sub_configs': {'最高-X': [OFFSET]}}
     task.config_type[OFFSET] = {'min': 1, 'max': len(TIERS)-1}
-    task.config_description[LEVEL] = '从大世界或旅馆大厅启动时打哪个层级。'
+    task.config_description[LEVEL] = '从大世界、旅馆大厅或登记页启动时打哪个层级；在房间或续订页里启动时打画面里的层级。'
     task.config_description[MODE] = '可直接选难度 I～V。还没解锁时改打已解锁的最高难度。'
 
 
