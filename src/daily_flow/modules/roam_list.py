@@ -1,5 +1,6 @@
 """补足足迹前只读漫游列表。领取仍只看首屏。"""
 import re
+from time import monotonic
 
 from src.daily import DONE, TODO, Item
 from src.daily_flow.modules.roam_paging import MAX_SCROLLS, SCROLL_POINT
@@ -8,6 +9,8 @@ from src.daily_flow.window_retry import INTERRUPTIONS, hard_stop
 
 # 1080p 每格 18.4 像素，行距 168。每次留出重叠行，最多等 0.9 秒就能停稳。
 TICKS = 8
+SETTLE_STEP = .15
+SETTLE_CAP = .9
 
 
 def _tick(frame, y):
@@ -147,8 +150,16 @@ def scan(reader, total, enough):
         if count != TICKS:
             guard()
             raise _Unreadable
-        task.sleep(.9)
         moving = False
+        deadline = monotonic() + SETTLE_CAP
+        previous = None
+        while monotonic() < deadline:
+            task.sleep(SETTLE_STEP)
+            guard()
+            rows = reader()
+            if isinstance(rows, tuple) and rows == previous:
+                break
+            previous = rows if isinstance(rows, tuple) else None
 
     old = reader.read_page
     try:

@@ -521,6 +521,41 @@ class TopupTests(unittest.TestCase):
             app.processEvents()
             self.assertIn('足迹总数未读清', view.toPlainText())
 
+    def test_scan_scroll_exits_settle_poll_early_and_caps_at_0_9s(self):
+        slept = []
+        now = [0.]
+        reader = MagicMock()
+        reader.read_page = None
+        reader.driver.gateway.journal.assert_clear = lambda: None
+        reader.driver.native._scroll_once.return_value = roam_list.TICKS
+
+        def fake_sleep(seconds):
+            slept.append(seconds)
+            now[0] += seconds
+
+        reader.task.sleep.side_effect = fake_sleep
+        # read() 仍调用两次 reader() 确认新帧一致；滚动后连续两帧相同即刻提前退出。
+        responses = iter([(E, H, I), (E, H, I), (H, I, W), (H, I, W), (H, I, W), (H, I, W), (E, H, I), (E, H, I), (E, H, I), (E, H, I)])
+        reader.side_effect = lambda: next(responses)
+        with (patch('src.daily_flow.player_input.PlayerInput') as person,
+              patch.object(roam_list, 'monotonic', side_effect=lambda: now[0])):
+            person.return_value.__enter__.return_value.any_input = False
+            found = roam_list.scan(reader, 50, lambda rows: W in rows)
+        self.assertIn(W, found)
+        self.assertTrue(all(s == roam_list.SETTLE_STEP for s in slept), slept)
+        self.assertEqual(len(slept), 4)  # 下翻、回顶各 2×0.15s = 0.30s（原各硬睡 0.9s）
+
+        # 未停稳时必须受 0.9s 上限兜底，不无限轮询。
+        slept.clear()
+        now[0] = 0.
+        flip = iter([(E, H, I), (E, H, I), *((row(f'变化{i}', '0/1 · 足迹 +20'),) for i in range(100))])
+        reader.side_effect = lambda: next(flip)
+        with (patch('src.daily_flow.player_input.PlayerInput') as person,
+              patch.object(roam_list, 'monotonic', side_effect=lambda: now[0])):
+            person.return_value.__enter__.return_value.any_input = False
+            roam_list.scan(reader, 50, lambda rows: False)
+        self.assertAlmostEqual(sum(slept), roam_list.SETTLE_CAP, places=6)
+
 
 if __name__ == '__main__':
     unittest.main()
