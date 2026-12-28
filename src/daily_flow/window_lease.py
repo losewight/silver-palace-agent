@@ -36,14 +36,19 @@ class WindowLease:
         self._manager = manager
         self._owner = owner
         self._active = True
+        self._state_lock = Lock()
 
     def assert_valid(self) -> None:
         if not self._active:
             raise RuntimeError('窗口操作租约已失效，禁止输入。')
 
     def release(self) -> None:
-        if self._active:
-            self._active = False
+        should_release = False
+        with self._state_lock:
+            if self._active:
+                self._active = False
+                should_release = True
+        if should_release:
             self._manager._release(self._owner)
 
     def __enter__(self) -> 'WindowLease':

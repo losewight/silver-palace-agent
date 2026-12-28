@@ -90,6 +90,8 @@ class PlayerInput:
         self.move_from = self.move_last = 0.
         self.window = None
         self.ready = threading.Event()
+        self._win32gui = None
+        self._get_raw_input = None
 
     def feed(self, item, now):
         """处理一条原始输入。"""
@@ -139,18 +141,27 @@ class PlayerInput:
         clicked, self.clicked = self.clicked, False
         return clicked
 
+    def _bind_raw_input(self):
+        if self._get_raw_input is None:
+            read = ctypes.windll.user32.GetRawInputData
+            read.argtypes = [ctypes.c_void_p, ctypes.c_uint, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint]
+            self._get_raw_input = read
+        if self._win32gui is None:
+            import win32gui
+            self._win32gui = win32gui
+
     def _receive(self, hwnd, message, wparam, lparam):
+        if self._get_raw_input is None or self._win32gui is None:
+            self._bind_raw_input()
         item, size = _Input(), ctypes.c_uint(ctypes.sizeof(_Input))
-        read = ctypes.windll.user32.GetRawInputData
-        read.argtypes = [ctypes.c_void_p, ctypes.c_uint, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint]
-        if 0 < read(lparam, 0x10000003, ctypes.byref(item), ctypes.byref(size), ctypes.sizeof(_Header)) < 0xffffffff:
+        if 0 < self._get_raw_input(lparam, 0x10000003, ctypes.byref(item), ctypes.byref(size), ctypes.sizeof(_Header)) < 0xffffffff:
             self.feed(item, time.monotonic())
-        import win32gui
-        return win32gui.DefWindowProc(hwnd, message, wparam, lparam)
+        return self._win32gui.DefWindowProc(hwnd, message, wparam, lparam)
 
     def _listen(self):
         import win32con
-        import win32gui
+        self._bind_raw_input()
+        win32gui = self._win32gui
         name = f'ok-sp-player-input-{id(self)}'
         kind = win32gui.WNDCLASS()
         kind.lpszClassName = name
