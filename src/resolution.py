@@ -1,6 +1,7 @@
 """将受支持的客户区帧统一到模板尺寸，输入前再映射回客户区。"""
 
 from dataclasses import dataclass
+import threading
 
 BASE = (1920, 1080)
 MIN_SIZE = (1280, 720)
@@ -49,18 +50,90 @@ def size_problem(size):
 
 # 最近一次 normalize_frame 的原始客户区尺寸。非 1920×1080 时，游戏界面并非按比例整体缩放：
 # 实测 3840×2160 缩回 1920×1080 后，各控件尺寸与模板相差约 ±1–3%，且方向不一。
+# 保留 _LAST_SOURCE 列表接口兼容既有测试，同时用线程局部状态隔离跨线程写覆盖并识别二次归一帧。
 _LAST_SOURCE = [BASE]
+_DEFAULT_LAST_SOURCE = _LAST_SOURCE
+_LAST_SOURCE_WRITTEN = BASE
+_LAST_OWNER = None
+_RESET_GEN = 0
+_SOURCE_LOCK = threading.Lock()
+_SOURCE_LOCAL = threading.local()
 SOFTEN = .5  # 4K 缩回 1080p 后的柔化半径；实测领奖弹窗五个模板各升 0.01～0.03 分
+
+
+def _sync_external_locked():
+    global _LAST_SOURCE_WRITTEN, _RESET_GEN
+    if _LAST_SOURCE is _DEFAULT_LAST_SOURCE and _LAST_SOURCE[0] != _LAST_SOURCE_WRITTEN:
+        _LAST_SOURCE_WRITTEN = _LAST_SOURCE[0]
+        _RESET_GEN += 1
+
+
+def _is_last_normalized(frame, gen, np):
+    if getattr(_SOURCE_LOCAL, 'gen', -1) != gen:
+        return False
+    last_out = getattr(_SOURCE_LOCAL, 'last_out', None)
+    if last_out is None:
+        return False
+    return frame is last_out or (isinstance(last_out, np.ndarray) and np.may_share_memory(frame, last_out))
+
+
+def _set_source(size, normalized=None):
+    global _LAST_SOURCE_WRITTEN, _LAST_OWNER
+    cur = threading.current_thread()
+    with _SOURCE_LOCK:
+        _sync_external_locked()
+        gen = _RESET_GEN
+        if _LAST_SOURCE is _DEFAULT_LAST_SOURCE:
+            if (_LAST_OWNER is None or _LAST_OWNER is cur or not _LAST_OWNER.is_alive()
+                    or cur is threading.main_thread()):
+                _LAST_OWNER = cur
+                _LAST_SOURCE[0] = size
+                _LAST_SOURCE_WRITTEN = size
+    _SOURCE_LOCAL.source = size
+    _SOURCE_LOCAL.gen = gen
+    _SOURCE_LOCAL.last_out = normalized
 
 
 def source_size():
     """最近一帧的原始客户区尺寸。"""
-    return _LAST_SOURCE[0]
+    if _LAST_SOURCE is not _DEFAULT_LAST_SOURCE:
+        return _LAST_SOURCE[0]
+    with _SOURCE_LOCK:
+        _sync_external_locked()
+        gen = _RESET_GEN
+        shared = _LAST_SOURCE[0]
+    if getattr(_SOURCE_LOCAL, 'gen', -1) != gen:
+        _SOURCE_LOCAL.source = shared
+        _SOURCE_LOCAL.gen = gen
+        _SOURCE_LOCAL.last_out = None
+        return shared
+    return getattr(_SOURCE_LOCAL, 'source', shared)
 
 
 def scaled_from_other_size():
     """最近一帧是否由非 1920×1080 客户区缩放而来。"""
-    return _LAST_SOURCE[0] != BASE
+    return source_size() != BASE
+
+
+def _bgra_view(frame, np):
+    """识别 BitBlt 等后端返回的 BGRA[:,:,:3] 非连续视图，还原零拷贝 4 通道视图以走 OpenCV SIMD 路径。"""
+    if frame.ndim != 3 or frame.shape[2] != 3 or frame.dtype != np.uint8 or frame.flags.c_contiguous:
+        return None
+    h, w = frame.shape[:2]
+    s0, s1, s2 = frame.strides
+    if s2 != 1 or s1 != 4 or s0 < w * 4:
+        return None
+    base = frame.base
+    while isinstance(base, np.ndarray):
+        base_start = base.ctypes.data
+        base_end = base_start + base.nbytes if base.flags.c_contiguous else None
+        if base_end is not None:
+            offset = frame.ctypes.data - base_start
+            needed = (h - 1) * s0 + w * 4
+            if offset >= 0 and offset + needed <= base.nbytes:
+                return np.ndarray((h, w, 4), dtype=np.uint8, buffer=base, offset=offset, strides=(s0, 4, 1))
+        base = base.base
+    return None
 
 
 def normalize_frame(frame):
@@ -74,15 +147,34 @@ def normalize_frame(frame):
     reason = unsupported_reason(size) if frame.ndim >= 2 else '截图尺寸无效'
     if reason:
         raise RuntimeError(f'不支持的截图尺寸：{reason}')
-    _LAST_SOURCE[0] = size
     if size == BASE:
-        return frame
+        with _SOURCE_LOCK:
+            _sync_external_locked()
+            gen = _RESET_GEN
+        if _is_last_normalized(frame, gen, np):
+            return frame
+        out = frame
+        if frame.ndim == 3 and frame.shape[2] == 3 and not frame.flags.c_contiguous:
+            import cv2
+            bgra = _bgra_view(frame, np)
+            out = cv2.cvtColor(bgra, cv2.COLOR_BGRA2BGR) if bgra is not None else np.ascontiguousarray(frame)
+        _set_source(size, out)
+        return out
     import cv2
     interpolation = cv2.INTER_AREA if size[0] > BASE[0] else cv2.INTER_CUBIC
-    out = cv2.resize(frame, BASE, interpolation=interpolation)
+    bgra = _bgra_view(frame, np)
+    if bgra is not None:
+        if size[0] > BASE[0]:
+            out = cv2.cvtColor(cv2.resize(bgra, BASE, interpolation=interpolation), cv2.COLOR_BGRA2BGR)
+        else:
+            out = cv2.resize(cv2.cvtColor(bgra, cv2.COLOR_BGRA2BGR), BASE, interpolation=interpolation)
+    else:
+        src = np.ascontiguousarray(frame) if (frame.ndim == 3 and frame.shape[2] == 3 and not frame.flags.c_contiguous) else frame
+        out = cv2.resize(src, BASE, interpolation=interpolation)
     if size[0] > BASE[0]:
         # 高分辨率缩回来的字边比 1080p 原生画面锐利，模板对不齐；柔化到同样的清晰度再比对。
         out = cv2.GaussianBlur(out, (0, 0), SOFTEN * min(1., size[0]/BASE[0]-1))
+    _set_source(size, out)
     return out
 
 
