@@ -855,20 +855,36 @@ class DetectiveOrchestratorTests(StageHarness):
         self.assertIsNotNone(snap)
         self.assertEqual(snap.target(CLOSE).point, detective.PROMO_CONFIRM_POINT)
 
-    def test_pc_ui_detective_title_without_close_text_returns_promo_overlay(self):
+    def test_pc_ui_detective_routes_popup_to_reward_popup_and_respects_hud_fold(self):
         import numpy as np
         from src.daily_flow.modules import pc_ui
+        from src.daily_flow.modules.reward_types import PASS_CONFIRM
         frame = np.zeros((1080, 1920, 3), dtype=np.uint8)
 
-        def find(_, features, spec, threshold):
+        def find_title(_, features, spec, threshold):
             return (960, 230) if spec.name == 'sp_auto_obtained' else None
 
-        expected = Snapshot(OVERLAY, (Target(CLOSE, (1127, 976)),), ('pass_promo_overlay',))
-        with patch.object(pc_ui, 'unique_hit', find), \
-                patch.object(pc_ui.detective, 'read_promo_overlay', return_value=expected) as read:
-            result = pc_ui.read_pc(frame, SimpleNamespace(), None, 'detective')
-        self.assertEqual(result, expected)
-        read.assert_called_once()
-        with patch.object(pc_ui, 'unique_hit', find), \
-                patch.object(pc_ui.detective, 'read_promo_overlay', return_value=None):
+        with patch.object(pc_ui, 'unique_hit', find_title), \
+                patch.object(pc_ui.detective, 'read_promo_overlay') as old_read, \
+                patch.object(pc_ui.detective, 'reward_popup') as new_read:
             self.assertEqual(pc_ui.read_pc(frame, SimpleNamespace(), None, 'detective'), Snapshot())
+        old_read.assert_not_called()
+        new_read.assert_not_called()
+
+        expected = Snapshot(OVERLAY, (Target(PASS_CONFIRM, (1127, 977)),))
+        with patch.object(pc_ui, 'unique_hit', return_value=None), \
+                patch.object(pc_ui, 'hud_key', return_value=None), \
+                patch.object(pc_ui, 'hud_fold', return_value=False), \
+                patch.object(pc_ui.detective, 'read_promo_overlay') as old_read, \
+                patch.object(pc_ui.detective, 'reward_popup', return_value=expected) as new_read:
+            self.assertEqual(pc_ui.read_pc(frame, SimpleNamespace(), None, 'detective'), expected)
+        old_read.assert_not_called()
+        new_read.assert_called_once()
+
+        with patch.object(pc_ui, 'unique_hit', return_value=None), \
+                patch.object(pc_ui, 'hud_key', return_value=None), \
+                patch.object(pc_ui, 'hud_fold', return_value=True), \
+                patch.object(pc_ui, '_estate_home', return_value=False), \
+                patch.object(pc_ui.detective, 'reward_popup') as new_read:
+            pc_ui.read_pc(frame, SimpleNamespace(info_set=lambda *_: None), None, 'detective')
+        new_read.assert_not_called()

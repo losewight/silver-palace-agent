@@ -118,7 +118,7 @@ class RuntimeClickProbeDedupTests(unittest.TestCase):
         from src import child_session_runtime as rt
         calls = []
         probe_reply = {
-            'agent_pid': 12, 'session': 2, 'elevated': True, 'exists': True,
+            'agent_pid': 12, 'session': 2, 'window_binding': True, 'elevated': True, 'exists': True,
             'hwnd': 99, 'title': 'SilverPalace', 'width': 1920, 'height': 1080,
             'visible': True, 'iconic': False, 'foreground': True,
             'match_count': 1, 'match_hwnds': [99], 'target_matches_spec': True,

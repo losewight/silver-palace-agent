@@ -432,11 +432,11 @@ class _EscFlow:
         self.home = True
         self.ticks = 0
 
-    def tick(self, view, now):
+    def tick(self, view, now, *, real_now=None):
         self.ticks += 1
         return ESC if self.ticks == 1 else None
 
-    def dispatched(self, action, now):
+    def dispatched(self, action, now, *, real_now=None):
         self.finished = True
 
     def report(self, scope):

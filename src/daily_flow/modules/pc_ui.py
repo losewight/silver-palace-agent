@@ -2,7 +2,7 @@
 from src.daily_flow.menu import TODO_LOCKED, bag_moved, first_page_mark, todo_point
 from src.daily_flow.modules.reward_types import (
     CLOSE, ESC, EVENTS, HOME, MAIL, MENU, OVERLAY, ROAM, SIGN, Snapshot, Target,
-    DONE, READY, WAIT, ENTRY, TODO_TRAINING,
+    DONE, READY, WAIT, ENTRY, TODO_TRAINING, UNREAD,
 )
 from src.daily_flow.template_match import Feature, unique_hit
 from src.daily_flow.key_vision import hud_fold, hud_key
@@ -102,10 +102,6 @@ def read_pc(frame, task, features, mode, *, read_page=None, exit_page=None):
     if hint and not title and read_page:
         title = read_page.overlay_title(frame, task)
     if title or hint:
-        if mode == 'detective' and title and not hint:
-            promo = detective.read_promo_overlay(frame, task)
-            if promo is not None:
-                return promo
         return Snapshot(OVERLAY, (Target(CLOSE, (960, 910)),)) if title and hint else Snapshot()
 
     menu = hit('menu_anchor', 250, 255, 475, 355, threshold=.84)
@@ -113,7 +109,9 @@ def read_pc(frame, task, features, mode, *, read_page=None, exit_page=None):
     label = first_page_mark(hit) if menu else hit('menu_label', 490, 568, 632, 644, threshold=.82)
     h = hit('hud_h', 310, 25, 365, 88, threshold=.80) or hud_key(frame, features)
     # 收起和展开都保留右下角 Tab。Tab 被遮挡时仍可用左侧任务图标。
-    tab = hit('hud_tab', 1780, 1008, 1895, 1069, threshold=.80)
+    # 骑着马时最下面多一行「自由观察」，Tab 高一格。
+    tab = (hit('hud_tab', 1780, 1008, 1895, 1069, threshold=.80)
+           or hit('hud_tab', 1780, 966, 1895, 1027, threshold=.80))
     j = not tab and hit('hud_j', 38, 134, 108, 220, threshold=.81)
     # Alt 和 Tab 仅作视觉标记，两种主界面共用 Esc 导航；右上工具栏收起为「<」时 Esc/Alt 可能隐藏。
     esc = hit('hud_esc', 1780, 77, 1895, 135, threshold=.81)
@@ -158,10 +156,6 @@ def read_pc(frame, task, features, mode, *, read_page=None, exit_page=None):
         return page(HOME)
     if pass_header:
         return detective.read_pass(frame, task, hit)
-    if mode == 'detective' and not (menu or label or home):
-        promo = detective.read_promo_overlay(frame, task)
-        if promo is not None:
-            return promo
     if events:
         opening = hit('sign_anchor', 1681, 146, 1854, 223)
         calendar = hit('calendar', 1560, 172, 1869, 304, threshold=.74)
@@ -187,8 +181,11 @@ def read_pc(frame, task, features, mode, *, read_page=None, exit_page=None):
         return Snapshot()
     if mail or footer:
         # 仅核对信箱页和底栏。删除已读只作位置参照，永远不交给输入层。
-        if not mail or not footer:
+        if not mail:
             return Snapshot()
+        unread = Snapshot(UNREAD, payload=('邮件',))
+        if not footer:
+            return unread
         ready = hit('all_text', 286, 942, 476, 1025, threshold=.82)
         dim = hit('all_off', 286, 942, 476, 1025, threshold=.75)
         dim = dim or hit('all_dim', 291, 941, 461, 1024, threshold=.78)
@@ -200,7 +197,7 @@ def read_pc(frame, task, features, mode, *, read_page=None, exit_page=None):
             if hit('single_on', 1540, 938, 1840, 1027, threshold=.82):
                 return Snapshot()
             return page(MAIL, payload=('all_done',))
-        return Snapshot()
+        return Snapshot() if ready and dim else unread
     if training:
         # 待办事项有时默认落在历练。只交付未选中的漫游页签，不接受弹层下的暗背景。
         tab_pos = hit('roam_off', 279, 201, 484, 277, threshold=.74)
@@ -216,8 +213,11 @@ def read_pc(frame, task, features, mode, *, read_page=None, exit_page=None):
             return Snapshot()
         from src.daily_flow.modules.roam_reader import read_roam
         return read_roam(frame, task, hit)
-    if mode == 'mail' and not (h or tab or j or esc or alt):
+    if mode == 'mail' and not (h or tab or j or esc or alt or fold):
         return Snapshot()
+    if mode == 'detective' and not (exit_page or h or tab or j or esc or alt or fold):
+        if popup := detective.reward_popup(frame, task):
+            return popup
     if task is not None:
         confirmed = _estate_home(frame, task, features)
         matched = [name for name, pos in (('H', h), ('Tab', tab), ('J', j), ('Esc', esc), ('Alt', alt), ('Fold', fold)) if pos]

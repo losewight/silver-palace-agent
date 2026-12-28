@@ -10,51 +10,58 @@ except ImportError:
     win32api = None
     win32con = None
 
+from src.daily_flow.axis import KINDS
 from src.daily_flow.player_input import PlayerInput
 
-KEYS = {'1': 0x31, '2': 0x32, '3': 0x33, '4': 0x34, 'e': 0x45, 'q': 0x51, 'shift': 0x10, 'lmb': 0x01}
+KEYS = {key: ord(key) for key in '1234'}
+KEYS.update({info.key: ord(info.key.upper()) for info in KINDS.values() if len(info.key) == 1})
+KEYS.update(shift=0x10, lmb=0x01)
 STEP = .008
 
 
-def _left_vk():
-    if win32api is not None and win32con is not None and win32api.GetSystemMetrics(win32con.SM_SWAPBUTTON):
-        return 2  # 系统里左右键对调过：读到的是物理按键
-    return KEYS['lmb']
+def _swap_mouse():
+    return bool(win32api is not None and win32con is not None and win32api.GetSystemMetrics(win32con.SM_SWAPBUTTON))
 
 
 class Watch:
     """后台线程里轮询，按下和松开各回调一次：pressed(key, now)、released(key, now)。"""
+    codes = KEYS
 
-    def __init__(self, pressed, released, read=None, held=None):
+    def __init__(self, pressed, released, read=None, held=None, *, right=False):
         """held：已经记过、还按着的键。不给时，开始时就按着的都不算新按下。"""
         self.pressed, self.released = pressed, released
+        self.keys = (*self.codes, 'rmb') if right else self.codes
         if read is not None:
-            self._lmb_vk = KEYS['lmb']
+            self._swap_button = False
             self.read = read
-        elif type(self)._read is _DEFAULT_READ:
-            self._lmb_vk = _left_vk()
+        elif getattr(type(self)._read, '__func__', type(self)._read) is _DEFAULT_READ:
+            self._swap_button = _swap_mouse()
             self.read = self._read_cached
         else:
-            self._lmb_vk = KEYS['lmb']
+            self._swap_button = False
             self.read = self._read
-        self.held = {key for key in KEYS if self.read(key)} if held is None else held
+        self.held = {key for key in self.keys if self.read(key)} if held is None else held
         self._stop = threading.Event()
         self.thread = threading.Thread(target=self._loop, name='AxisKeys', daemon=True)
         self.thread.start()
 
     def _read_cached(self, key):
-        code = self._lmb_vk if key == 'lmb' else KEYS[key]
+        code = 2 if key == 'rmb' else self.codes[key]
+        if key in ('lmb', 'rmb') and self._swap_button:
+            code = 3-code  # 系统里左右键对调过：读到的是物理按键
         return bool(win32api.GetAsyncKeyState(code) & 0x8000)
 
-    @staticmethod
-    def _read(key):
-        code = _left_vk() if key == 'lmb' else KEYS[key]
+    @classmethod
+    def _read(cls, key):
+        code = 2 if key == 'rmb' else cls.codes[key]
+        if key in ('lmb', 'rmb') and _swap_mouse():
+            code = 3-code  # 系统里左右键对调过：读到的是物理按键
         return bool(win32api.GetAsyncKeyState(code) & 0x8000)
 
     def _loop(self):
         while not self._stop.wait(STEP):
             now = time.monotonic()
-            for key in KEYS:
+            for key in self.keys:
                 down = self.read(key)
                 if down and key not in self.held:
                     self.held.add(key)
@@ -69,7 +76,7 @@ class Watch:
             self.thread.join(timeout=timeout)
 
 
-_DEFAULT_READ = Watch._read
+_DEFAULT_READ = Watch._read.__func__
 
 
 class Hands(PlayerInput):

@@ -15,7 +15,7 @@
   <img alt="Windows x64" src="https://img.shields.io/badge/platform-Windows%20x64-3777af">
   <img alt="Python 3.12" src="https://img.shields.io/badge/python-3.12-76a9ce">
   <img alt="ok-script 3.0.26" src="https://img.shields.io/badge/ok--script-3.0.26-b56c26">
-  <img alt="v0.0.39 正式版" src="https://img.shields.io/badge/stable-v0.0.39-238636">
+  <img alt="v0.0.41 正式版" src="https://img.shields.io/badge/stable-v0.0.41-238636">
 </p>
 
 <p align="center"><a href="docs/README.en.md">English</a> · <strong>简体中文</strong></p>
@@ -30,19 +30,19 @@
 
 ## 下载与更新
 
-### OK-SP v0.0.39 正式版
+### OK-SP v0.0.41 正式版
 
-[下载 Windows x64 便携包](https://github.com/Xicheng-Z/ok-sp/releases/download/v0.0.39/ok-sp-win32-Windows-full-v0.0.39.zip) · [安装包与更新说明](https://github.com/Xicheng-Z/ok-sp/releases/tag/v0.0.39)
+[下载 Windows x64 便携包](https://github.com/Xicheng-Z/ok-sp/releases/download/v0.0.41/ok-sp-win32-Windows-full-v0.0.41.zip) · [安装包与更新说明](https://github.com/Xicheng-Z/ok-sp/releases/tag/v0.0.41)
 
-### v0.0.38 网盘下载
+### v0.0.41 网盘下载
 
 | Windows x64 便携版 | 提取码 |
 | --- | :---: |
-| [夸克网盘](https://pan.quark.cn/s/f1d75de840de) | 无需提取码 |
-| [百度网盘](https://pan.baidu.com/s/1Ce20s4oyqx4-xmbfmigE9A) | `fyy5` |
-| [迅雷云盘](https://pan.xunlei.com/s/VP9iDri90mIXYJtXjDNf6UObA1?pwd=idf8) | `idf8` |
+| [夸克网盘](https://pan.quark.cn/s/a72bd60ae7fc) | 无需提取码 |
+| [百度网盘](https://pan.baidu.com/s/1O6K2zzE_M__WRVFto-gdsQ) | `6mng` |
+| [迅雷云盘](https://pan.xunlei.com/s/VP9vSi5JQHHYfJvbYsJmyQnSA1?pwd=drjp) | `drjp` |
 
-便携包 SHA-256 为 `ed763f6a992ccf01802f384ba680108460f98496fd6d6762bfa3411ff5fc5bc7`。
+便携包 SHA-256 为 `210b77ab83900db508be5e811583ffed835f4ac49c57b8cb16fb345dcba1e0a5`。
 
 ### 启动便携版
 

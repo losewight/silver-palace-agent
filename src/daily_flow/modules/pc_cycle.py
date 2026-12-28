@@ -2,8 +2,11 @@
 from src.daily_flow.menu import TODO_LOCKED
 from src.daily_flow.contracts import ModuleStatus
 from src.daily_flow.daily_plan import plan_roam
+from src.daily_flow.modules.esc_retry import (
+    HOLD as _ESC_HOLD, QUIET as _ESC_QUIET, TOTAL as _ESC_TOTAL, settled_after_retry,
+)
 from src.daily_flow.modules.reward_types import (
-    HOME, MENU, SIGN, EVENTS, MAIL, ROAM, OVERLAY, CLOSE, ESC, ENTRY, TODO_TRAINING,
+    HOME, MENU, SIGN, EVENTS, MAIL, ROAM, OVERLAY, CLOSE, PASS_CONFIRM, ESC, ENTRY, TODO_TRAINING,
     TRACK, TASKS, READY, DONE, FlowError, PRESEND_REJECTED, UnstableEvidence,
 )
 from src.daily_flow.window_retry import INTERRUPTIONS
@@ -24,9 +27,7 @@ _RETREAT = {
 
 # #103：只有邮件页在首次 Esc 后可有限补按。按模式启用，其他模块照旧只按一次。
 _ESC_RETRY = {'mail': MAIL}
-# 切页留出的读取数、补按上限；补按后须守住的读取数（迟到的按键在此期间落地）与末尾连续不变的帧数；
-# 全部等待共用的读取数，足够 3 次补按各自守满。
-_ESC_SETTLE, _ESC_RETRIES, _ESC_HOLD, _ESC_QUIET, _ESC_TOTAL = 16, 3, 32, 4, 96
+_ESC_SETTLE, _ESC_RETRIES = 16, 3
 
 
 def leave_with_retry(before, destinations, stable, send, gateway, module=None):
@@ -129,24 +130,16 @@ def _recover_after_retry(stable):
 
     守候按成功读取计：每次成功读取后 stable 才等待一次读取间隔，快速失败的截图不耗时，
     不计入守候（#122），只打断连续计数。成功读取与失败各有上限，用完即不确认。"""
-    view, streak, count = None, 0, 0
-    for _ in range(2 * (_ESC_HOLD + 4 * _ESC_QUIET)):
-        if count >= _ESC_HOLD + 4 * _ESC_QUIET:
-            break
+    def read():
         try:
-            frame = _read_one(stable)
+            return _read_one(stable)
         except RuntimeError as error:
             if type(error) is not RuntimeError or str(error) not in _CAPTURE_RETRYABLE:
                 raise
-            frame = None
-        if frame is None:
-            view, streak = None, 0
-            continue
-        count += 1
-        view, streak = (view, streak + 1) if frame == view else (frame, 1)
-        if count >= _ESC_HOLD and streak >= _ESC_QUIET:
-            return view.page == HOME
-    return False
+            return None
+
+    view = settled_after_retry(read)
+    return view is not None and view.page == HOME
 
 
 def recover_pc(module, stable, send, already_exited):
@@ -261,19 +254,25 @@ def run_pc(module, current, task, gateway, counts, stable, send, check, *, keep_
             send(found, key)
 
     def move(view, key, arrived):
-        # 声望和成就的翻页、选级也留记录，切页确认不计作领取。
+        # 发送途中退出或驱动报错仍留记录。正常发出的纯翻页不算领取。
         receipt = send(view, key, claim=True)
-        after = stable(arrived, budget=52)
+        try:
+            after = stable(arrived, budget=52)
+        except UnstableEvidence:
+            check()
+            if (view.page, key) in module.turns and not (INTERRUPTIONS.blocked or INTERRUPTIONS.hard_stop):
+                gateway.journal.confirm(receipt.token, '仅翻页或选级，未点击领取，页面未读清')
+            raise
         check()
         gateway.journal.confirm(receipt.token, '连续新画面确认已切页')
         return after
 
-    def claim(view, key, confirmed, *, overlay=True, watch=None, require_overlay=False):
-        receipt = send(view, key, claim=True)
+    def claim(view, key, confirmed, *, overlay=True, watch=None, require_overlay=False, closes=(CLOSE,)):
+        receipt = send(view, key, claim=True, closes=closes)
         if not receipt.dispatched or not receipt.token:
             raise FlowError('领取记录缺失')
         def is_result(v):
-            return ((overlay and v.page == OVERLAY and v.target(CLOSE) is not None)
+            return ((overlay and v.page == OVERLAY and any(v.target(k) for k in closes))
                     or (key == 'pass_tasks_claim' and weekly_refused(view, v))
                     or (not require_overlay and confirmed(v)))
         wait_result, wait_confirmed = is_result, confirmed
@@ -296,7 +295,7 @@ def run_pc(module, current, task, gateway, counts, stable, send, check, *, keep_
             result = (stable(wait_result, budget=230 if key == 'calendar_claim' else 44) if equal is None
                       else stable(wait_result, budget=44, equal=equal))
             if result.page == OVERLAY:
-                send(result, CLOSE, continuation=receipt.token)
+                send(result, next(k for k in closes if result.target(k)), continuation=receipt.token)
                 if watch is not None:
                     watch.closed()
                 result = (stable(wait_confirmed, budget=44) if equal is None
@@ -432,7 +431,8 @@ def run_pc(module, current, task, gateway, counts, stable, send, check, *, keep_
                 notes.append(label+'当前无待领')
             elif state == 'ready' and current.target(kind+'_claim'):
                 before = current
-                current = claim(current, kind+'_claim', lambda v: pass_verified(before, v))
+                current = claim(current, kind+'_claim', lambda v: pass_verified(before, v),
+                                closes=(CLOSE, PASS_CONFIRM))
                 if weekly_refused(before, current):
                     notes.append('纪事'+WEEKLY_FULL)
                 elif kind == TASKS:
