@@ -13,9 +13,7 @@ from src.agent_bridge.catalog import (
     resolve_task_name,
 )
 from src.config import GAME_CLASS, GAME_EXE, VERSION
-from src.daily_flow import consumption_plan
 from src.daily_flow.journal import ActionJournal
-from src.daily_flow.modules import training_options, training_queue, training_run
 
 
 def read_disk_version(root: Path) -> str | None:
@@ -80,6 +78,9 @@ def config_path(root: Path, task_name: str) -> Path:
 
 def _estimate_for_task(canonical: str, cfg: dict[str, Any]) -> dict[str, Any] | None:
     if canonical == 'DailyUnifiedTask':
+        from src.daily_flow import consumption_plan
+        from src.daily_flow.modules import training_options, training_run
+
         est = training_run.estimate(cfg, daily=True)
         reason = est.reason
         if consumption_plan.new_plan_active(cfg):
@@ -98,6 +99,8 @@ def _estimate_for_task(canonical: str, cfg: dict[str, Any]) -> dict[str, Any] | 
             'target': training_options.selected(cfg, daily=True),
         }
     if canonical == 'TrainingTask':
+        from src.daily_flow.modules import training_options, training_queue, training_run
+
         q_est = training_queue.estimate(cfg)
         if q_est is not None:
             return {
@@ -167,8 +170,10 @@ def normalize_updates(canonical: str, current: dict[str, Any], updates: dict[str
     """Validate and expand ergonomic shorthands into exact ok-sp config fields."""
     if not isinstance(updates, dict):
         raise ValueError('updates 必须是字典（JSON 对象）')
-    catalog = get_catalog()['tasks'][canonical]
-    fields = catalog['fields']
+    from src.daily_flow import consumption_plan
+    from src.daily_flow.modules import training_options, training_queue, training_run
+
+    fields = get_catalog(task=canonical)['schema']['fields']
     merged = dict(current)
     # Seed defaults for missing keys so ok-sp estimators have complete dicts
     for k, meta in fields.items():
@@ -392,41 +397,47 @@ def inspect_pending(root: Path) -> dict[str, Any]:
     scopes = [('daily', journal)] + [
         (kind, journal.for_module(kind)) for kind in _SCOPES
     ]
+    blockers = journal.blocker_paths()
+    candidates: list[tuple[str, Path]] = []
     for scope, j in scopes:
-        candidates = [j.path, j.legacy_path, *j.blocker_paths()]
-        for p in candidates:
-            if p in seen or not p.exists():
-                continue
-            seen.add(p)
-            raw = ''
-            parsed: Any = None
-            try:
-                raw = p.read_text(encoding='utf-8', errors='replace')
-                if p.suffix.lower() == '.json':
-                    parsed = json.loads(raw)
-            except Exception:
-                pass
-            items.append({
-                'scope': scope,
-                'file': p.name,
-                'path': str(p),
-                'parsed': parsed,
-                'preview': raw[:500] if parsed is None else None,
-            })
-    # Attach upstream scope metadata without mutating files
-    try:
-        listed = {r.file_name: r for r in list_pending_records(journal)}
-        for item in items:
-            rec = listed.get(item['file'])
-            if rec is not None:
-                item['kind'] = rec.kind
-                item['blocks_all_inputs'] = blocks_all_inputs(rec)
-                item['archivable'] = bool(getattr(rec, 'archivable', True))
-            else:
-                item['blocks_all_inputs'] = True
-    except Exception:
-        for item in items:
-            item.setdefault('blocks_all_inputs', True)
+        candidates.append((scope, j.path))
+        candidates.append((scope, j.legacy_path))
+    for bp in blockers:
+        candidates.append(('blocker', bp))
+    for scope, p in candidates:
+        if p in seen or not p.exists():
+            continue
+        seen.add(p)
+        raw = ''
+        parsed: Any = None
+        try:
+            raw = p.read_text(encoding='utf-8', errors='replace')
+            if p.suffix.lower() == '.json':
+                parsed = json.loads(raw)
+        except Exception:
+            pass
+        items.append({
+            'scope': scope,
+            'file': p.name,
+            'path': str(p),
+            'parsed': parsed,
+            'preview': raw[:500] if parsed is None else None,
+        })
+    # Attach upstream scope metadata without mutating files (skip extra scan when clean)
+    if items:
+        try:
+            listed = {r.file_name: r for r in list_pending_records(journal)}
+            for item in items:
+                rec = listed.get(item['file'])
+                if rec is not None:
+                    item['kind'] = rec.kind
+                    item['blocks_all_inputs'] = blocks_all_inputs(rec)
+                    item['archivable'] = bool(getattr(rec, 'archivable', True))
+                else:
+                    item['blocks_all_inputs'] = True
+        except Exception:
+            for item in items:
+                item.setdefault('blocks_all_inputs', True)
     _ = affects  # referenced by blocking_pending_for_tasks
     return {
         'has_pending': bool(items),
@@ -487,28 +498,33 @@ def _inspect_windows_and_processes() -> dict[str, Any]:
     game_procs: list[dict[str, Any]] = []
     launcher_procs: list[dict[str, Any]] = []
     oksp_procs: list[dict[str, Any]] = []
-    for proc in psutil.process_iter(['pid', 'name', 'cmdline', 'create_time']):
+    for proc in psutil.process_iter(['pid', 'name']):
         try:
             pid = proc.info['pid']
             if pid == self_pid:
                 continue
             name = proc.info['name'] or ''
             low = name.casefold()
-            cmdline = ' '.join(proc.info['cmdline'] or [])
-            cmd_low = cmdline.casefold()
             if low == GAME_EXE.casefold():
                 game_procs.append({'pid': pid, 'name': name})
             elif low in ('silverpalacelaunchercn.exe', 'launcher.exe'):
                 launcher_procs.append({'pid': pid, 'name': name})
             elif low in ('ok-sp.exe', 'pyappify-launcher.exe'):
+                try:
+                    cmdline = ' '.join(proc.cmdline() or [])
+                except (psutil.Error, OSError):
+                    cmdline = ''
                 oksp_procs.append({'pid': pid, 'name': name, 'cmdline': cmdline[:220]})
-            elif low in ('python.exe', 'pythonw.exe') and 'ok-sp-agent' not in cmd_low:
-                is_main = 'ok-sp' in cmd_low and ('main.py' in cmd_low or ' -m ok ' in cmd_low)
-                is_active_runner = 'agent_bridge.runner' in cmd_low and (
-                    ' run-plan' in cmd_low or ' serve-mcp' in cmd_low
-                )
-                if is_main or is_active_runner:
-                    oksp_procs.append({'pid': pid, 'name': name, 'cmdline': cmdline[:220]})
+            elif low in ('python.exe', 'pythonw.exe'):
+                cmdline = ' '.join(proc.cmdline() or [])
+                cmd_low = cmdline.casefold()
+                if 'ok-sp-agent' not in cmd_low:
+                    is_main = 'ok-sp' in cmd_low and ('main.py' in cmd_low or ' -m ok ' in cmd_low)
+                    is_active_runner = 'agent_bridge.runner' in cmd_low and (
+                        ' run-plan' in cmd_low or ' serve-mcp' in cmd_low
+                    )
+                    if is_main or is_active_runner:
+                        oksp_procs.append({'pid': pid, 'name': name, 'cmdline': cmdline[:220]})
         except (psutil.Error, OSError):
             continue
 

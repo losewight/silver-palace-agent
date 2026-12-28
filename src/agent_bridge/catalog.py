@@ -5,15 +5,19 @@ each registered MANUAL_TASKS class so upstream merges never cause schema drift.
 """
 from __future__ import annotations
 
+from copy import deepcopy
+import threading
 from typing import Any
 
 from src.config import GAME_CLASS, GAME_EXE, MANUAL_TASKS, VERSION
-from src.daily_flow import consumption_plan
-from src.daily_flow.modules import (
-    training_catalog,
-    training_queue,
-    training_run,
-)
+
+_SINGLE_RATE = '单倍（30精力）'
+_DOUBLE_RATE = '双倍（60精力）'
+_AUTO_RATE = '自动选择'
+_QUEUE_KEY = '历练队列'
+_QUEUE_MAX_ITEMS = 8
+_SCHEMA_CACHE_LOCK = threading.Lock()
+_SCHEMA_CACHE: dict[tuple[str, str, bool], dict[str, Any]] = {}
 
 TASK_ALIASES: dict[str, str] = {
     'daily': 'DailyUnifiedTask',
@@ -75,19 +79,19 @@ _TASK_ENTRY_MAP: dict[str, tuple[str, str]] = {
 }
 
 RATE_ALIASES: dict[str, str] = {
-    '单倍': training_run.SINGLE,
-    '1': training_run.SINGLE,
-    '1x': training_run.SINGLE,
-    '30': training_run.SINGLE,
-    training_run.SINGLE: training_run.SINGLE,
-    '双倍': training_run.DOUBLE,
-    '2': training_run.DOUBLE,
-    '2x': training_run.DOUBLE,
-    '60': training_run.DOUBLE,
-    training_run.DOUBLE: training_run.DOUBLE,
-    '自动': consumption_plan.RATE_AUTO,
-    'auto': consumption_plan.RATE_AUTO,
-    consumption_plan.RATE_AUTO: consumption_plan.RATE_AUTO,
+    '单倍': _SINGLE_RATE,
+    '1': _SINGLE_RATE,
+    '1x': _SINGLE_RATE,
+    '30': _SINGLE_RATE,
+    _SINGLE_RATE: _SINGLE_RATE,
+    '双倍': _DOUBLE_RATE,
+    '2': _DOUBLE_RATE,
+    '2x': _DOUBLE_RATE,
+    '60': _DOUBLE_RATE,
+    _DOUBLE_RATE: _DOUBLE_RATE,
+    '自动': _AUTO_RATE,
+    'auto': _AUTO_RATE,
+    _AUTO_RATE: _AUTO_RATE,
 }
 
 _SHORTHAND_KEYS: dict[str, dict[str, str]] = {
@@ -105,8 +109,8 @@ _SHORTHAND_KEYS: dict[str, dict[str, str]] = {
 
 # List fields whose full options_available are too huge to inline (validated natively instead).
 _COMPACT_LIST_HINTS: dict[str, dict[str, Any]] = {
-    training_queue.QUEUE: {
-        'max_items': training_queue.MAX_ITEMS,
+    _QUEUE_KEY: {
+        'max_items': _QUEUE_MAX_ITEMS,
         'format': '分类 · 副本 · 场数 场',
     },
 }
@@ -132,6 +136,7 @@ def resolve_rate(value: str | int) -> str:
     key = str(value).strip().casefold()
     resolved = RATE_ALIASES.get(key) or RATE_ALIASES.get(str(value).strip())
     if resolved is None:
+        from src.daily_flow import consumption_plan
         raise ValueError(
             f'无效的领取倍率：{value!r}。可选：{", ".join(consumption_plan.RATE_OPTIONS)}'
         )
@@ -140,6 +145,8 @@ def resolve_rate(value: str | int) -> str:
 
 def resolve_dungeon(target: str) -> tuple[str, str]:
     """Return (group, dungeon_name) for a training dungeon, validating against live GROUPS."""
+    from src.daily_flow.modules import training_catalog
+
     if not isinstance(target, str) or not target.strip():
         raise ValueError('副本名不能为空')
     name = target.strip()
@@ -255,6 +262,25 @@ def _introspect_task_schema(canonical: str, *, include_descriptions: bool = Fals
     return entry
 
 
+def _cached_task_schema(canonical: str, *, include_descriptions: bool = False) -> dict[str, Any]:
+    """Cache introspected task schema per (VERSION, task, include_descriptions) and return a safe copy."""
+    key = (VERSION, canonical, bool(include_descriptions))
+    with _SCHEMA_CACHE_LOCK:
+        cached = _SCHEMA_CACHE.get(key)
+        if cached is not None:
+            return deepcopy(cached)
+    built = _introspect_task_schema(canonical, include_descriptions=include_descriptions)
+    with _SCHEMA_CACHE_LOCK:
+        _SCHEMA_CACHE[key] = built
+    return deepcopy(built)
+
+
+def clear_schema_cache() -> None:
+    """Clear the in-process task schema cache (used when reloading tasks or in tests)."""
+    with _SCHEMA_CACHE_LOCK:
+        _SCHEMA_CACHE.clear()
+
+
 def get_catalog(
     task: str | None = None,
     *,
@@ -262,11 +288,13 @@ def get_catalog(
     include_descriptions: bool = False,
 ) -> dict[str, Any]:
     """Return a live catalog of registered ok-sp tasks, dungeons, and validated schemas."""
+    from src.daily_flow.modules import training_catalog, training_queue
+
     groups = {group: list(names) for group, names in training_catalog.GROUPS.items()}
 
     if task:
         canonical = resolve_task_name(task)
-        schema = _introspect_task_schema(canonical, include_descriptions=include_descriptions)
+        schema = _cached_task_schema(canonical, include_descriptions=include_descriptions)
         return {
             'version': VERSION,
             'task': canonical,
@@ -279,7 +307,7 @@ def get_catalog(
 
     tasks: dict[str, Any] = {}
     for canonical in CANONICAL_TASKS:
-        full = _introspect_task_schema(canonical, include_descriptions=include_descriptions)
+        full = _cached_task_schema(canonical, include_descriptions=include_descriptions)
         if summary:
             item: dict[str, Any] = {
                 'title': full['title'],

@@ -488,6 +488,78 @@ class AgentPlanTaskTests(unittest.TestCase):
         self.assertTrue(read_disk_version(repo_root))
         self.assertTrue(read_git_head(repo_root))
 
+    def test_import_agent_bridge_skips_cv2_and_numpy(self):
+        import subprocess
+        import sys
+        repo_root = Path(__file__).resolve().parents[1]
+        code = (
+            'import json, sys, src.agent_bridge; '
+            'print(json.dumps({"cv2": "cv2" in sys.modules, "numpy": "numpy" in sys.modules}))'
+        )
+        proc = subprocess.run([sys.executable, '-B', '-c', code], cwd=str(repo_root),
+                              capture_output=True, text=True, check=True, timeout=30)
+        loaded = json.loads(proc.stdout.strip().splitlines()[-1])
+        self.assertEqual(loaded, {'cv2': False, 'numpy': False})
+
+    def test_process_scan_reads_cmdline_only_for_python_and_launcher(self):
+        from unittest.mock import patch
+        from src.agent_bridge.config_manager import _inspect_windows_and_processes
+
+        called = []
+
+        class FakeProc:
+            def __init__(self, pid, name, cmdline):
+                self.info = {'pid': pid, 'name': name}
+                self._cmdline = cmdline
+
+            def cmdline(self):
+                called.append(self.info['name'])
+                return self._cmdline
+
+        procs = [
+            FakeProc(100, 'svchost.exe', ['svchost.exe']),
+            FakeProc(200, 'explorer.exe', ['explorer.exe']),
+            FakeProc(300, 'SilverPalaceClient-Win64-Shipping.exe', ['game.exe']),
+            FakeProc(400, 'python.exe', ['python.exe', r'd:\ok-sp\main.py']),
+        ]
+        with patch('psutil.process_iter', return_value=procs) as mock_iter:
+            result = _inspect_windows_and_processes()
+        mock_iter.assert_called_once_with(['pid', 'name'])
+        self.assertEqual(called, ['python.exe'])
+        self.assertTrue(result['game_running'])
+        self.assertEqual(len(result['oksp_processes']), 1)
+
+    def test_inspect_pending_calls_blocker_paths_once_and_skips_listing_when_empty(self):
+        from unittest.mock import patch
+        from src.daily_flow.journal import ActionJournal
+
+        with patch.object(ActionJournal, 'blocker_paths', return_value=[]) as mock_blockers, \
+                patch('src.daily_flow.journal.list_pending_records') as mock_list:
+            info = inspect_pending(self.root)
+        self.assertFalse(info['has_pending'])
+        mock_blockers.assert_called_once()
+        mock_list.assert_not_called()
+
+    def test_normalize_updates_uses_single_task_cache_with_defensive_copy(self):
+        from unittest.mock import patch
+        from src.agent_bridge import catalog, config_manager
+
+        catalog.clear_schema_cache()
+        calls = []
+        real_introspect = catalog._introspect_task_schema
+
+        def spy(name, *, include_descriptions=False):
+            calls.append((name, include_descriptions))
+            return real_introspect(name, include_descriptions=include_descriptions)
+
+        with patch.object(catalog, '_introspect_task_schema', side_effect=spy):
+            first = catalog.get_catalog(task='TrainingTask')
+            first['schema']['fields']['领取倍率']['options'].append('MUTATED')
+            config_manager.apply_task_config(self.root, 'TrainingTask', {'领取倍率': '双倍'}, dry_run=True)
+            second = catalog.get_catalog(task='TrainingTask')
+        self.assertEqual(calls, [('TrainingTask', False)])
+        self.assertNotIn('MUTATED', second['schema']['fields']['领取倍率']['options'])
+
     def test_wait_for_run_event_callback(self):
         from src.agent_bridge.runner import wait_for_run
 
