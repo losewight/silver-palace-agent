@@ -1,30 +1,18 @@
-"""Authoritative catalog of ok-sp tasks, dungeons, and validated option schemas."""
+"""Authoritative dynamic catalog of ok-sp tasks, dungeons, and validated option schemas.
+
+All per-task fields, types, bounds, options, and defaults are introspected live from
+each registered MANUAL_TASKS class so upstream merges never cause schema drift.
+"""
 from __future__ import annotations
 
+from typing import Any
+
 from src.config import GAME_CLASS, GAME_EXE, MANUAL_TASKS, VERSION
-from src.daily_flow import extras
+from src.daily_flow import consumption_plan
 from src.daily_flow.modules import (
-    combat,
-    energy_refill,
-    estate_assist,
-    hotel_difficulty,
-    hotel_fight,
-    hotel_free,
-    hotel_perks,
-    hotel_policy,
-    hotel_roster,
-    hotel_special,
     training_catalog,
-    training_goal,
-    training_options,
     training_queue,
     training_run,
-    vine,
-    vine_plan,
-    vine_roles,
-    vine_sale,
-    vine_shop,
-    vine_speed,
 )
 
 TASK_ALIASES: dict[str, str] = {
@@ -38,6 +26,11 @@ TASK_ALIASES: dict[str, str] = {
     '自动战斗': 'CombatTask',
     '战斗': 'CombatTask',
     '6': 'CombatTask',
+    'weekly': 'WeeklyReviewTask',
+    'weeklyreview': 'WeeklyReviewTask',
+    'weeklyreviewtask': 'WeeklyReviewTask',
+    '自动重案回顾': 'WeeklyReviewTask',
+    '重案回顾': 'WeeklyReviewTask',
     'training': 'TrainingTask',
     'trainingtask': 'TrainingTask',
     '自动历练': 'TrainingTask',
@@ -77,6 +70,9 @@ TASK_ALIASES: dict[str, str] = {
 }
 
 CANONICAL_TASKS: tuple[str, ...] = tuple(cls_name for _, cls_name in MANUAL_TASKS)
+_TASK_ENTRY_MAP: dict[str, tuple[str, str]] = {
+    cls_name: (mod_name, cls_name) for mod_name, cls_name in MANUAL_TASKS
+}
 
 RATE_ALIASES: dict[str, str] = {
     '单倍': training_run.SINGLE,
@@ -89,6 +85,30 @@ RATE_ALIASES: dict[str, str] = {
     '2x': training_run.DOUBLE,
     '60': training_run.DOUBLE,
     training_run.DOUBLE: training_run.DOUBLE,
+    '自动': consumption_plan.RATE_AUTO,
+    'auto': consumption_plan.RATE_AUTO,
+    consumption_plan.RATE_AUTO: consumption_plan.RATE_AUTO,
+}
+
+_SHORTHAND_KEYS: dict[str, dict[str, str]] = {
+    'DailyUnifiedTask': {
+        'dungeon': '快捷指定历练副本名（自动联动 历练目标 与 分类副本字段；配合 rate="自动选择" 时自动切换为「全部消耗」清单）',
+        'all_dungeons': '快捷指定「全部消耗」副本名列表，如 ["英雄的道路"]（自动开启 自动历练 与 历练精力消耗="全部消耗"，按 60 优先、尾数 30 清空精力）',
+        'rate': '快捷指定倍率：单倍/30、双倍/60 或 自动选择/auto（自动选择仅限 DailyUnifiedTask 新计划模式）',
+    },
+    'TrainingTask': {
+        'dungeon': '快捷指定单目标副本名（自动关闭队列并设置 历练目标 + 分类副本）',
+        'queue': '快捷指定多副本队列，如 [{"dungeon":"动机分析","rounds":2},{"dungeon":"资金筹集","rounds":1}]（自动开启 启用历练队列）',
+        'rate': '快捷指定倍率：单倍/30 或 双倍/60（不支持 自动选择；自动降单倍请用 DailyUnifiedTask 的 all_dungeons）',
+    },
+}
+
+# List fields whose full options_available are too huge to inline (validated natively instead).
+_COMPACT_LIST_HINTS: dict[str, dict[str, Any]] = {
+    training_queue.QUEUE: {
+        'max_items': training_queue.MAX_ITEMS,
+        'format': '分类 · 副本 · 场数 场',
+    },
 }
 
 
@@ -113,7 +133,7 @@ def resolve_rate(value: str | int) -> str:
     resolved = RATE_ALIASES.get(key) or RATE_ALIASES.get(str(value).strip())
     if resolved is None:
         raise ValueError(
-            f'无效的领取倍率：{value!r}。可选：{training_run.SINGLE} 或 {training_run.DOUBLE}'
+            f'无效的领取倍率：{value!r}。可选：{", ".join(consumption_plan.RATE_OPTIONS)}'
         )
     return resolved
 
@@ -128,187 +148,152 @@ def resolve_dungeon(target: str) -> tuple[str, str]:
         all_names = [item for names in training_catalog.GROUPS.values() for item in names]
         raise ValueError(f'未知历练副本：{target!r}。可选副本：{", ".join(all_names)}')
     if group == '重案回顾':
-        raise ValueError(f'「{name}」属于重案回顾（需编队），ok-sp 当前不支持自动开战')
+        raise ValueError(f'「{name}」属于重案回顾（需编队），请使用 WeeklyReviewTask 或 DailyUnifiedTask 重案回顾配置')
     return group, name
 
 
-def get_catalog() -> dict:
-    """Return a structured catalog of all tasks, dungeons, options, and defaults."""
-    groups = {
-        group: list(names)
-        for group, names in training_catalog.GROUPS.items()
+class _CatalogExecStub:
+    """Minimal in-memory executor stub so live task __init__ never touches disk/GUI/game."""
+
+    config_folder = ''
+    debug = False
+
+    def __getattr__(self, _name: str) -> Any:
+        return None
+
+
+class _CatalogAppStub:
+    def __getattr__(self, _name: str) -> Any:
+        return None
+
+
+def _build_field_schema(key: str, default: Any, ct: dict[str, Any] | None) -> dict[str, Any] | None:
+    meta = ct if isinstance(ct, dict) else {}
+    if meta.get('type') == 'button' or meta.get('hidden') is True:
+        return None
+    if key == '高级设置' or key.startswith('_'):
+        return None
+
+    options = meta.get('options')
+    if isinstance(options, (list, tuple)) and options:
+        schema: dict[str, Any] = {'type': 'enum', 'options': list(options)}
+        if default in options or default is not None:
+            schema['default'] = default
+        return schema
+
+    if isinstance(default, bool):
+        return {'type': 'bool', 'default': default}
+
+    if type(default) is int:
+        schema = {'type': 'int'}
+        if 'min' in meta:
+            schema['min'] = meta['min']
+        if 'max' in meta:
+            schema['max'] = meta['max']
+        schema['default'] = default
+        return schema
+
+    if isinstance(default, float):
+        schema = {'type': 'float'}
+        if 'min' in meta:
+            schema['min'] = meta['min']
+        if 'max' in meta:
+            schema['max'] = meta['max']
+        schema['default'] = default
+        return schema
+
+    if isinstance(default, list):
+        schema = {'type': 'list[str]', 'default': list(default)}
+        if key in _COMPACT_LIST_HINTS:
+            schema.update(_COMPACT_LIST_HINTS[key])
+        elif isinstance(meta.get('options_available'), (list, tuple)) and len(meta['options_available']) <= 40:
+            schema['options_available'] = list(meta['options_available'])
+        return schema
+
+    if isinstance(default, str):
+        return {'type': 'str', 'default': default}
+
+    return {'type': 'any', 'default': default}
+
+
+def _introspect_task_schema(canonical: str, *, include_descriptions: bool = False) -> dict[str, Any]:
+    """Instantiate a registered task class with stubs to read its live schema (lazy import)."""
+    import contextlib
+    import importlib
+    import sys
+
+    mod_name, cls_name = _TASK_ENTRY_MAP[canonical]
+    with contextlib.redirect_stdout(sys.stderr):
+        mod = importlib.import_module(mod_name)
+        cls = getattr(mod, cls_name)
+        instance = cls(_CatalogExecStub(), _CatalogAppStub())
+
+    default_cfg = getattr(instance, 'default_config', {}) or {}
+    cfg_type = getattr(instance, 'config_type', {}) or {}
+    cfg_desc = getattr(instance, 'config_description', {}) or {}
+
+    fields: dict[str, dict[str, Any]] = {}
+    descriptions: dict[str, str] = {}
+    for key, default in default_cfg.items():
+        schema = _build_field_schema(key, default, cfg_type.get(key))
+        if schema is None:
+            continue
+        fields[key] = schema
+        if include_descriptions and key in cfg_desc and cfg_desc[key]:
+            descriptions[key] = str(cfg_desc[key])
+
+    entry: dict[str, Any] = {
+        'title': str(getattr(instance, 'name', canonical) or canonical),
+        'config_file': f'configs/{canonical}.json',
+        'description': str(getattr(instance, 'description', '') or ''),
+        'fields': fields,
     }
-    tasks = {
-        'DailyUnifiedTask': {
-            'title': '一键日常',
-            'config_file': 'configs/DailyUnifiedTask.json',
-            'description': '从大世界或主菜单开始，依次处理城市地产、邮件、可选自动历练、城中漫游/足迹和侦探行令。',
-            'shorthand_keys': {
-                'dungeon': '快捷指定历练副本名（自动联动 历练目标 与 分类副本字段）',
-                'rate': '快捷指定倍率：单倍/30 或 双倍/60',
-            },
-            'fields': {
-                training_options.AUTO: {'type': 'bool', 'default': False, 'desc': '是否在一键日常内执行自动历练'},
-                '城市地产': {'type': 'bool', 'default': True},
-                estate_assist.ENABLED: {'type': 'bool', 'default': False},
-                '邮件': {'type': 'bool', 'default': True},
-                '城中漫游/足迹': {'type': 'bool', 'default': True},
-                '侦探行令': {'type': 'bool', 'default': True},
-                training_run.ALLOW: {'type': 'bool', 'default': False, 'desc': '允许消耗精力领奖（消费开关）'},
-                training_run.RATE: {'type': 'enum', 'options': [training_run.SINGLE, training_run.DOUBLE], 'default': training_run.SINGLE},
-                training_run.BUDGET: {'type': 'int', 'min': 0, 'max': 480, 'default': 180},
-                training_run.RESERVE: {'type': 'int', 'min': 0, 'max': training_run.RESERVE_MAX, 'default': 0},
-                energy_refill.LIMIT: {'type': 'int', 'min': 0, 'max': energy_refill.LIMIT_MAX, 'default': 0},
-                training_options.TARGET: {'type': 'enum', 'options': list(groups), 'default': training_options.DEFAULT_GROUP},
-                **{group: {'type': 'enum', 'options': [training_options.CHOOSE, *names]} for group, names in groups.items()},
-                combat.ATTACK: {'type': 'bool', 'default': True},
-                combat.OPTIONAL['parry']: {'type': 'bool', 'default': True},
-                combat.OPTIONAL['dodge']: {'type': 'bool', 'default': True},
-                combat.FINISH: {'type': 'bool', 'default': False},
-                **{key: {'type': 'bool', 'default': False} for key in extras.TASKS},
-                '保存执行报告': {'type': 'bool', 'default': True},
-                '总超时（秒）': {'type': 'int', 'min': 60, 'max': 3600, 'default': 600},
-            },
-        },
-        'TrainingTask': {
-            'title': '自动历练',
-            'config_file': 'configs/TrainingTask.json',
-            'description': '自动打最高已解锁难度。支持单目标连续挑战，或开启「启用历练队列」按顺序刷多个副本（最多 8 项，每项 1~8 场）。',
-            'shorthand_keys': {
-                'dungeon': '快捷指定单目标副本名（自动关闭队列并设置 历练目标 + 分类副本）',
-                'queue': '快捷指定多副本队列，如 [{"dungeon":"动机分析","rounds":2},{"dungeon":"资金筹集","rounds":1}]（自动开启 启用历练队列）',
-                'rate': '快捷指定倍率：单倍/30 或 双倍/60',
-            },
-            'fields': {
-                training_options.TARGET: {'type': 'enum', 'options': list(groups), 'default': training_options.DEFAULT_GROUP},
-                **{group: {'type': 'enum', 'options': [training_options.CHOOSE, *names]} for group, names in groups.items()},
-                training_goal.GOAL: {'type': 'bool', 'default': True},
-                training_goal.ONLY: {'type': 'bool', 'default': False},
-                training_run.ALLOW: {'type': 'bool', 'default': False, 'desc': '允许消耗精力领奖（消费开关）'},
-                training_run.RATE: {'type': 'enum', 'options': [training_run.SINGLE, training_run.DOUBLE], 'default': training_run.SINGLE},
-                training_run.RUNS: {'type': 'int', 'min': 1, 'max': training_queue.MAX_ROUNDS, 'default': 1},
-                training_run.BUDGET: {'type': 'int', 'min': 0, 'max': 480, 'default': 180},
-                training_run.RESERVE: {'type': 'int', 'min': 0, 'max': training_run.RESERVE_MAX, 'default': 0},
-                energy_refill.LIMIT: {'type': 'int', 'min': 0, 'max': energy_refill.LIMIT_MAX, 'default': 0},
-                training_queue.ENABLE: {'type': 'bool', 'default': False},
-                training_queue.QUEUE: {'type': 'list[str]', 'max_items': training_queue.MAX_ITEMS, 'format': '分类 · 副本 · 场数 场'},
-                combat.ATTACK: {'type': 'bool', 'default': True},
-                combat.OPTIONAL['parry']: {'type': 'bool', 'default': True},
-                combat.OPTIONAL['dodge']: {'type': 'bool', 'default': True},
-                combat.LOCK_ONCE: {'type': 'bool', 'default': False},
-                combat.FINISH: {'type': 'bool', 'default': False},
-                '大招 Q': {'type': 'bool', 'default': False},
-                '技能 E': {'type': 'bool', 'default': False},
-                '总超时（秒）': {'type': 'int', 'min': 10, 'max': 900, 'default': 300},
-            },
-        },
-        'CombatTask': {
-            'title': '自动战斗',
-            'config_file': 'configs/CombatTask.json',
-            'description': '进入限时战斗后运行，自动检查简化模式、普攻长按、时缓化解格挡与 Shift 闪避。',
-            'fields': {
-                combat.ATTACK: {'type': 'bool', 'default': True},
-                combat.OPTIONAL['parry']: {'type': 'bool', 'default': True},
-                combat.OPTIONAL['dodge']: {'type': 'bool', 'default': True},
-                combat.LOCK_ONCE: {'type': 'bool', 'default': False},
-                combat.SINGLE: {'type': 'bool', 'default': False},
-                '大招 Q': {'type': 'bool', 'default': False},
-                '技能 E': {'type': 'bool', 'default': False},
-                '总超时（秒）': {'type': 'int', 'min': 10, 'max': 900, 'default': 300},
-            },
-        },
-        'CoffeeTask': {
-            'title': '咖啡工坊',
-            'config_file': 'configs/CoffeeTask.json',
-            'description': '从大世界、主菜单、咖啡机、营业列表或制作中启动，支持免费连关或消耗空闲行程（20/次）领奖。',
-            'fields': {
-                '领取次数': {'type': 'int', 'min': 0, 'max': 10, 'default': 0, 'desc': '0 为免费不领奖，每次消耗 20 空闲行程'},
-                '通关后进入下一关': {'type': 'bool', 'default': True},
-                '当前关为末关': {'type': 'bool', 'default': False},
-                '末关额外次数': {'type': 'int', 'min': 0, 'max': 30, 'default': 0},
-                '总超时（秒）': {'type': 'int', 'min': 30, 'max': 7200, 'default': 1800},
-            },
-        },
-        'VineTask': {
-            'title': '红藤秘弈',
-            'config_file': 'configs/VineTask.json',
-            'description': '从大世界、主菜单或关卡/牌局启动，优先续局。支持 E_s 策略、线索升级、自动出售换卡、换角色与连关。',
-            'fields': {
-                '领取次数': {'type': 'int', 'min': 0, 'max': 10, 'default': 0, 'desc': '0 为免费不领奖，每次消耗 5 空闲行程（失败结算也会领）'},
-                vine_plan.POLICY_OPTION: {'type': 'enum', 'options': list(vine_plan.POLICIES), 'default': vine_plan.ES_POLICY},
-                vine_shop.OPTION: {'type': 'bool', 'default': True},
-                vine_sale.SALE_OPTION: {'type': 'bool', 'default': True},
-                vine_roles.AUTO_ROLE_OPTION: {'type': 'bool', 'default': True},
-                vine.PAID_ADVANCE_OPTION: {'type': 'bool', 'default': True},
-                vine.RETRY_OPTION: {'type': 'int', 'min': 0, 'max': 4, 'default': 3},
-                vine.BATCH_SELECT_OPTION: {'type': 'bool', 'default': True},
-                vine_speed.OPTION: {'type': 'bool', 'default': True},
-                '通关后进入下一关': {'type': 'bool', 'default': True},
-                '当前关为末关': {'type': 'bool', 'default': False},
-                '末关额外次数': {'type': 'int', 'min': 0, 'max': 30, 'default': 0},
-                '总超时（秒）': {'type': 'int', 'min': 30, 'max': 7200, 'default': 7200},
-            },
-        },
-        'HotelTask': {
-            'title': '希尔伯特旅馆（实验）',
-            'config_file': 'configs/HotelTask.json',
-            'description': '实验功能。从大世界、主菜单或旅馆大厅启动，不购买、不重新挑战。',
-            'fields': {
-                hotel_difficulty.LEVEL: {'type': 'enum', 'options': list(hotel_difficulty.LEVELS), 'default': hotel_difficulty.LEVELS[0]},
-                hotel_difficulty.MODE: {'type': 'enum', 'options': list(hotel_difficulty.OPTIONS), 'default': hotel_difficulty.OPTIONS[0]},
-                hotel_difficulty.OFFSET: {'type': 'int', 'min': 1, 'max': len(hotel_difficulty.TIERS) - 1, 'default': 1},
-                '刷取次数': {'type': 'int', 'min': 1, 'max': 99, 'default': 1},
-                '自动续打下一难度': {'type': 'bool', 'default': False},
-                hotel_perks.CFG_PERKS: {'type': 'bool', 'default': True},
-                hotel_free.CFG_FREE: {'type': 'bool', 'default': True},
-                hotel_special.CFG_CLAIM_REWARD: {'type': 'bool', 'default': False},
-                hotel_special.CFG_REWARD_MULT: {'type': 'enum', 'options': list(hotel_special.REWARD_MULT_OPTIONS), 'default': hotel_special.REWARD_MULT_SINGLE},
-                hotel_special.CFG_FOUR_FLOOR: {'type': 'bool', 'default': False},
-                hotel_roster.CFG_AUTO_ROSTER: {'type': 'bool', 'default': False},
-                hotel_roster.CFG_LINEUP: {'type': 'str', 'default': ''},
-                hotel_roster.CFG_ELEMENT: {'type': 'enum', 'options': list(hotel_roster._ELEMENT_CHOICES), 'default': '自动'},
-                hotel_roster.CFG_STYLE: {'type': 'enum', 'options': list(hotel_roster._STYLE_CHOICES), 'default': '自动'},
-                hotel_roster.CFG_AUTO_REGISTER: {'type': 'bool', 'default': True},
-                hotel_policy.MODE: {'type': 'enum', 'options': list(hotel_policy.OPTIONS), 'default': hotel_policy.OPTIONS[0]},
-                hotel_policy.TRACK: {'type': 'enum', 'options': ['通用', *hotel_policy.TRACKS], 'default': '通用'},
-                hotel_policy.WISHLIST: {'type': 'str', 'default': ''},
-                '旅馆智能选卡': {'type': 'bool', 'default': True},
-                combat.ATTACK: {'type': 'bool', 'default': True},
-                combat.LOCK_ONCE: {'type': 'bool', 'default': False},
-                combat.OPTIONAL['parry']: {'type': 'bool', 'default': True},
-                hotel_fight.DODGE: {'type': 'bool', 'default': True},
-                '总超时（秒）': {'type': 'int', 'min': 60, 'max': 5400, 'default': 1800},
-            },
-        },
-        'CoffeeIdleTask': {
-            'title': '速清空闲行程（咖啡工坊）',
-            'config_file': 'configs/CoffeeIdleTask.json',
-            'description': '每轮做满五杯提前结算，每次消耗 20 点空闲行程领取 20000 古董币。',
-            'fields': {
-                '消耗模式': {'type': 'enum', 'options': ['全部', '部分'], 'default': '全部'},
-                '领取次数': {'type': 'int', 'min': 0, 'max': 99, 'default': 0},
-                '总超时（秒）': {'type': 'int', 'min': 60, 'max': 7200, 'default': 3600},
-            },
-        },
-        'BountyTask': {
-            'title': '自动悬赏',
-            'config_file': 'configs/BountyTask.json',
-            'description': '自动接取并完成告示板悬赏。',
-            'fields': {
-                '总超时（秒）': {'type': 'int', 'min': 60, 'max': 3600, 'default': 900},
-            },
-        },
-        'StreetHuntTask': {
-            'title': '自动刷狼人（实验）',
-            'config_file': 'configs/StreetHuntTask.json',
-            'description': '在街上按高危人员地图寻找伪装者并战斗，可选消耗空闲行程领取古董币。',
-            'fields': {
-                '领取次数': {'type': 'int', 'min': 0, 'max': 99, 'default': 0},
-                '总超时（秒）': {'type': 'int', 'min': 60, 'max': 3600, 'default': 1800},
-            },
-        },
-    }
-    return {
+    if canonical in _SHORTHAND_KEYS:
+        entry['shorthand_keys'] = dict(_SHORTHAND_KEYS[canonical])
+    if include_descriptions and descriptions:
+        entry['field_descriptions'] = descriptions
+    return entry
+
+
+def get_catalog(
+    task: str | None = None,
+    *,
+    summary: bool = False,
+    include_descriptions: bool = False,
+) -> dict[str, Any]:
+    """Return a live catalog of registered ok-sp tasks, dungeons, and validated schemas."""
+    groups = {group: list(names) for group, names in training_catalog.GROUPS.items()}
+
+    if task:
+        canonical = resolve_task_name(task)
+        schema = _introspect_task_schema(canonical, include_descriptions=include_descriptions)
+        return {
+            'version': VERSION,
+            'task': canonical,
+            'schema': schema,
+            'training_groups': groups if canonical in ('DailyUnifiedTask', 'TrainingTask') else None,
+            'training_queue_max_items': training_queue.MAX_ITEMS if canonical == 'TrainingTask' else None,
+            'training_queue_max_rounds_per_item': training_queue.MAX_ROUNDS if canonical == 'TrainingTask' else None,
+            'special_scroll_dungeon': training_queue.SCROLLED if canonical == 'TrainingTask' else None,
+        }
+
+    tasks: dict[str, Any] = {}
+    for canonical in CANONICAL_TASKS:
+        full = _introspect_task_schema(canonical, include_descriptions=include_descriptions)
+        if summary:
+            item: dict[str, Any] = {
+                'title': full['title'],
+                'config_file': full['config_file'],
+                'description': full['description'],
+                'field_count': len(full['fields']),
+            }
+            if 'shorthand_keys' in full:
+                item['shorthand_keys'] = list(full['shorthand_keys'].keys())
+            tasks[canonical] = item
+        else:
+            tasks[canonical] = full
+
+    result: dict[str, Any] = {
         'version': VERSION,
         'game_exe': GAME_EXE,
         'game_class': GAME_CLASS,
@@ -318,3 +303,6 @@ def get_catalog() -> dict:
         'training_queue_max_rounds_per_item': training_queue.MAX_ROUNDS,
         'special_scroll_dungeon': training_queue.SCROLLED,
     }
+    if summary:
+        result['hint'] = '传入 task="<任务名或别名>" 获取该任务的完整字段 schema（加 verbose=True 含字段说明）。'
+    return result

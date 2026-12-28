@@ -116,7 +116,13 @@ def build_plan_file(
         if canonical == 'TrainingTask':
             has_standalone_training = True
         if isinstance(est, dict) and est.get('reason'):
-            warnings.append(f'第 {idx} 步 ({canonical}) 预检提示：{est["reason"]}')
+            intentional_daily_off = (
+                canonical == 'DailyUnifiedTask'
+                and overrides.get('自动历练') is False
+                and est['reason'] == '历练未启用'
+            )
+            if not intentional_daily_off:
+                warnings.append(f'第 {idx} 步 ({canonical}) 预检提示：{est["reason"]}')
         validated_steps.append({
             'task': canonical,
             'overrides': overrides,
@@ -189,6 +195,7 @@ def run_plan_in_process(
     gui: bool = False,
     enable_mcp: bool = True,
     mcp_port: int = 8765,
+    keep_mcp_alive: bool = False,
     console_log: Path | None = None,
 ) -> int:
     os.chdir(WORKING_DIR)
@@ -274,6 +281,20 @@ def run_plan_in_process(
         app = create_app(config)
         app_holder[0] = app
         app.start()
+        if (
+            keep_mcp_alive
+            and enable_mcp
+            and not gui
+            and not cancel_file.exists()
+            and not app.exit_event.is_set()
+            and getattr(app, '_mcp_server', None) is not None
+        ):
+            _update_run_file(run_file, {'mcp_kept_alive': True})
+            print(f'Agent 计划已结束，按 --keep-mcp-alive 保留原生 MCP Server（端口 {mcp_port}），调用 oksp_stop 可优雅退出。')
+            while not app.exit_event.wait(0.5):
+                if cancel_file.exists():
+                    break
+            _update_run_file(run_file, {'mcp_kept_alive': False})
         return 0
     except BaseException as exc:
         tb = traceback.format_exc()
@@ -350,6 +371,145 @@ def serve_mcp_in_process(*, gui: bool = True, port: int = 8765, connect: bool = 
                 pass
 
 
+TERMINAL_STATES = frozenset({'succeeded', 'partial', 'failed', 'cancelled', 'blocked_pending'})
+
+
+def _tail_clean_lines(path: Path, limit: int = 20) -> list[str]:
+    if not path.is_file():
+        return []
+    raw = path.read_bytes()
+    text = raw.decode('utf-16', errors='replace') if raw.startswith((b'\xff\xfe', b'\xfe\xff')) or (b'\x00' in raw[:512]) else raw.decode('utf-8', errors='replace')
+    lines = [ln for ln in text.splitlines() if 'FeatureSet:read_from_json ' not in ln]
+    return lines[-max(1, min(limit, 200)):]
+
+
+def _compact_run_summary(run_file: Path, root: Path, *, timed_out: bool = False) -> dict[str, Any]:
+    record = json.loads(run_file.read_text(encoding='utf-8'))
+    raw_steps = record.get('steps') if isinstance(record.get('steps'), list) else []
+    steps_out: list[dict[str, Any]] = []
+    for s in raw_steps:
+        if not isinstance(s, dict):
+            continue
+        item: dict[str, Any] = {
+            'index': s.get('index'),
+            'task': s.get('task'),
+            'status': s.get('status'),
+        }
+        if s.get('duration_sec') is not None:
+            item['duration_sec'] = s['duration_sec']
+        if s.get('headline'):
+            item['headline'] = str(s['headline'])[:240]
+        if s.get('error'):
+            item['error'] = str(s['error'])[:300]
+        daily_reports = s.get('daily_reports')
+        if isinstance(daily_reports, list) and daily_reports:
+            last_rep = (daily_reports[-1].get('report') or {}) if isinstance(daily_reports[-1], dict) else {}
+            if isinstance(last_rep.get('modules'), list):
+                item['daily_modules'] = [
+                    {'id': m.get('module_id'), 'status': m.get('status')}
+                    for m in last_rep['modules']
+                    if isinstance(m, dict)
+                ]
+        pa = s.get('pending_after')
+        if isinstance(pa, dict) and pa.get('has_pending'):
+            item['pending_after_files'] = [r.get('file') for r in pa.get('records', ()) if isinstance(r, dict)]
+        steps_out.append(item)
+    return {
+        'run_id': record.get('run_id', run_file.stem),
+        'state': record.get('state'),
+        'timed_out': timed_out,
+        'pid': record.get('pid'),
+        'started_at': record.get('started_at'),
+        'finished_at': record.get('finished_at'),
+        'summary': record.get('summary'),
+        'final_screenshot': record.get('final_screenshot'),
+        'error': record.get('error'),
+        'steps': steps_out,
+        'ok_script_log_tail': _tail_clean_lines(root / 'logs' / 'ok-script.log', limit=20),
+    }
+
+
+def wait_for_run(root: Path, run_id: str = '', *, timeout: float = 600.0) -> tuple[int, dict[str, Any]]:
+    """Block efficiently via OS kernel events (process handle + directory change) until run finishes."""
+    root = Path(root)
+    runs_dir = root / 'reports' / 'agent' / 'runs'
+    if run_id:
+        run_file = runs_dir / f'{run_id}.json'
+    else:
+        candidates = sorted(
+            (p for p in runs_dir.glob('*.json') if not p.name.endswith('.backup.json')),
+            key=lambda x: x.stat().st_mtime,
+            reverse=True,
+        ) if runs_dir.is_dir() else []
+        run_file = candidates[0] if candidates else None
+    if run_file is None or not run_file.is_file():
+        return 1, {'found': False, 'error': f'未找到运行记录：{run_id or "(latest)"}'}
+
+    deadline = time.monotonic() + max(1.0, float(timeout))
+    win_wait = os.name == 'nt'
+    while True:
+        try:
+            rec = json.loads(run_file.read_text(encoding='utf-8'))
+        except (OSError, ValueError):
+            rec = {}
+        state = rec.get('state')
+        pid = rec.get('pid')
+        if state in TERMINAL_STATES:
+            summary = _compact_run_summary(run_file, root, timed_out=False)
+            code = 0 if state in ('succeeded', 'partial') else 2 if state == 'blocked_pending' else 1
+            return code, summary
+
+        remaining_ms = int((deadline - time.monotonic()) * 1000)
+        if remaining_ms <= 0:
+            return 3, _compact_run_summary(run_file, root, timed_out=True)
+
+        if win_wait:
+            import win32api
+            import win32con
+            import win32event
+            import win32file
+
+            handles = []
+            h_proc = None
+            h_dir = None
+            try:
+                if isinstance(pid, int) and pid > 0:
+                    try:
+                        h_proc = win32api.OpenProcess(win32con.SYNCHRONIZE, False, pid)
+                        handles.append(h_proc)
+                    except Exception:
+                        # Process already exited between reading JSON and opening handle; re-read once
+                        try:
+                            rec2 = json.loads(run_file.read_text(encoding='utf-8'))
+                        except (OSError, ValueError):
+                            rec2 = {}
+                        if rec2.get('state') in TERMINAL_STATES:
+                            continue
+                        if state in ('running', 'connecting', 'launching'):
+                            return 1, _compact_run_summary(run_file, root, timed_out=False)
+                h_dir = win32file.FindFirstChangeNotification(
+                    str(run_file.parent),
+                    False,
+                    win32con.FILE_NOTIFY_CHANGE_LAST_WRITE | win32con.FILE_NOTIFY_CHANGE_FILE_NAME,
+                )
+                handles.append(h_dir)
+                # Cap each kernel wait at 15s so external state transitions are always rechecked promptly
+                win32event.WaitForMultipleObjects(handles, False, min(remaining_ms, 15000))
+            finally:
+                if h_dir is not None:
+                    try:
+                        win32file.FindCloseChangeNotification(h_dir)
+                    except Exception:
+                        pass
+                if h_proc is not None:
+                    try:
+                        win32api.CloseHandle(h_proc)
+                    except Exception:
+                        pass
+        else:
+            time.sleep(min(0.25, remaining_ms / 1000.0))
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog='oksp-agent-runner')
     sub = parser.add_subparsers(dest='cmd', required=True)
@@ -362,7 +522,9 @@ def main(argv: list[str] | None = None) -> int:
 
     p_set = sub.add_parser('config-set')
     p_set.add_argument('--task', required=True)
-    p_set.add_argument('--json', required=True, dest='updates_json')
+    p_set_src = p_set.add_mutually_exclusive_group(required=True)
+    p_set_src.add_argument('--json', dest='updates_json', help='JSON string or "-" to read UTF-8 JSON from stdin')
+    p_set_src.add_argument('--json-file', dest='updates_json_file', help='Path to a UTF-8 JSON file')
     p_set.add_argument('--dry-run', action='store_true')
 
     p_run = sub.add_parser('run-plan')
@@ -370,6 +532,7 @@ def main(argv: list[str] | None = None) -> int:
     p_run.add_argument('--gui', action='store_true')
     p_run.add_argument('--no-mcp', action='store_true')
     p_run.add_argument('--mcp-port', type=int, default=8765)
+    p_run.add_argument('--keep-mcp-alive', action='store_true')
 
     p_mcp = sub.add_parser('serve-mcp')
     p_mcp.add_argument('--headless', action='store_true')
@@ -380,19 +543,39 @@ def main(argv: list[str] | None = None) -> int:
     p_arch.add_argument('--file', default='', dest='file_name')
     p_arch.add_argument('--confirmed', action='store_true')
 
+    p_wait = sub.add_parser('wait-run')
+    p_wait.add_argument('--run-id', default='')
+    p_wait.add_argument('--timeout', type=float, default=600.0)
+
     args = parser.parse_args(argv)
+    import contextlib
+
     if args.cmd == 'status':
-        _emit_json(inspect_status(WORKING_DIR))
+        with contextlib.redirect_stdout(sys.stderr):
+            payload = inspect_status(WORKING_DIR)
+        _emit_json(payload)
         return 0
     if args.cmd == 'catalog':
-        _emit_json(get_catalog())
+        with contextlib.redirect_stdout(sys.stderr):
+            payload = get_catalog()
+        _emit_json(payload)
         return 0
     if args.cmd == 'config-get':
-        _emit_json(get_task_config(WORKING_DIR, args.task))
+        with contextlib.redirect_stdout(sys.stderr):
+            payload = get_task_config(WORKING_DIR, args.task)
+        _emit_json(payload)
         return 0
     if args.cmd == 'config-set':
-        updates = json.loads(args.updates_json)
-        _emit_json(apply_task_config(WORKING_DIR, args.task, updates, dry_run=args.dry_run))
+        if args.updates_json_file:
+            raw_json = Path(args.updates_json_file).read_text(encoding='utf-8-sig')
+        elif args.updates_json == '-':
+            raw_json = sys.stdin.buffer.read().decode('utf-8-sig')
+        else:
+            raw_json = args.updates_json
+        updates = json.loads(raw_json)
+        with contextlib.redirect_stdout(sys.stderr):
+            payload = apply_task_config(WORKING_DIR, args.task, updates, dry_run=args.dry_run)
+        _emit_json(payload)
         return 0
     if args.cmd == 'run-plan':
         return run_plan_in_process(
@@ -400,6 +583,7 @@ def main(argv: list[str] | None = None) -> int:
             gui=args.gui,
             enable_mcp=not args.no_mcp,
             mcp_port=args.mcp_port,
+            keep_mcp_alive=args.keep_mcp_alive,
         )
     if args.cmd == 'serve-mcp':
         return serve_mcp_in_process(
@@ -407,6 +591,10 @@ def main(argv: list[str] | None = None) -> int:
             port=args.port,
             connect=args.connect,
         )
+    if args.cmd == 'wait-run':
+        rc, payload = wait_for_run(WORKING_DIR, args.run_id.strip(), timeout=args.timeout)
+        _emit_json(payload)
+        return rc
     if args.cmd == 'archive-pending':
         if not args.confirmed:
             _emit_json({'archived': False, 'error': '归档必须显式传入 --confirmed（请先确认已在游戏内核对到账）'})

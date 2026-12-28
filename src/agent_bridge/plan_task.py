@@ -69,6 +69,53 @@ def _list_files(folder: Path, pattern: str) -> set[Path]:
     return {p.resolve() for p in folder.glob(pattern) if p.is_file()}
 
 
+def _save_final_screenshot(executor: Any, target_path: Path) -> str | None:
+    """Best-effort privacy-blurred terminal frame capture (zero focus steal, zero input)."""
+    try:
+        frame = None
+        get_snap = getattr(executor, 'get_frame_snapshot', None)
+        if callable(get_snap):
+            snap = get_snap()
+            if snap is not None:
+                frame = snap[0]
+        if frame is None:
+            frame = getattr(executor, '_frame', None)
+        if frame is None:
+            frame = getattr(executor, '_last_frame', None)
+        if frame is None or getattr(frame, 'size', 0) == 0:
+            return None
+
+        import cv2
+        from src.config import blur_area
+
+        arr = frame.copy()
+        h, w = arr.shape[:2]
+        if h <= 0 or w <= 0:
+            return None
+        try:
+            box = blur_area(w, h)
+            x0 = max(0, min(w, int(box.x)))
+            y0 = max(0, min(h, int(box.y)))
+            x1 = max(x0, min(w, int(box.x + box.width)))
+            y1 = max(y0, min(h, int(box.y + box.height)))
+            if x1 > x0 and y1 > y0:
+                roi = arr[y0:y1, x0:x1]
+                arr[y0:y1, x0:x1] = cv2.GaussianBlur(roi, (51, 51), 0)
+        except Exception:
+            pass
+
+        ok, buf = cv2.imencode('.png', arr)
+        if not ok:
+            return None
+        target_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = target_path.with_suffix('.tmp.png')
+        tmp.write_bytes(buf.tobytes())
+        tmp.replace(target_path)
+        return str(target_path)
+    except Exception:
+        return None
+
+
 def _is_safety_stop(exc: BaseException | None) -> bool:
     if INTERRUPTIONS.hard_stop is not None:
         return True
@@ -408,6 +455,10 @@ class AgentPlanTask(BaseTask):
                 except Exception as exc:
                     record['restore_error'] = str(exc)
 
+            final_png = _save_final_screenshot(self.executor, run_file.with_suffix('.final.png'))
+            if final_png:
+                record['final_screenshot'] = final_png
+
             record['finished_at'] = _now_iso()
             if cancelled:
                 record['state'] = 'cancelled'
@@ -422,5 +473,10 @@ class AgentPlanTask(BaseTask):
                 f'{failed} 失败（状态：{record["state"]}）'
             )
             _write_json_atomic(run_file, record)
-            _append_event(events_file, {'event': 'plan_finished', 'state': record['state'], 'summary': record['summary']})
+            _append_event(events_file, {
+                'event': 'plan_finished',
+                'state': record['state'],
+                'summary': record['summary'],
+                **({'final_screenshot': final_png} if final_png else {}),
+            })
             self.info_set('计划结果', record['summary'])

@@ -13,8 +13,48 @@ from src.agent_bridge.catalog import (
     resolve_task_name,
 )
 from src.config import GAME_CLASS, GAME_EXE, VERSION
+from src.daily_flow import consumption_plan
 from src.daily_flow.journal import ActionJournal
 from src.daily_flow.modules import training_options, training_queue, training_run
+
+
+def read_disk_version(root: Path) -> str | None:
+    """Read VERSION from src/config.py on disk without importing (detects stale MCP processes)."""
+    import re
+
+    cfg_py = Path(root) / 'src' / 'config.py'
+    if not cfg_py.is_file():
+        return None
+    try:
+        text = cfg_py.read_text(encoding='utf-8', errors='replace')
+    except OSError:
+        return None
+    match = re.search(r"^VERSION\s*=\s*['\"]([^'\"]+)['\"]", text, re.MULTILINE)
+    return match.group(1) if match else None
+
+
+def read_git_head(root: Path) -> str | None:
+    """Read current Git HEAD short hash directly from .git (zero subprocess overhead)."""
+    git_dir = Path(root) / '.git'
+    head_file = git_dir / 'HEAD'
+    if not head_file.is_file():
+        return None
+    try:
+        content = head_file.read_text(encoding='utf-8', errors='replace').strip()
+        if content.startswith('ref: '):
+            ref = content[5:].strip()
+            ref_file = git_dir / ref
+            if ref_file.is_file():
+                return ref_file.read_text(encoding='utf-8', errors='replace').strip()[:12]
+            packed = git_dir / 'packed-refs'
+            if packed.is_file():
+                for line in packed.read_text(encoding='utf-8', errors='replace').splitlines():
+                    if line.endswith(' ' + ref) and not line.startswith('#'):
+                        return line.split(' ', 1)[0][:12]
+            return None
+        return content[:12] if content else None
+    except OSError:
+        return None
 
 
 def _read_json(path: Path) -> dict[str, Any]:
@@ -41,6 +81,11 @@ def config_path(root: Path, task_name: str) -> Path:
 def _estimate_for_task(canonical: str, cfg: dict[str, Any]) -> dict[str, Any] | None:
     if canonical == 'DailyUnifiedTask':
         est = training_run.estimate(cfg, daily=True)
+        reason = est.reason
+        if consumption_plan.new_plan_active(cfg):
+            plan = consumption_plan.training_plan(cfg)
+            if plan.ok:
+                reason = None
         return {
             'text': est.text(),
             'planned_runs': est.runs,
@@ -49,7 +94,7 @@ def _estimate_for_task(canonical: str, cfg: dict[str, Any]) -> dict[str, Any] | 
             'cost_per_run': est.cost,
             'budget': est.budget,
             'reserve': est.reserve,
-            'reason': est.reason,
+            'reason': reason,
             'target': training_options.selected(cfg, daily=True),
         }
     if canonical == 'TrainingTask':
@@ -138,6 +183,27 @@ def normalize_updates(canonical: str, current: dict[str, Any], updates: dict[str
             raise ValueError(f'{canonical} 不支持 rate 参数')
         expanded[training_run.RATE] = resolve_rate(expanded.pop('rate'))
 
+    # Shorthand: all_dungeons -> DailyUnifiedTask 全部消耗清单（自动 60 优先、尾数 30）
+    if 'all_dungeons' in expanded:
+        if canonical != 'DailyUnifiedTask':
+            raise ValueError(f'{canonical} 不支持 all_dungeons 参数（仅 DailyUnifiedTask 支持全部消耗模式）')
+        raw_all = expanded.pop('all_dungeons')
+        if raw_all in (None, [], False):
+            merged[consumption_plan.TRAIN_ALL_PLAN_KEY] = '[]'
+            expanded.setdefault(training_options.AUTO, False)
+        else:
+            if not isinstance(raw_all, list) or any(not isinstance(x, str) for x in raw_all):
+                raise ValueError('all_dungeons 必须是副本名字符串列表')
+            resolved_names = [resolve_dungeon(x)[1] for x in raw_all]
+            err = consumption_plan.validate_training_all_targets(resolved_names)
+            if err:
+                raise ValueError(err)
+            merged[consumption_plan.TRAIN_ALL_PLAN_KEY] = consumption_plan.training_all_to_config(resolved_names)
+            expanded.setdefault(consumption_plan.TRAIN_MODE_KEY, consumption_plan.MODE_ALL)
+            expanded.setdefault(training_options.AUTO, True)
+            if expanded.get(consumption_plan.TRAIN_MODE_KEY) == consumption_plan.MODE_ALL:
+                expanded.setdefault(training_run.RATE, consumption_plan.RATE_AUTO)
+
     # Shorthand: dungeon -> 历练目标 + <group>
     if 'dungeon' in expanded:
         if canonical not in ('DailyUnifiedTask', 'TrainingTask'):
@@ -152,6 +218,17 @@ def normalize_updates(canonical: str, current: dict[str, Any], updates: dict[str
             expanded[group] = name
             if canonical == 'DailyUnifiedTask':
                 expanded.setdefault(training_options.AUTO, True)
+                mode_hint = expanded.get(consumption_plan.TRAIN_MODE_KEY, merged.get(consumption_plan.TRAIN_MODE_KEY))
+                rate_hint = expanded.get(training_run.RATE)
+                if (
+                    consumption_plan.TRAIN_ALL_PLAN_KEY not in updates
+                    and (
+                        expanded.get(consumption_plan.TRAIN_MODE_KEY) == consumption_plan.MODE_ALL
+                        or (rate_hint == consumption_plan.RATE_AUTO and mode_hint != consumption_plan.MODE_COUNT)
+                    )
+                ):
+                    merged[consumption_plan.TRAIN_ALL_PLAN_KEY] = consumption_plan.training_all_to_config([name])
+                    expanded.setdefault(consumption_plan.TRAIN_MODE_KEY, consumption_plan.MODE_ALL)
             elif canonical == 'TrainingTask' and 'queue' not in expanded and training_queue.ENABLE not in expanded:
                 expanded[training_queue.ENABLE] = False
 
@@ -187,6 +264,12 @@ def normalize_updates(canonical: str, current: dict[str, Any], updates: dict[str
     # Normalize 领取倍率 if passed directly with alias
     if training_run.RATE in expanded:
         expanded[training_run.RATE] = resolve_rate(expanded[training_run.RATE])
+        if canonical == 'TrainingTask' and expanded[training_run.RATE] == consumption_plan.RATE_AUTO:
+            raise ValueError(
+                'TrainingTask 仅支持固定倍率「单倍（30精力）」或「双倍（60精力）」，不支持「自动选择」。'
+                '如需按剩余精力自动先双倍(60)后单倍(30)清完体力，请使用 DailyUnifiedTask 并传 '
+                'all_dungeons=["副本名"]、历练精力消耗="全部消耗"、rate="自动选择"、允许消耗精力领奖=true。'
+            )
 
     # Validate each field against schema
     for key, value in expanded.items():
@@ -210,9 +293,21 @@ def normalize_updates(canonical: str, current: dict[str, Any], updates: dict[str
         elif ftype == 'enum':
             if value not in meta['options']:
                 raise ValueError(f'{canonical}.{key} 必须是 {meta["options"]} 之一，收到：{value!r}')
+        elif ftype == 'float':
+            if isinstance(value, bool) or not isinstance(value, (int, float)):
+                raise ValueError(f'{canonical}.{key} 必须是数字，收到：{value!r}')
+            if 'min' in meta and value < meta['min']:
+                raise ValueError(f'{canonical}.{key} 最小值为 {meta["min"]}，收到：{value}')
+            if 'max' in meta and value > meta['max']:
+                raise ValueError(f'{canonical}.{key} 最大值为 {meta["max"]}，收到：{value}')
         elif ftype == 'list[str]':
             if not isinstance(value, list) or any(not isinstance(x, str) for x in value):
                 raise ValueError(f'{canonical}.{key} 必须是字符串列表')
+            opts = meta.get('options_available')
+            if isinstance(opts, list) and opts:
+                invalid = [x for x in value if x not in opts]
+                if invalid:
+                    raise ValueError(f'{canonical}.{key} 含无效选项：{invalid}。可选：{", ".join(opts)}')
         merged[key] = value
 
     # Cross-field validation using ok-sp's native validators
@@ -340,8 +435,11 @@ def inspect_pending(root: Path) -> dict[str, Any]:
     }
 
 
+# achievement/reputation 等独立分项锁 intentionally 不列入 DailyUnifiedTask 的硬拦截作用域：
+# DailyUnifiedTask 内部会单独跳过被锁分项并继续执行其余日常模块，避免单笔分项锁阻塞整轮日常。
 _TASK_PENDING_SCOPES: dict[str, tuple[str, ...]] = {
     'DailyUnifiedTask': ('daily', 'estate', 'estate_assist', 'mail', 'signin', 'roam', 'detective', 'gift', 'training'),
+    'WeeklyReviewTask': ('weekly_review',),
     'TrainingTask': ('training',),
     'CombatTask': (),
     'CoffeeTask': ('coffee',),

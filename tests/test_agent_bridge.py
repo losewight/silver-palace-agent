@@ -11,11 +11,14 @@ from types import SimpleNamespace
 import unittest
 
 from ok.task.exceptions import TaskDisabledException
+from src.config import MANUAL_TASKS
 from src.agent_bridge.catalog import get_catalog, resolve_dungeon, resolve_rate, resolve_task_name
 from src.agent_bridge.config_manager import (
     apply_task_config,
     get_task_config,
     inspect_pending,
+    read_disk_version,
+    read_git_head,
     restore_configs,
     snapshot_configs,
 )
@@ -34,6 +37,8 @@ class AgentBridgeCatalogTests(unittest.TestCase):
     def test_aliases_resolve_canonically(self):
         self.assertEqual(resolve_task_name('一键日常'), 'DailyUnifiedTask')
         self.assertEqual(resolve_task_name('daily'), 'DailyUnifiedTask')
+        self.assertEqual(resolve_task_name('重案回顾'), 'WeeklyReviewTask')
+        self.assertEqual(resolve_task_name('weekly'), 'WeeklyReviewTask')
         self.assertEqual(resolve_task_name('刷本'), 'TrainingTask')
         self.assertEqual(resolve_task_name('红藤'), 'VineTask')
         self.assertEqual(resolve_task_name('咖啡'), 'CoffeeTask')
@@ -48,28 +53,31 @@ class AgentBridgeCatalogTests(unittest.TestCase):
             resolve_dungeon('永恒与瞬息')  # 重案回顾不可自动开战
         self.assertEqual(resolve_rate('双倍'), '双倍（60精力）')
         self.assertEqual(resolve_rate(30), '单倍（30精力）')
+        self.assertEqual(resolve_rate('auto'), '自动选择')
+        self.assertEqual(resolve_rate('自动'), '自动选择')
 
     def test_catalog_contains_all_manual_tasks(self):
         cat = get_catalog()
-        self.assertEqual(
-            set(cat['tasks'].keys()),
-            {
-                'DailyUnifiedTask',
-                'TrainingTask',
-                'CombatTask',
-                'CoffeeTask',
-                'CoffeeIdleTask',
-                'VineTask',
-                'HotelTask',
-                'BountyTask',
-                'StreetHuntTask',
-            },
-        )
+        expected = {cls_name for _, cls_name in MANUAL_TASKS}
+        self.assertEqual(set(cat['tasks'].keys()), expected)
+
+    def test_catalog_summary_and_single_task_are_compact(self):
+        summary = get_catalog(summary=True)
+        self.assertLess(len(json.dumps(summary, ensure_ascii=False)), 6000)
+        self.assertIn('field_count', summary['tasks']['DailyUnifiedTask'])
+        single = get_catalog(task='日常')
+        self.assertEqual(single['task'], 'DailyUnifiedTask')
+        self.assertIn('声望奖励', single['schema']['fields'])
+        self.assertIn('成就奖励', single['schema']['fields'])
+        self.assertIn('每日送礼', single['schema']['fields'])
+        self.assertLess(len(json.dumps(single, ensure_ascii=False)), 8000)
 
     def test_daily_and_training_catalog_live_fields(self):
         tasks = get_catalog()['tasks']
         daily = tasks['DailyUnifiedTask']['fields']
         self.assertEqual(daily['地产协助'], {'type': 'bool', 'default': False})
+        self.assertEqual(daily['声望奖励'], {'type': 'bool', 'default': True})
+        self.assertEqual(daily['成就奖励'], {'type': 'bool', 'default': True})
         self.assertEqual(daily['体力药上限（每次运行，0不用）'],
                          {'type': 'int', 'min': 0, 'max': 10, 'default': 0})
         self.assertNotIn('地产协助领奖', daily)
@@ -83,11 +91,19 @@ class AgentBridgeCatalogTests(unittest.TestCase):
         self.assertEqual(training['红圈 F 追击'], {'type': 'bool', 'default': False})
         self.assertEqual(training['体力药上限（每次运行，0不用）'],
                          {'type': 'int', 'min': 0, 'max': 10, 'default': 0})
+        self.assertIn('自动选择', daily['领取倍率']['options'])
+        self.assertEqual(training['领取倍率']['options'], ['单倍（30精力）', '双倍（60精力）'])
         hotel_fields = tasks['HotelTask']['fields']
         self.assertEqual(hotel_fields['自动续打下一难度'], {'type': 'bool', 'default': False})
         vine_fields = tasks['VineTask']['fields']
         self.assertEqual(vine_fields['快速连选多张牌'], {'type': 'bool', 'default': True})
         self.assertEqual(vine_fields['两倍速出牌'], {'type': 'bool', 'default': True})
+        coffee_idle = tasks['CoffeeIdleTask']['fields']
+        self.assertIn('部分领取次数', coffee_idle)
+        self.assertNotIn('领取次数', coffee_idle)
+        weekly = tasks['WeeklyReviewTask']['fields']
+        self.assertIn('重案回顾精力消耗', weekly)
+        self.assertIn('重案回顾阶段', weekly)
 
 
 class DailyStatusClassificationTests(unittest.TestCase):
@@ -164,6 +180,51 @@ class AgentBridgeConfigTests(unittest.TestCase):
             ],
         )
         self.assertTrue(any('同时开启' in w for w in built['warnings']))
+
+    def test_daily_all_dungeons_and_training_auto_rate_guard(self):
+        # 1. DailyUnifiedTask all_dungeons shorthand populates hidden list, enables 全部消耗 + 自动选择,
+        #    and does NOT auto-enable spending unless caller explicitly passes 允许消耗精力领奖=True.
+        res_no_auth = apply_task_config(self.root, 'DailyUnifiedTask', {'all_dungeons': ['英雄的道路']}, dry_run=True)
+        self.assertEqual(res_no_auth['config']['历练精力消耗'], '全部消耗')
+        self.assertEqual(res_no_auth['config']['领取倍率'], '自动选择')
+        self.assertTrue(res_no_auth['config']['自动历练'])
+        self.assertFalse(res_no_auth['config']['允许消耗精力领奖'])
+        self.assertEqual(json.loads(res_no_auth['config']['_历练全部消耗清单']), [{'target': '英雄的道路'}])
+
+        res_auth = apply_task_config(
+            self.root,
+            'DailyUnifiedTask',
+            {'all_dungeons': ['英雄的道路'], '允许消耗精力领奖': True},
+            dry_run=True,
+        )
+        self.assertEqual(res_auth['warnings'], [])
+        self.assertIsNone(res_auth['estimate']['reason'])
+
+        # 2. DailyUnifiedTask dungeon + rate='自动选择' auto-expands into 全部消耗
+        res_auto = apply_task_config(
+            self.root,
+            'DailyUnifiedTask',
+            {'dungeon': '英雄的道路', 'rate': '自动选择', '允许消耗精力领奖': True},
+            dry_run=True,
+        )
+        self.assertEqual(res_auto['config']['历练精力消耗'], '全部消耗')
+        self.assertEqual(json.loads(res_auto['config']['_历练全部消耗清单']), [{'target': '英雄的道路'}])
+        self.assertEqual(res_auto['warnings'], [])
+
+        # 3. TrainingTask rejects '自动选择' with an actionable hint
+        with self.assertRaises(ValueError) as ctx:
+            apply_task_config(self.root, 'TrainingTask', {'dungeon': '英雄的道路', 'rate': '自动选择'}, dry_run=True)
+        self.assertIn('all_dungeons', str(ctx.exception))
+
+        # 4. Intentional 自动历练=False in plan does not emit redundant 历练未启用 warning
+        built = build_plan_file(
+            self.root,
+            [
+                {'task': 'DailyUnifiedTask', 'overrides': {'自动历练': False}},
+                {'task': 'TrainingTask', 'overrides': {'dungeon': '英雄的道路', 'rate': '单倍', '允许消耗精力领奖': True}},
+            ],
+        )
+        self.assertFalse(any('历练未启用' in w for w in built['warnings']))
 
     def test_headless_preview_stub(self):
         stub = HeadlessPreview()
@@ -372,6 +433,237 @@ class AgentPlanTaskTests(unittest.TestCase):
             self.assertTrue(payload['archived_name'])
             self.assertTrue(payload['result_name'])
             self.assertFalse(pending_file.exists())
+
+    def test_config_set_json_file_and_stdin(self):
+        import contextlib
+        import io
+        from unittest.mock import patch
+        from src.agent_bridge import runner
+
+        payload_file = self.root / 'updates.json'
+        payload_file.write_text(json.dumps({'声望奖励': False, '成就奖励': True}, ensure_ascii=False), encoding='utf-8')
+        with patch.object(runner, 'WORKING_DIR', self.root):
+            buf_file = io.StringIO()
+            with contextlib.redirect_stdout(buf_file):
+                rc = runner.main(['config-set', '--task', 'DailyUnifiedTask', '--json-file', str(payload_file), '--dry-run'])
+            self.assertEqual(rc, 0)
+            res = json.loads(buf_file.getvalue())
+            self.assertFalse(res['config']['声望奖励'])
+            self.assertTrue(res['config']['成就奖励'])
+
+            buf_stdin = io.StringIO()
+            fake_stdin = SimpleNamespace(buffer=io.BytesIO(json.dumps({'声望奖励': True}, ensure_ascii=False).encode('utf-8')))
+            with patch.object(runner.sys, 'stdin', fake_stdin), contextlib.redirect_stdout(buf_stdin):
+                rc2 = runner.main(['config-set', '--task', 'DailyUnifiedTask', '--json', '-', '--dry-run'])
+            self.assertEqual(rc2, 0)
+            self.assertTrue(json.loads(buf_stdin.getvalue())['config']['声望奖励'])
+
+    def test_final_screenshot_saved_and_uid_blurred(self):
+        import numpy as np
+
+        frame = np.full((1080, 1920, 3), 120, dtype=np.uint8)
+        frame[1050:1070, 40:200] = (0, 255, 0)  # bright UID marker inside blur_area
+        frame[1050:1070, 40:120] = (255, 0, 0)  # high-contrast edge to verify blur changes pixels
+        built = build_plan_file(self.root, [{'task': '日常'}])
+        os.environ[PLAN_ENV] = built['plan_path']
+        os.environ[RUN_FILE_ENV] = built['run_file']
+
+        t1 = _FakeSubTask('一键日常', 'DailyUnifiedTask')
+        plan_task = self._make_plan_task([t1])
+        plan_task._executor.get_frame_snapshot = lambda: (frame, time.monotonic())
+        plan_task.run()
+
+        run_rec = json.loads(Path(built['run_file']).read_text(encoding='utf-8'))
+        final_path = Path(run_rec['final_screenshot'])
+        self.assertTrue(final_path.is_file())
+        import cv2
+        saved = cv2.imdecode(np.frombuffer(final_path.read_bytes(), dtype=np.uint8), cv2.IMREAD_COLOR)
+        self.assertEqual(saved.shape, (1080, 1920, 3))
+        # Boundary pixel x=120 inside UID box must be blended/blurred rather than pure red/green
+        self.assertNotEqual(tuple(int(v) for v in saved[1060, 120]), (0, 255, 0))
+        self.assertNotEqual(tuple(int(v) for v in saved[1060, 119]), (255, 0, 0))
+
+    def test_stale_readers(self):
+        repo_root = Path(__file__).resolve().parents[1]
+        self.assertTrue(read_disk_version(repo_root))
+        self.assertTrue(read_git_head(repo_root))
+
+    def test_wait_for_run_event_callback(self):
+        from src.agent_bridge.runner import wait_for_run
+
+        runs_dir = self.root / 'reports' / 'agent' / 'runs'
+        runs_dir.mkdir(parents=True, exist_ok=True)
+        rid = '20261228_100000_wait01'
+        run_file = runs_dir / f'{rid}.json'
+        run_file.write_text(json.dumps({
+            'run_id': rid,
+            'state': 'running',
+            'pid': os.getpid(),
+            'summary': '',
+            'steps': [{'index': 1, 'task': 'DailyUnifiedTask', 'status': 'running'}],
+        }, ensure_ascii=False), encoding='utf-8')
+        logs_dir = self.root / 'logs'
+        logs_dir.mkdir(parents=True, exist_ok=True)
+        (logs_dir / 'ok-script.log').write_text(
+            '2026-12-28 10:00:01,000 INFO FeatureSet:read_from_json spam\n'
+            '2026-12-28 10:00:02,000 INFO DailyUnifiedTask:info_set 结论 完成\n',
+            encoding='utf-8',
+        )
+
+        def _finish_soon():
+            time.sleep(0.15)
+            tmp = run_file.with_suffix('.tmp')
+            tmp.write_text(json.dumps({
+                'run_id': rid,
+                'state': 'succeeded',
+                'pid': os.getpid(),
+                'summary': '计划完成：1/1',
+                'steps': [{'index': 1, 'task': 'DailyUnifiedTask', 'status': 'succeeded', 'duration_sec': 1.2}],
+            }, ensure_ascii=False), encoding='utf-8')
+            tmp.replace(run_file)
+
+        t = threading.Thread(target=_finish_soon, daemon=True)
+        t.start()
+        t0 = time.monotonic()
+        rc, summary = wait_for_run(self.root, rid, timeout=5.0)
+        elapsed = time.monotonic() - t0
+        t.join(timeout=2)
+        self.assertEqual(rc, 0)
+        self.assertEqual(summary['state'], 'succeeded')
+        self.assertFalse(summary['timed_out'])
+        self.assertLess(elapsed, 2.0)
+        self.assertFalse(any('FeatureSet:read_from_json' in ln for ln in summary['ok_script_log_tail']))
+        self.assertTrue(any('结论 完成' in ln for ln in summary['ok_script_log_tail']))
+
+
+class AgentMcpServerWrapperTests(unittest.TestCase):
+    def _load_server(self):
+        server_path = Path(r'%USERPROFILE%\.gemini\config\mcp_servers\ok-sp-agent\server.py')
+        if not server_path.is_file():
+            self.skipTest('ok-sp-agent server.py not present')
+        spec = importlib.util.spec_from_file_location('oksp_agent_server_wrapper_test', str(server_path))
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return mod
+
+    def test_error_passthrough_and_compact_catalog_and_poll(self):
+        mod = self._load_server()
+        # 1. Invalid field returns structured error JSON instead of raising
+        err = mod.oksp_configure('DailyUnifiedTask', {'不存在字段': True}, dry_run=True)
+        self.assertFalse(err['ok'])
+        self.assertEqual(err['error_type'], 'ValueError')
+        self.assertIn('不存在字段', err['error'])
+
+        # 2. Compact catalog overview & single-task lookup
+        overview = mod.oksp_catalog()
+        self.assertIn('hint', overview)
+        self.assertIn('WeeklyReviewTask', overview['tasks'])
+        self.assertLess(len(json.dumps(overview, ensure_ascii=False)), 6000)
+        single = mod.oksp_catalog(task='DailyUnifiedTask')
+        self.assertEqual(single['task'], 'DailyUnifiedTask')
+        self.assertIn('声望奖励', single['schema']['fields'])
+
+        # 3. oksp_poll_run compact vs verbose
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            runs_dir = root / 'reports' / 'agent' / 'runs'
+            runs_dir.mkdir(parents=True)
+            rid = '20261228_000000_aaaaaa'
+            big_rec = {
+                'run_id': rid,
+                'state': 'failed',
+                'pid': 999999,
+                'current_step': 1,
+                'summary': '测试失败',
+                'final_screenshot': str(runs_dir / f'{rid}.final.png'),
+                'steps': [{
+                    'index': 1,
+                    'task': 'DailyUnifiedTask',
+                    'status': 'failed',
+                    'duration_sec': 3.5,
+                    'headline': 'h' * 500,
+                    'error': 'e' * 500,
+                    'info': {'junk': 'x' * 10000},
+                    'daily_reports': [{'path': 'p.json', 'report': {'overall_status': 'partial', 'modules': [{'module_id': 'estate', 'status': 'ok'}]}}],
+                    'pending_after': {'has_pending': True, 'records': [{'file': 'daily-pending.json'}]},
+                }],
+            }
+            (runs_dir / f'{rid}.json').write_text(json.dumps(big_rec, ensure_ascii=False), encoding='utf-8')
+            logs_dir = root / 'logs'
+            logs_dir.mkdir(parents=True)
+            log_lines = [
+                '2026-12-28 09:21:35,000 INFO TaskExecutor TrainingTask:info_set 历练导航 进入待办事项',
+                *[f'2026-12-28 09:21:36,{i:03d} INFO TaskExecutor FeatureSet:read_from_json D:\\ok-sp\\assets D:\\ok-sp\\assets\\features.json' for i in range(30)],
+                '2026-12-28 09:22:39,420 INFO TaskExecutor TrainingTask:info_set 历练精力 战斗期间自然恢复 1 点，按 100 核对',
+            ]
+            (logs_dir / 'ok-script.log').write_text('\n'.join(log_lines), encoding='utf-8')
+            old_root = mod.OK_SP_ROOT
+            mod.OK_SP_ROOT = root
+            try:
+                compact = mod.oksp_poll_run(run_id=rid)
+                self.assertEqual(compact['state'], 'failed')
+                self.assertIn('final_screenshot', compact)
+                self.assertEqual(compact['steps'][0]['daily_overall_status'], 'partial')
+                self.assertTrue(compact['steps'][0]['pending_after'])
+                self.assertTrue(any('进入待办事项' in ln for ln in compact['ok_script_log_tail']))
+                self.assertFalse(any('FeatureSet:read_from_json' in ln for ln in compact['ok_script_log_tail']))
+                self.assertLess(len(json.dumps(compact, ensure_ascii=False)), 4000)
+
+                full = mod.oksp_poll_run(run_id=rid, verbose=True)
+                self.assertIn('record', full)
+                self.assertEqual(full['record']['steps'][0]['info']['junk'], 'x' * 10000)
+                self.assertTrue(any('FeatureSet:read_from_json' in ln for ln in full['ok_script_log_tail']))
+            finally:
+                mod.OK_SP_ROOT = old_root
+
+    def test_run_plan_uses_scoped_pending_check(self):
+        from unittest.mock import patch
+        mod = self._load_server()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg_dir = root / 'configs'
+            cfg_dir.mkdir()
+            (cfg_dir / 'daily-pending-achievement.json').write_text(
+                json.dumps({
+                    'token': 'achievement:achievement-2:12345',
+                    'module_id': 'achievement',
+                    'action_id': 'achievement-2',
+                    'target_key': 'achievement_entry',
+                    'expected_page': 'menu_second',
+                    'expected_effect': '等待界面回执',
+                    'created_at': '2026-12-28T08:00:00+08:00',
+                    'uncertain': '',
+                }),
+                encoding='utf-8',
+            )
+            old_root = mod.OK_SP_ROOT
+            mod.OK_SP_ROOT = root
+            try:
+                with patch.object(mod, 'inspect_status', return_value={'oksp_processes': []}), \
+                     patch.object(mod, '_launch_elevated_runner', return_value={'pid': 12345, 'executable': 'py', 'args': []}) as mock_launch:
+                    res = mod.oksp_run_plan(steps=[{'task': 'DailyUnifiedTask', 'overrides': {'声望奖励': True}}], keep_mcp_alive=True)
+                    self.assertTrue(res['started'], res)
+                    self.assertEqual(res['scoped_ignored_pending'], 1)
+                    self.assertTrue(res['keep_mcp_alive'])
+                    self.assertIn('--keep-mcp-alive', mock_launch.call_args[0][0])
+
+                    # Hard daily-pending.json must still block!
+                    (cfg_dir / 'daily-pending.json').write_text(json.dumps({'token': 'daily:1'}), encoding='utf-8')
+                    res2 = mod.oksp_run_plan(steps=[{'task': 'DailyUnifiedTask'}])
+                    self.assertFalse(res2['started'])
+                    self.assertEqual(res2['reason'], 'pending_records_present')
+            finally:
+                mod.OK_SP_ROOT = old_root
+
+    def test_status_reports_stale_flag(self):
+        from unittest.mock import patch
+        mod = self._load_server()
+        with patch.object(mod, 'inspect_status', return_value={'ok_sp_version': mod.LOADED_VERSION}), \
+             patch.object(mod, 'read_disk_version', return_value='v9.9.9'), \
+             patch.object(mod, 'read_git_head', return_value='deadbeef0000'):
+            st = mod.oksp_status()
+            self.assertTrue(st['mcp_bridge']['stale'])
+            self.assertEqual(st['mcp_bridge']['disk_version'], 'v9.9.9')
 
 
 class NativeMcpHttpClientIntegrationTests(unittest.TestCase):
