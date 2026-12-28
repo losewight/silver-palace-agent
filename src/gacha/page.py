@@ -5,6 +5,7 @@ import time
 from PySide6.QtCore import QEvent, QPoint, QPointF, QRect, QRectF, Qt, QUrl, Signal
 from PySide6.QtGui import QDesktopServices, QPixmap, QRegion
 from PySide6.QtWidgets import QBoxLayout, QFrame, QGridLayout, QHBoxLayout, QScrollArea, QVBoxLayout, QWidget
+from shiboken6 import isValid
 
 from ok.ui.qt.kit import Button, ComboBox, Label, TabStrip, confirm, show_toast
 from ok.ui.qt.kit.dialogs import Dialog
@@ -466,12 +467,23 @@ class GachaPage(QWidget):
         for widget in (self.account, self.more if self.new else self.remove):
             widget.setEnabled(not on)
 
+    def _emit_progress(self, *args):
+        try:
+            if isValid(self):
+                self.progress.emit(*args)
+        except RuntimeError:
+            pass
+
     def _work(self, stop):
         result = Result(problem=PROBLEMS['start'])
         try:
-            result = self._import(self.store, self.progress.emit, stop)
-        finally:  # 出了没想到的错，按钮也要恢复
-            self.finished.emit(result)
+            result = self._import(self.store, self._emit_progress, stop)
+        finally:  # 出了没想到的错，按钮也要恢复；页面已销毁时不向悬空 QObject 发信号
+            try:
+                if isValid(self):
+                    self.finished.emit(result)
+            except RuntimeError:
+                pass
 
     def _show_progress(self, pool, number, count):
         text, steps = (self.when, self.steps) if self.uid else (self.empty_text, self.empty_steps)

@@ -59,15 +59,18 @@ def translate(source, text, level=logging.INFO):
         if key.startswith('结果 · '):
             return _grade(value), f'{key[5:]}：{value}'
         if value == '看到战斗，接手':
-            _fight.clear()
+            with _lock:
+                _fight.clear()
         if held := re.match(r'先让开：检测到按键或鼠标(?:持续)?按下（([^）]+)），停止输入', value):
             return WARN, f'先让开：松开{held[1]}后自动继续。没按住就按一下再松开'
         if key in _PRESSED and value.isdigit():
             name, count = _PRESSED[key], int(value)
-            if count <= _fight.get(name, 0):
-                _fight.clear()  # 次数变小：已经是另一场
-            _fight[name] = count
-            return INFO, FIGHT + '，'.join(f'{n} {_fight[n]} 次' for n in _PRESSED.values() if n in _fight)
+            with _lock:
+                if count <= _fight.get(name, 0):
+                    _fight.clear()  # 次数变小：已经是另一场
+                _fight[name] = count
+                summary = FIGHT + '，'.join(f'{n} {_fight[n]} 次' for n in _PRESSED.values() if n in _fight)
+            return INFO, summary
         if key == '取帧过慢' or key == '操作模式' and ('不会自动' in value or '要自己来' in value):
             return WARN, f'{key}：{value}'
         if key.endswith('导航'):
@@ -126,12 +129,14 @@ def alert(lines, seconds=2.):
 
     任意线程可调用。到时间自己收起，要一直显示就反复调用。返回提醒现在是否真的在屏幕上（游戏可能被别的窗口盖住）。"""
     global _alert
-    _alert = tuple(lines), time.monotonic()+seconds
-    return _alert_seen
+    with _lock:
+        _alert = tuple(lines), time.monotonic()+seconds
+        return _alert_seen
 
 
 def alerting():
-    lines, until = _alert
+    with _lock:
+        lines, until = _alert
     return lines if time.monotonic() < until else ()
 
 
@@ -150,10 +155,19 @@ def reset(title=''):
         _state['version'] += 1
 
 
+_task_names_cache = ((), {})
+
+
 def _task_name(class_name):
+    global _task_names_cache
     from ok import og
     tasks = getattr(getattr(og, 'executor', None), 'onetime_tasks', None) or ()
-    return next((t.name for t in tasks if type(t).__name__ == class_name), class_name)
+    key = tuple(id(t) for t in tasks)
+    cached_key, cached_map = _task_names_cache
+    if key != cached_key:
+        cached_map = {type(t).__name__: t.name for t in tasks}
+        _task_names_cache = (key, cached_map)
+    return cached_map.get(class_name, class_name)
 
 
 class _Feed(logging.Handler):
@@ -208,8 +222,13 @@ def _build_widget(hwnd_of_game, enabled, keys):
             global _alert_seen
             try:
                 self.notice = alerting()
-                place = self._place()
-                _alert_seen = bool(self.notice and place)
+                active = bool(self.notice or enabled())
+                desired = 250 if active else 500
+                if self.timer.interval() != desired:
+                    self.timer.setInterval(desired)
+                place = self._place() if active else None
+                with _lock:
+                    _alert_seen = bool(self.notice and place)
                 if place is None:
                     if self.isVisible():
                         self.hide()

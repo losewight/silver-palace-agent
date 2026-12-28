@@ -318,8 +318,46 @@ def build_page(window, *, online=False, client=None):
             if self.first:
                 self.first = False
                 QTimer.singleShot(0, self.fetch)
+            else:
+                self._check_plugin_state_async()
 
-        def rebuild(self, *_):
+        def _check_plugin_state_async(self):
+            from PySide6.QtCore import QObject, QRunnable, QThreadPool, Signal
+            from shiboken6 import isValid
+            if getattr(self, '_checking_state', False):
+                return
+            if not hasattr(self, '_state_signals'):
+                class StateSignals(QObject):
+                    checked = Signal(object, object)
+                self._state_signals = StateSignals(self)
+                self._state_signals.checked.connect(self._on_plugin_state)
+            if not hasattr(self, 'pool'):
+                self.pool = QThreadPool(self)
+                self.pool.setMaxThreadCount(3)
+            self._checking_state = True
+            signals = self._state_signals
+
+            def probe():
+                try:
+                    found = installed(), pending_ids()
+                except Exception:
+                    found = None
+                try:
+                    if isValid(signals):
+                        signals.checked.emit(found[0] if found else None, found[1] if found else None)
+                except RuntimeError:
+                    pass
+
+            self.pool.start(QRunnable.create(probe))
+
+        def _on_plugin_state(self, existing, pending):
+            self._checking_state = False
+            if existing is None or pending is None:
+                return
+            if self.state != (existing, pending):  # 卡片很费时，装过或删过插件才重搭
+                self.rebuild(state=(existing, pending))
+
+        def rebuild(self, *_, state=None):
             self.header_text()
             while self.cards.count():
                 widget = self.cards.takeAt(0).widget()
@@ -327,7 +365,7 @@ def build_page(window, *, online=False, client=None):
                 widget.deleteLater()
             self.rows = []
             self.cards_by_id = {}
-            existing, pending = self.state = installed(), pending_ids()
+            existing, pending = self.state = state if state is not None else (installed(), pending_ids())
             for p in sorted(self.items, key=lambda x: getattr(x, self.sort.currentData(), 0), reverse=True):
                 cloud = isinstance(p, Work)
                 card = Card()
@@ -391,8 +429,9 @@ def build_page(window, *, online=False, client=None):
                        and (not tag or tag in {t.casefold() for t in getattr(p, 'tags', ())})]
             self.offset = max(0, min(offset, ((len(matches)-1)//10)*10))
             current = matches[self.offset:self.offset+10]
+            current_set = set(current)
             for p, card in self.rows:
-                card.setVisible(p in current)
+                card.setVisible(p in current_set)
             self.prev.setVisible(self.offset > 0)
             self.next.setVisible(self.offset+10 < len(matches))
             self.count.setText(f'第 {self.offset//10+1} 页  ·  共 {len(matches)} 件作品' if matches else '没有匹配的作品，请更换关键词或分类。')
@@ -402,13 +441,15 @@ def build_page(window, *, online=False, client=None):
 
         def load_covers(self, current):
             from PySide6.QtCore import QRunnable, QThreadPool, QObject, Signal
-            # 封面只读，不占用原生管理器的安装队列。
+            from shiboken6 import isValid
+            # 封面只读，不占用原生管理器的安装队列；解码和缩放在后台线程转成 QImage。
             if not hasattr(self, 'covers'):
                 class Signals(QObject):
-                    loaded = Signal(int, bytes)
-                self.covers = Signals()
+                    loaded = Signal(int, object)
+                self.covers = Signals(self)
                 self.covers.loaded.connect(self.draw_cover)
                 self.loading = set()
+            if not hasattr(self, 'pool'):
                 self.pool = QThreadPool(self)
                 self.pool.setMaxThreadCount(3)
             for p in current:
@@ -417,23 +458,33 @@ def build_page(window, *, online=False, client=None):
                 self.loading.add(p.revision)
 
                 def read(item=p, signals=self.covers):
+                    image = None
                     try:
                         data = client.cover(item)
+                        if (len(data) >= 24 and data.startswith(b'\x89PNG\r\n\x1a\n')
+                                and int.from_bytes(data[16:20], 'big') <= 1200
+                                and int.from_bytes(data[20:24], 'big') <= 900):
+                            decoded = QImage.fromData(data, 'PNG')
+                            if not decoded.isNull():
+                                image = decoded.scaled(
+                                    QSize(224, 144),
+                                    Qt.AspectRatioMode.KeepAspectRatio,
+                                    Qt.TransformationMode.SmoothTransformation,
+                                )
                     except Exception:
-                        data = b''
-                    signals.loaded.emit(item.revision, data)
+                        image = None
+                    try:
+                        if isValid(signals):
+                            signals.loaded.emit(item.revision, image)
+                    except RuntimeError:
+                        pass
                 self.pool.start(QRunnable.create(read))
 
-        def draw_cover(self, revision, data):
+        def draw_cover(self, revision, image):
             self.loading.discard(revision)
-            if (len(data)<24 or not data.startswith(b'\x89PNG\r\n\x1a\n') or int.from_bytes(data[16:20],'big')>1200
-                    or int.from_bytes(data[20:24],'big')>900):
+            if image is None or not isinstance(image, QImage) or image.isNull():
                 return
-            image = QImage.fromData(data, 'PNG')
-            if image.isNull():
-                return
-            pix = QPixmap.fromImage(image.scaled(QSize(224,144), Qt.AspectRatioMode.KeepAspectRatio,
-                                                Qt.TransformationMode.SmoothTransformation))
+            pix = QPixmap.fromImage(image)
             pix.setDevicePixelRatio(2)
             self.images[revision] = pix
             if len(self.images)>64:

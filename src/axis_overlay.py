@@ -72,7 +72,7 @@ def places(axis, n, height, missed=None):
     return spots
 
 
-@lru_cache(maxsize=None)
+@lru_cache(maxsize=64)
 def avatar(name):
     """角色头像；没有时返回 None，用名字第一个字代替。"""
     from PySide6.QtGui import QPixmap
@@ -319,9 +319,9 @@ def _build_widget(hwnd_of_game):
             self.seen, self.rect_now, self.checked = None, None, 0.
             self.moved, self.old = 0., None  # 最近一次换步的时刻，和换步前各格的位置
             self.timer = QTimer(self)
-            self.timer.setTimerType(Qt.TimerType.PreciseTimer)
+            self.timer.setTimerType(Qt.TimerType.CoarseTimer)
             self.timer.timeout.connect(self.follow)
-            self.timer.start(100)
+            self.timer.start(200)
 
         def follow(self):
             try:
@@ -337,15 +337,22 @@ def _build_widget(hwnd_of_game):
                         self._away()
                         return
                     self._put(place)
-                if self.timer.interval() != 16:
-                    self.timer.start(16)
                 before, self.seen = self.seen, seen
                 if before is None or before.axis is not seen.axis:
                     self.moved = 0.
                 elif before.n != seen.n:
                     self.moved = now
                     self.old = places(before.axis, before.n, self.height(), before.missed)
-                if seen != before or now-self.moved <= SLIDE+.05 or seen.wrong is not None and now-seen.wrong <= RED+.05:
+                animating = (now-self.moved <= SLIDE+.05
+                             or (seen.wrong is not None and now-seen.wrong <= RED+.05))
+                if animating:
+                    if self.timer.interval() != 16:
+                        self.timer.setTimerType(Qt.TimerType.PreciseTimer)
+                        self.timer.start(16)
+                elif self.timer.interval() != 100:
+                    self.timer.setTimerType(Qt.TimerType.CoarseTimer)
+                    self.timer.start(100)
+                if seen != before or animating:
                     self.update()
             except Exception:
                 self.timer.stop()
@@ -356,8 +363,9 @@ def _build_widget(hwnd_of_game):
             if self.isVisible():
                 self.hide()
                 self.rect_now = None
-            if self.timer.interval() != 100:
-                self.timer.start(100)
+            if self.timer.interval() != 200:
+                self.timer.setTimerType(Qt.TimerType.CoarseTimer)
+                self.timer.start(200)
 
         def _put(self, place):
             if not self.isVisible():

@@ -39,7 +39,7 @@ class CloudTests(TestCase):
         good = json.dumps(record()).encode()
         bad = [good[:-1] + b',"kind":"sample","kind":"plugin","schema":1}',
                good[:-1] + b',"extra":[{"rating":NaN}]}']
-        with patch('requests.request') as send:
+        with patch('requests.Session.request') as send:
             response = send.return_value.__enter__.return_value
             response.status_code = 200
             response.iter_content.return_value = [b'{"items":[' + b','.join([*bad, good]) + b']}']
@@ -49,6 +49,8 @@ class CloudTests(TestCase):
                          b'{"items":[],"user":{"login":NaN}}'):
                 response.iter_content.return_value = [body]
                 self.assertRaises(ValueError, self.client.listing)
+            self.assertIs(self.client._session(), self.client._session())
+            self.client.close()
 
     def test_validation(self):
         for field, value in [('bytes', MAX_ZIP+1), ('hash', 'Z'*64), ('slug', 'oksp-energy'),

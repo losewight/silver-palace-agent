@@ -23,15 +23,15 @@ _FREE_TEXT = (HIDDEN, HIDDEN_WORDS, HIDDEN_LONG)
 _RECORD_FILE = (r'(?<![A-Za-z0-9_.\-\\/])(?:daily-pending[A-Za-z0-9_.-]{0,60}\.json|estate-pending\.txt)'
                 r'(?![A-Za-z0-9_.\-\\/])')
 _STAMP = (r'(?<!\d)20\d\d-[01]\d-[0-3]\d(?:[T ]\d{2}:\d{2}(?::\d{2})?(?:[+-]\d{2}:\d{2}|Z)?)?(?![\d-])')
-_KEEP = re.compile(f'{_RECORD_FILE}|{_STAMP}')
+_KEEP_SPEC = f'{_RECORD_FILE}|{_STAMP}'
 _CLAUSE = r'[^；;，。\n"\'<>|]{0,400}'  # 路径可能带空格和括号，删到分句为止
 _ID_VALUE = r'(?:\d(?:[ ,._·•-]{0,3}\d){0,40}|[A-Za-z0-9_-]{4,60})'
 # 没有冒号时，后面是状态说明的不当作名字。
 _NOT_STATE = (r'(?!(?:未登录|未知|未确认|未读到|未绑定|未设置|未显示|未通过|已登录|已绑定|失效|异常|错误|不可用|不存在'
               r'|不一致|无效|为空))')
 _NAME = r'(?:玩家名|玩家昵称|昵称|角色名|用户名|账号名?|帐号名?|username|account)'
-# 每条都限定长度，避免异常长的文字拖住界面。
-_RULES = tuple((re.compile(pattern, re.I), shown) for pattern, shown in (
+# 每条都限定长度，避免异常长的文字拖住界面。首次脱敏时再编译，降低模块冷启动耗时。
+_RAW_RULES = (
     # 识别文字没有固定格式：有标注的整段去掉。
     (r'(?:(?<!未)(?:识别到|识别为|识别成|读到)|识别文字|识别结果|识别原文|正文|OCR(?: ?(?:原文|文字|结果|全文))?)'
      r' ?[:：=“"「『][^；;\n]{0,4000}', HIDDEN_WORDS),
@@ -58,15 +58,40 @@ _RULES = tuple((re.compile(pattern, re.I), shown) for pattern, shown in (
     (r'(?:' + _NAME + r'|玩家) ?[:：=] ?[^，。；;、）)」|\n]{1,60}', HIDDEN),
     (_NAME + r' ' + _NOT_STATE + r'[^\s，。；;、）)」|]{1,60}', HIDDEN),
     (r'(?:玩家昵称|昵称|玩家名|角色名)' + _NOT_STATE + r'[^\s，。；;、（）()「」|]{1,60}', HIDDEN),
-))
+)
 # 没有标注的长数字，含用单个分隔符拆开的；带单位且不超过 8 位的是游戏内数量，保留。
-_DIGITS = re.compile(r'(?<![\d/.])\d(?:(?: - |[ ,._·•-])?\d){5,60}(?![\d/])')
-_UNIT = re.compile(r' ?(?:金币|道具|经验|足迹|精力|行程|线索|点|次|秒|分|场|个|枚|张|帧|px|%)')
-_LONG_KEY = re.compile(r'(?<![A-Za-z0-9_+=-])[A-Za-z0-9_+=-]{24,}')
-_LONG_RUN = re.compile(r'[^；;，。、：:（）()「」\n]{61,}')
-_ESCAPED = re.compile(r'%[0-9A-Fa-f]{2}')
-_INVISIBLE = re.compile('[\u200b-\u200f\u202a-\u202e\u2060-\u2064\ufeff\u00ad]')
-_DASHES = re.compile('[\u2010-\u2015\u2212]')
+_COMPILED_RULES = None
+_COMPILED_KEEP = None
+_COMPILED_REDACT_HELPERS = None
+
+
+def _get_rules():
+    global _COMPILED_RULES
+    if _COMPILED_RULES is None:
+        _COMPILED_RULES = tuple((re.compile(pattern, re.I), shown) for pattern, shown in _RAW_RULES)
+    return _COMPILED_RULES
+
+
+def _get_keep():
+    global _COMPILED_KEEP
+    if _COMPILED_KEEP is None:
+        _COMPILED_KEEP = re.compile(_KEEP_SPEC)
+    return _COMPILED_KEEP
+
+
+def _get_redact_helpers():
+    global _COMPILED_REDACT_HELPERS
+    if _COMPILED_REDACT_HELPERS is None:
+        _COMPILED_REDACT_HELPERS = (
+            re.compile(r'(?<![\d/.])\d(?:(?: - |[ ,._·•-])?\d){5,60}(?![\d/])'),
+            re.compile(r' ?(?:金币|道具|经验|足迹|精力|行程|线索|点|次|秒|分|场|个|枚|张|帧|px|%)'),
+            re.compile(r'(?<![A-Za-z0-9_+=-])[A-Za-z0-9_+=-]{24,}'),
+            re.compile(r'[^；;，。、：:（）()「」\n]{61,}'),
+            re.compile(r'%[0-9A-Fa-f]{2}'),
+            re.compile('[\u200b-\u200f\u202a-\u202e\u2060-\u2064\ufeff\u00ad]'),
+            re.compile('[\u2010-\u2015\u2212]'),
+        )
+    return _COMPILED_REDACT_HELPERS
 _DISPLAY = frozenset('，：；（）！？')  # 中文标点只影响显示，不折成半角
 DETAIL_LIMIT = 300
 _INPUT_LIMIT = 4000
@@ -74,12 +99,13 @@ _INPUT_LIMIT = 4000
 
 def _fold(text):
     """全角或变体字母、数字和路径符号折成半角，去掉不可见字符，解开百分号转义，合并连续空格。"""
+    _, _, _, _, escaped, invisible, dashes = _get_redact_helpers()
     if not text.isascii():
-        text = _DASHES.sub('-', _INVISIBLE.sub('', text))
+        text = dashes.sub('-', invisible.sub('', text))
         text = ''.join(new if char not in _DISPLAY and not char.isascii() and len(new := normalize('NFKC', char)) == 1
                        and new.isascii() else char for char in text)
     for _ in range(3):  # 多次转义也解开
-        if not _ESCAPED.search(text):
+        if not escaped.search(text):
             break
         text = unquote(text, errors='replace')
     return re.sub(r'[ \t\u3000]{2,}', ' ', text)
@@ -99,12 +125,13 @@ def redact(text, limit=None) -> str:
         kept.append(found.group())
         return f'\ue000{chr(0xe100 + len(kept) - 1)}'
 
-    text = _KEEP.sub(hold, re.sub('[\ue000-\uf8ff]', '', text))
-    for pattern, shown in _RULES:
+    digits_re, _, long_key_re, long_run_re, _, _, _ = _get_redact_helpers()
+    text = _get_keep().sub(hold, re.sub('[\ue000-\uf8ff]', '', text))
+    for pattern, shown in _get_rules():
         text = pattern.sub(shown, text)
-    text = _LONG_KEY.sub(_key, text)
-    text = _DIGITS.sub(_number, text)
-    text = _LONG_RUN.sub(HIDDEN_LONG, text)
+    text = long_key_re.sub(_key, text)
+    text = digits_re.sub(_number, text)
+    text = long_run_re.sub(HIDDEN_LONG, text)
     text = re.sub('\ue000([\ue100-\uf8ff])', lambda found: kept[ord(found.group(1)) - 0xe100], text)
     return text if limit is None or len(text) <= limit else text[:limit - 1] + '…'
 
@@ -117,7 +144,8 @@ def _key(found):
 def _number(found):
     digits = sum(char.isdigit() for char in found.group())
     amount = re.fullmatch(r'\d+|\d{1,3}(?:,\d{3})+', found.group())
-    if amount and digits <= 8 and _UNIT.match(found.string, found.end()):
+    _, unit_re, _, _, _, _, _ = _get_redact_helpers()
+    if amount and digits <= 8 and unit_re.match(found.string, found.end()):
         return found.group()
     return HIDDEN_DIGITS
 
@@ -264,7 +292,7 @@ HELD_ADVICE = '请松开提示中的键。如果没按住，逐个按一下再�
 # 共享预算（#374）已确认不够的原文，见 ResourceBudget.exhausted。
 SHARED_END = r'(?:共享额度剩余 \d+，不足 \d+|余额 \d+ 扣除 \d+ 后低于预留 \d+)'
 HOTEL_SHORT = r'(?:精力 \d+ 不够.{1,8}的 \d+|' + SHARED_END + ')'
-KNOWN = tuple((re.compile(pattern, re.S), kind, reason, action) for pattern, kind, reason, action in (
+_RAW_KNOWN = (
     # 窗口与接管
     (r'窗口遮挡或失焦仍未恢复，已复核 (?P<n>\d+) 次：.*', _F, '窗口被遮挡或不在前台，复核后仍未恢复', ''),
     (r'所选窗口不在前台，已停止输入', _F, None, ''),
@@ -677,7 +705,7 @@ KNOWN = tuple((re.compile(pattern, re.S), kind, reason, action) for pattern, kin
     (r'周本平滑转向尺寸不明|周本平滑转向步长无效|周本连续扫描尺寸不明|周本连续扫描参数无效|周本抬头尺寸不明', _S, None, ''),
     (r'周本平滑转向起点被遮挡，未调整视角|周本平滑转向鼠标未回中，未调整视角|周本连续扫描起点被遮挡，未调整视角'
      r'|周本连续扫描鼠标未到起点，未调整视角|周本抬头回中坐标核对失败或被遮挡，未调整视角|周本抬头鼠标回中未确认，未调整视角', _F, None, ''),
-))
+)
 # 与上表按同一顺序对应的次数写法。只有原文确实写了次数才显示。
 _COUNTS = {'窗口被遮挡或不在前台，复核后仍未恢复': '窗口复核 {n}/{n} 次',
            '提交前复读与已确认页面不一致，未发送': '提交前复读 {n} 次',
@@ -711,8 +739,29 @@ _TYPES = {
 }
 
 
+_COMPILED_KNOWN = None
+
+
+def _get_known():
+    global _COMPILED_KNOWN
+    if _COMPILED_KNOWN is None:
+        _COMPILED_KNOWN = tuple((re.compile(pattern, re.S), kind, reason, action)
+                                for pattern, kind, reason, action in _RAW_KNOWN)
+    return _COMPILED_KNOWN
+
+
+def __getattr__(name):
+    if name == 'KNOWN':
+        return _get_known()
+    if name == '_RULES':
+        return _get_rules()
+    if name == '_KEEP':
+        return _get_keep()
+    raise AttributeError(f'module {__name__!r} has no attribute {name!r}')
+
+
 def _match(text) -> Cause | None:
-    for pattern, kind, reason, action in KNOWN:
+    for pattern, kind, reason, action in _get_known():
         found = pattern.fullmatch(text)
         if found is None:
             continue

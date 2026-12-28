@@ -7,6 +7,7 @@ import json
 import os
 import re
 import secrets
+import threading
 
 from src import workshop as ws
 
@@ -144,6 +145,9 @@ class Client:
             raise ValueError('工坊需要 HTTPS 地址')
         directory = Path(folder or ws.ROOT.parent/'configs'/'workshop')
         self.path = directory/(sha256(self.origin.encode()).hexdigest()[:20]+'.bin')
+        self._sessions = threading.local()
+        self._session_list = []
+        self._session_lock = threading.Lock()
         self.token = ''
         if self.path.exists() and os.name == 'nt':
             try:
@@ -152,15 +156,34 @@ class Client:
             except Exception:
                 self.token = ''
 
-    def request(self, endpoint, data=None, limit=2*1024*1024, binary=False, public=False):
+    def _session(self):
         import requests
+        session = getattr(self._sessions, 'value', None)
+        if session is None:
+            session = requests.Session()
+            self._sessions.value = session
+            with self._session_lock:
+                self._session_list.append(session)
+        return session
+
+    def close(self):
+        with self._session_lock:
+            sessions, self._session_list = self._session_list, []
+        for session in sessions:
+            try:
+                session.close()
+            except Exception:
+                pass
+        self._sessions = threading.local()
+
+    def request(self, endpoint, data=None, limit=2*1024*1024, binary=False, public=False):
         headers = {'X-Workshop': '1'}
         if endpoint.startswith(('works?', 'works/', 'download/')):
             headers['X-Workshop-Types'] = '1'
         if self.token and not public:
             headers['Authorization'] = 'Bearer '+self.token
-        with requests.request('GET' if data is None else 'POST', self.origin+'/api/v1/'+endpoint,
-                              headers=headers, json=data, stream=True, timeout=(5, 18), allow_redirects=False) as res:
+        with self._session().request('GET' if data is None else 'POST', self.origin+'/api/v1/'+endpoint,
+                                     headers=headers, json=data, stream=True, timeout=(5, 18), allow_redirects=False) as res:
             if res.status_code != 200:
                 raise ValueError('请求未完成，请检查登录状态或刷新目录')
             buf = bytearray()

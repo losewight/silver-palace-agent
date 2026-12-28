@@ -819,7 +819,13 @@ def dress(win):
 
     win.look_eye = watch(win, paint)
     ground.connection = win.stack.currentChanged.connect(ground.turn)
-    restore(win, lambda: win.stack.currentChanged.disconnect(ground.connection))
+
+    def disconnect_ground():
+        conn = ground.__dict__.pop('connection', None)
+        if conn is not None:
+            win.stack.currentChanged.disconnect(conn)
+
+    restore(win, disconnect_ground)
     turned(win)
     ground.turn()
     trial = QPixmap(8, 8)  # 先画一遍，画不出来就当作没接上
@@ -852,8 +858,9 @@ def stop_turns(win):
         ground = win.ground
         ground.wait.stop()
         clock.moving.pop(ground.wide, None)
-        if hasattr(ground, 'connection'):
-            stack.currentChanged.disconnect(ground.connection)
+        conn = ground.__dict__.pop('connection', None)
+        if conn is not None:
+            stack.currentChanged.disconnect(conn)
 
 
 def undress(win):

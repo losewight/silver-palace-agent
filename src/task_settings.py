@@ -7,9 +7,12 @@
 本模块不在顶层导入 OK 或 Qt。
 """
 
+import logging
 import threading
 
 from src.task_registry import ADVANCED
+
+_log = logging.getLogger('ok')
 
 
 ADVANCED_TIP = '展开或收起不改变任何设置和运行结果；每次打开助手默认收起。'
@@ -170,7 +173,10 @@ def install():
         from ok.ui.qt.tasks.config_form import ConfigForm
     except Exception:
         return False
-    original = ConfigForm._create_config_widget
+    original = getattr(ConfigForm, '_create_config_widget', None)
+    if not callable(original):
+        _log.warning('任务设置增强跳过安装：ConfigForm 缺少 _create_config_widget')
+        return False
     if getattr(original, _MARK, False):
         return True
 
@@ -212,6 +218,23 @@ def _install_assists():
     """两个界面的列表和详情共用同一个开关入口。恢复配置和刷新页面时不会调用它。"""
     from ok.ui.qt.tasks import tasks_page as base
     from src.start_queue import start_watching
+
+    required = (
+        (base, 'set_trigger_enabled'),
+        (base, 'communicate'),
+        (getattr(base, 'TaskRow', None), 'refresh'),
+        (getattr(base, 'TaskDetail', None), 'refresh'),
+        (getattr(base, 'TasksPage', None), '__init__'),
+        (getattr(base, 'TasksPage', None), 'dispose'),
+    )
+    for owner, name in required:
+        if owner is None or not hasattr(owner, name):
+            _log.warning('实时辅助入口跳过安装：tasks_page 缺少 %s', name)
+            return False
+    paused = getattr(base.communicate, 'executor_paused', None)
+    if not (callable(getattr(paused, 'connect', None)) and callable(getattr(paused, 'disconnect', None))):
+        _log.warning('实时辅助入口跳过安装：executor_paused 信号不兼容')
+        return False
 
     switch = base.set_trigger_enabled
     refresh_row, refresh_detail = base.TaskRow.refresh, base.TaskDetail.refresh
@@ -257,6 +280,7 @@ def _install_assists():
     base.set_trigger_enabled = set_enabled
     base.TaskRow.refresh, base.TaskDetail.refresh = row_status, detail_status
     base.TasksPage.__init__, base.TasksPage.dispose = build, close
+    return True
 
 
 CATEGORIES = {'On-demand': '日常与单项', 'Triggers': '实时辅助'}
@@ -265,8 +289,12 @@ CATEGORIES = {'On-demand': '日常与单项', 'Triggers': '实时辅助'}
 def name_categories():
     """任务页的两大类用本助手的叫法。"""
     from ok.ui.qt.tasks import tasks_page
-    original = tasks_page._t
+    original = getattr(tasks_page, '_t', None)
+    if not callable(original):
+        _log.warning('任务分类命名跳过安装：tasks_page 缺少 _t')
+        return False
     tasks_page._t = lambda context, text: (CATEGORIES.get(text) if context == 'TasksPage' else None) or original(context, text)
+    return True
 
 
 def install_advanced():
@@ -274,9 +302,13 @@ def install_advanced():
     from ok.ui.qt.tasks import tasks_page as base
     from src.task_registry import advanced_task
 
-    original = base.TasksPage._build_filters
+    page_cls = getattr(base, 'TasksPage', None)
+    original = getattr(page_cls, '_build_filters', None)
+    if not callable(original) or not callable(getattr(base, 'TaskSection', None)):
+        _log.warning('高级分组跳过安装：tasks_page 缺少 _build_filters 或 TaskSection')
+        return False
     if getattr(original, _MARK, False):
-        return
+        return True
 
     def build(page):
         original(page)
