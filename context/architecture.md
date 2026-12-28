@@ -10,7 +10,8 @@
 - `src/child_start.py`：子会话里的游戏启动与启动后的自动进入；启动器命令只经 `StartRequest.send` 发送。从点「开始」到任务可以运行，F10 只由这里的 `F10Watch` 记录：每个环节先 `hold()`，前一环节再 `release()`，新增环节也要这样接上。`RunHandover` 接着记到任务第一次取得子会话输入驱动，任务结束时一定关闭。
 - `src/title_readonly.py` 提供标题与任务起始页的只读判断。本机由 `src/launcher.py` 处理登录，子会话由 `_wrap_prepare_task_for_run` 调用 `src/child_title.py`。两端各自控制输入，调整识别时一起复核。
 - `src/windows.py`：自动绑定游戏窗口；只在自动任务运行时创建带窗口校验的键鼠实例。升级 ok-script 时复核其中替换的窗口元数据查询。
-- `src/tasks/` 中的任务由 OK 注册。同一文件可以有多个入口，例如 `ActivityTask.py` 中的咖啡工坊、速清空闲行程和红藤秘弈。骑术已移除，旧计划仍会被拒绝，旧待核记录仍可核对和归档。
+- `src/tasks/` 中的任务由 OK 注册（当前 10 个 `MANUAL_TASKS` 见 `src/task_registry.py`）。同一文件可以有多个入口，例如 `ActivityTask.py` 中的咖啡工坊、速清空闲行程和红藤秘弈。骑术已移除，旧计划仍会被拒绝，旧待核记录仍可核对和归档。
+- `src/agent_bridge/`：本机 Agent/MCP 编排桥接与配置管理（`catalog`/`config_manager`/`plan_task`/`runner`）。
 
 ## 启动入口的协作边界
 
@@ -42,7 +43,7 @@
 ## 测试
 
 - 离线单测：`py -3.12 -m unittest discover -s tests -v`（Windows x64，CPython 3.12）。
-- 合成窗口与回放工具在 `tools/`（如 `mail_synthetic_window.py`、`signin_synthetic_window.py`、`combat_replay.py`）。实测范围见 `TEST-RESULT.txt`。
+- 合成窗口与回放工具在 `tools/`（如 `mail_synthetic_window.py`、`signin_synthetic_window.py`、`combat_replay.py`）。历史版本实测范围见 `TEST-RESULT.txt`（仅覆盖 `v0.0.4`–`v0.0.29`，较当前版本陈旧）。
 
 ## 本地、不入库
 

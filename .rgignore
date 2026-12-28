@@ -1,0 +1,3 @@
+# Exclude historical Issue task folders from default ripgrep searches.
+# Files remain intact on disk per tasks/README.md; use `rg --no-ignore` to search them.
+tasks/
