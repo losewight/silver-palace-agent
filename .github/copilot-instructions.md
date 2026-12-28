@@ -1,3 +1,7 @@
-# OK-SP 开发入口
+# OK-SP 入口重定向
 
-先读 [AGENTS.md](../AGENTS.md) 和 [CONTRIBUTING.md](../CONTRIBUTING.md)。改代码前按 [架构边界](../docs/architecture.md) 核对调用方、验证范围及已有任务分工。长期规则统一维护在上述文件。
+本项目由大模型全权操作与维护，**唯一权威文档（SSoT）**位于：
+
+- [`.agents/skills/ok-sp-automation/SKILL.md`](../.agents/skills/ok-sp-automation/SKILL.md)
+
+代码路由与架构边界按需查 [`context/INDEX.md`](../context/INDEX.md) 与 [`docs/architecture.md`](../docs/architecture.md)；本文件不维护第二套规范。

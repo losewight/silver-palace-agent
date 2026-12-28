@@ -9,7 +9,7 @@
 1. **识别与决策层（纯函数/无副作用）**：`estate_reader.py`、`vine_engine/*`、`hotel_{entry,door,cards,roster,strategy,special}.py`、`training_{catalog,level,combat_nav,queue}.py`、`roam_paging.py`、`char_recog.py`、`exploration/*`——输入归一化 `1920×1080` BGR 帧或状态，仅输出下一步意图。
 2. **协议与编排层（`src/daily_flow/`）**：`contracts.py` 定义 `EvidenceLevel` / `ModuleStatus` / `ActionPlan` / `ModuleResult`；`DailyOrchestrator` 串联模块、恢复与交接；`ActionGateway` 是唯一动作提交点。
 3. **安全护栏层**：四大守门员——`WindowLeaseManager`（单飞互斥）、`ActionJournal`（提交前 fsync 落盘待核验）、`FrameGate`（拒收旧帧/共用内存帧/分辨率突变）、`LiveInput` / `EstateInput`（F10 + 身份 + 前台/遮挡核验）。
-4. **入口与外部桥接层**：`main.py`（GUI/CLI）、`src/tasks/*.py`（10 大 `MANUAL_TASKS`）、`src/agent_bridge/*`（自然语言编排 + MCP 对接）。
+4. **入口与外部桥接层**：`main.py`（GUI/CLI）、`src/tasks/*.py`（11 大 `MANUAL_TASKS`）、`src/agent_bridge/*`（自然语言编排 + MCP 对接）。
 
 ## 2. 四条核心调用链
 
@@ -51,7 +51,7 @@ DailyUnifiedTask.run()
      └─ DailyReport.save() -> reports/daily/YYYY-MM-DD-<id>.json
 ```
 
-### D. 10 大对外手动任务（`src/task_registry.py:57-66` / `src/config.py:MANUAL_TASKS`）
+### D. 11 大对外手动任务（`src/task_registry.py:57-67` / `src/config.py:MANUAL_TASKS`）
 | 任务类 | 分组 | 旧编号 | 说明（实时字段以 `oksp_catalog()` 为准） |
 | :--- | :--- | :---: | :--- |
 | `DailyUnifiedTask` | 日常 | `-t 1`（原普通入口） | 一键日常（含地产/协助/邮件/声望/成就/漫游/侦探行令/可选自动历练与 `all_dungeons`） |
@@ -60,10 +60,11 @@ DailyUnifiedTask.run()
 | `TrainingTask` | 角色培养 | `-t 7` | 自动历练（单本或队列，单/双倍倍率，支持场数/预算/预留） |
 | `CoffeeTask` | 古董币获取 | `-t 3` | 咖啡工坊（`ActivityTask`，`领取次数` 0=免费，>0 耗空闲行程） |
 | `CoffeeIdleTask` | 古董币获取 | — | 速清空闲行程（`ActivityTask`，20 点/次领 20000 古董币） |
-| `VineTask` | 古董币获取 | `-t 4` | 红藤秘弈（`ActivityTask`，0=免费，>0 耗空闲行程，含 E_s / MC 策略） |
+| `VineTask` | 古董币获取 | `-t 4` | 红藤秘弈（`ActivityTask`，0=免费，>0 耗空闲行程，含 E_s / MC / 高分稳过策略） |
 | `HotelTask` | 其他/培养 | `-t 8` | 希尔伯特旅馆（实验；自动登记、选卡、战斗、退房，0 精力） |
 | `BountyTask` | 古董币获取 | — | 自动悬赏（接取并完成告示板悬赏） |
 | `StreetHuntTask` | 古董币获取 | — | 自动刷狼人（在街上寻找伪装者） |
+| `GatherTask` | 角色培养 | — | 自动采集（实验；仅前台运行，自录路线沿途捡材料） |
 
 > 另有专页任务 `GachaTask`（`PAGE_TASKS`）与常驻辅助 `CombatAssist` / `AxisTask` / `StoryAssist` / `TravelAssist`（`ASSIST_TASKS`）；旧独立地产与骑术入口已下线拒绝启动。
 
@@ -73,7 +74,7 @@ DailyUnifiedTask.run()
 `python/`（内嵌 Python 3.12）、`main.py`、`src/`、`assets/`（`features.json` + `templates.sha256` + 被忽略的 PNG）、`cache/`、`configs/`、`context/`、`docs/`、`reports/`（`daily/`、`agent/`）、`screenshots/`（含 `error/`）、`logs/`（含 `mcp/`）、`tasks/`（上游 Issue 记录，`.rgignore` 默认排除搜索）、`tests/`、`tools/`。
 
 ### 3.2 顶层 `src/`
-- **配置与入口**：`config.py`（`VERSION`/`GAME_EXE`/`GAME_CLASS`/`blur_area`）、`task_registry.py`（10 `MANUAL` 登记单源）、`task_settings.py`、`wgc_compat.py`。
+- **配置与入口**：`config.py`（`VERSION`/`GAME_EXE`/`GAME_CLASS`/`blur_area`）、`task_registry.py`（11 `MANUAL` 登记单源）、`task_settings.py`、`wgc_compat.py`。
 - **启动与窗口输入**：`launcher.py`、`game_start.py`、`windows.py`、`estate_live.py`（`LiveInput`/身份校验/失焦拉回）、`estate_input.py`（`estate-pending.txt` 独占锁）、`startup_resize.py`。
 - **视觉与分辨率**：`resolution.py`、`template_scale.py`、`vision.py`。
 - **只读/UI/离线**：`connection_check.py`、`overview.py`（Qt 总览与待核验归档）、`preview.py`、`offline.py`、`estate_local.py`、`estate_window.py`、`estate.py`/`estate_reader.py`/`estate_run.py`、`daily.py`/`read_daily.py`/`mail.py`/`signin.py`/`rewards.py`/`training.py`/`rounds.py`/`inspection.py`。
@@ -91,12 +92,12 @@ DailyUnifiedTask.run()
 - （已移除的骑术玩法入口在 `src/daily_flow/modules/` 下已无 `riding*.py` 文件；旧计划仍被拒绝。）
 
 ### 3.4 `src/agent_bridge/` 与外部生态
-- `catalog.py`：动态内省全部 **10** 个 `MANUAL_TASKS`（别名/副本/倍率解析，支持 `summary` / `task` / `include_descriptions`）。
+- `catalog.py`：动态内省全部 **11** 个 `MANUAL_TASKS`（别名/副本/倍率解析，支持 `summary` / `task` / `include_descriptions`）。
 - `config_manager.py`：原子读写、`dry_run` 估算、快照回滚、`inspect_status`、磁盘版本/HEAD 陈旧探测、`all_dungeons` 速写。
 - `plan_task.py`：`AgentPlanTask`（多任务串联、每步 `blocking_pending_for_tasks` 硬检、脱敏 `final_screenshot`、`restore_configs_after`）。
 - `runner.py`：CLI 子命令 `status` / `catalog` / `config-get` / `config-set`（`--json -` / `--json-file`）/ `run-plan`（`--keep-mcp-alive`）/ `serve-mcp` / `archive-pending`（`--confirmed`）/ `wait-run`（Windows 内核事件等待）。
 - `headless_stub.py`：无 Qt 环境下替代 `src.preview.Preview`。
-- 外部 MCP：`%USERPROFILE%\.gemini\config\mcp_servers\ok-sp-agent\server.py`；权威 Skill：`D:\ok-sp\.agents\skills\ok-sp-automation\SKILL.md`。
+- 外部 MCP：`%USERPROFILE%\.gemini\config\mcp_servers\ok-sp-agent\server.py`；唯一权威文档：`D:\ok-sp\.agents\skills\ok-sp-automation\SKILL.md`。
 
 ### 3.5 `tools/` 辅助工具
 `run_tests_parallel.py`（并发单测）、`build_portable.py`、`verify_release.py`（校验 `assets/templates.sha256`）、`pr_recheck.py`、`hotel_replay_bench.py`、`offline_replay.py`、`combat_replay.py`、`explore_replay.py`、`training_signals.py`、`check_local_input.py`、`mail_synthetic_window.py`、`signin_synthetic_window.py`、`linux_tests/`。

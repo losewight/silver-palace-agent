@@ -1,3 +1,7 @@
-# OK-SP 开发入口
+# OK-SP 入口重定向
 
-先读根目录 [AGENTS.md](AGENTS.md)，再通过 [context/INDEX.md](context/INDEX.md) 按需查找笔记（改代码前读精简核心 [AI_CODEBASE_MANUAL.md](context/AI_CODEBASE_MANUAL.md)）。改依赖或公共边界时核对 [架构边界](docs/architecture.md) 与 [CONTRIBUTING.md#架构自检](CONTRIBUTING.md#架构自检)；涉及战斗或模板提交时再分别查阅 `#战斗改动` / `#游戏识别模板`。长期规则统一维护在上述文件。
+本项目由大模型全权操作与维护，**唯一权威文档（SSoT）**位于：
+
+- [`.agents/skills/ok-sp-automation/SKILL.md`](.agents/skills/ok-sp-automation/SKILL.md)
+
+使用、待核验处理、授权、二开与测试规范一律以该文件为准；代码路由与台账按需查 [`context/INDEX.md`](context/INDEX.md)。

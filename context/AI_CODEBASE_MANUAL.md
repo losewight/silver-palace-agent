@@ -1,20 +1,19 @@
 # ok-sp AI 代码库手册（精简核心索引）
 
-> **目标读者**：接手排障、运行或二开的 AI Agent。本文件控制在 **≤12 KB（单次 `read_file` 可完整读完）**，只留路由、红线、测试矩阵与活跃陷阱。长期规则见 [AGENTS.md](../AGENTS.md)，历史决策见 [decisions.md](decisions.md)。
+> **目标读者**：接手排障、运行或二开的 AI Agent。本文件控制在 **≤12 KB（单次 `read_file` 可完整读完）**，只留路由、代码安全锚点、测试矩阵与活跃陷阱；**所有使用与维护规则的唯一权威源是 [`.agents/skills/ok-sp-automation/SKILL.md`](../.agents/skills/ok-sp-automation/SKILL.md)**，历史决策见 [decisions.md](decisions.md)。
 
 ```yaml
-doc_version: 3.0
-upstream_baseline: ok-sp upstream/main @ b3a540f (v0.0.39)
+doc_version: 3.1
+upstream_baseline: ok-sp upstream/main @ 3491e58 (v0.0.41+)
 last_verified_date: 2026-12-28
 working_root: D:\ok-sp
 embedded_python: D:\ok-sp\python\python.exe
 external_mcp_server: %USERPROFILE%\.gemini\config\mcp_servers\ok-sp-agent\server.py
 authoritative_skill: D:\ok-sp\.agents\skills\ok-sp-automation\SKILL.md
-global_skill_pointer: %USERPROFILE%\.gemini\config\skills\ok-sp-automation\SKILL.md
 ```
 
 **按需扩展阅读**（不要默认全读）：
-- [module_map.md](module_map.md)：架构分层、4 条核心调用链、10 个 `MANUAL_TASKS` 清单、全仓模块职责地图。
+- [module_map.md](module_map.md)：架构分层、4 条核心调用链、11 个 `MANUAL_TASKS` 清单、全仓模块职责地图。
 - [local_overrides.md](local_overrides.md)：本机二开改动台账（`U1` / `L1`–`L10`）与上游升级自查表。
 - [maintenance_log.md](maintenance_log.md)：实机运行规范、阶段验证快照与最近 15 条维护变更日志。
 
@@ -42,7 +41,7 @@ global_skill_pointer: %USERPROFILE%\.gemini\config\skills\ok-sp-automation\SKILL
 | 战斗、打轴、历练（单本/队列） | `src/tasks/{CombatTask,AxisTask,TrainingTask}.py`, `src/daily_flow/modules/{combat,training_run,training_queue}.py` | `test_combat.py`, `test_combat_entries.py`, `test_axis_task.py`, `test_training_run.py`, `test_training_queue.py` |
 | 咖啡/速清 & 红藤（MC / E_s） | `src/tasks/ActivityTask.py`, `src/daily_flow/modules/{coffee*,vine*}.py`, `src/daily_flow/vine_engine/` | `test_coffee.py`, `test_vine.py`, `test_vine_strategy.py`, `test_vine_mc.py`, `test_vine_speedup.py` |
 | 旅馆（选人/选卡/寻门/退房） | `src/tasks/HotelTask.py`, `src/daily_flow/modules/hotel*.py`, `src/daily_flow/{char_catalog,char_recog}.py` | `test_hotel_entry.py`, `test_hotel_door.py`, `test_hotel_flow.py`, `test_hotel_roster_and_strategy.py` |
-| 悬赏 / 狼人 / 抽卡专页 | `src/tasks/{BountyTask,StreetHuntTask,GachaTask}.py` | `test_architecture_entries.py` |
+| 悬赏 / 狼人 / 自动采集 / 抽卡专页 | `src/tasks/{BountyTask,StreetHuntTask,GatherTask,GachaTask}.py` | `test_bounty.py`, `test_gather.py`, `test_architecture_entries.py` |
 | Agent 编排、MCP 桥接、配置 API | `src/agent_bridge/{catalog,config_manager,plan_task,runner,headless_stub}.py` | `test_agent_bridge.py` |
 | 探索小地图定位（只读实验） | `src/daily_flow/modules/exploration/{geo,locate,pack,replay}.py` | `test_explore_locate.py`, `test_explore_map.py` |
 | 模板缩放、OCR、失败摘要、UI | `src/{template_scale,overview}.py`, `src/daily_flow/{ocr,template_match,failure,stop_outcome,report}.py` | `test_template_scales.py`, `test_failure_messages.py`, `test_stop_outcome.py` |
@@ -52,7 +51,7 @@ global_skill_pointer: %USERPROFILE%\.gemini\config\skills\ok-sp-automation\SKILL
 ## 2. 运行环境与目录红线
 
 - **工作目录 / Python**：`D:\ok-sp`；`D:\ok-sp\python\python.exe`（Python 3.12，含 `ok-script 3.0.26`、`mcp`、`cv2`、`onnxocr-ppocrv6`、`pywin32`、`openvino`）。
-- **本机已扁平化并启用 Git（`main`）**：`main.py` 设置 `OK_DISABLE_PYAPPIFY=1`；上游便携包从顶层 `ok-sp.exe` 启动（见 `AGENTS.md`），本机源码态已移除 `ok-sp.exe` 与 PyAppify 更新器。
+- **本机已扁平化并启用 Git（`main`）**：`main.py` 设置 `OK_DISABLE_PYAPPIFY=1`；本机源码态已移除 `ok-sp.exe` 与 PyAppify 更新器。
 - **不入库 / 脱敏目录**（已 `.gitignore`）：`python/`、`configs/`、`logs/`、`screenshots/`、`reports/`、`cache/`（可能含账号/UID/个人配置，禁公开或提交）。
 - **跨平台导入纪律**：新模块**不得在顶层**导入 `win32api`/`win32gui`/`psutil`/`ok`/`PySide6`，改为函数内延迟导入（除非列入 `tests/test_platform_imports.py` 的 `NEEDS_PLATFORM`）。
 - **搜索降噪**：根目录 `.rgignore` 默认排除 `tasks/`（不删除原文件）；需查旧任务卡用 `rg --no-ignore`。
@@ -65,10 +64,7 @@ global_skill_pointer: %USERPROFILE%\.gemini\config\skills\ok-sp-automation\SKILL
 2. **F10 最高优先级急停**：虚拟键码 `0x79`，贯穿启动等待、失焦拉回、光标归位、持键与复核；按下立即 `hard_stop`。
 3. **窗口身份绑定**：校验 `hwnd / pid / create_time / exe(SilverPalaceClient-Win64-Shipping.exe) / class(UnrealWindow) / title(SilverPalace) / client_size`；仅 16:9（偏差 ≤0.5%，`200·|9w−16h| ≤ 16h`）且 `1280×720..3840×2160` 允许输入。
 4. **绝不盲点遮挡物**：点击前 `WindowFromPoint` 必须命中已绑定 `hwnd`；非置顶遮挡仅按安全配置尝试拉回前台，置顶遮挡抛 `WindowTemporarilyBlocked` 暂缓。
-5. **待核验账本（与 `AGENTS.md`、`SKILL.md §0` 统一口径）**：
-   - 文件：`configs/daily-pending.json`、`configs/estate-pending.txt`、分项锁 `daily-pending-coffee.json` / `daily-pending-vine-shop.json` / `daily-pending-achievement.json` / `daily-pending-reputation.json`、全局保护锁 `daily-pending-blocked-*.json` / `daily-pending-archiving-*.json`。
-   - **已证实未发生领奖/扣费**（须同时核查 JSON + 日志 + 终态/错误截图，如仅点导航键打开突破页、零领奖输入）：可按授权通过受支持 CLI 归档：`runner.py archive-pending --file <name> --confirmed`。
-   - **证据不足或结果不明**（缺截图、领奖键已点但无回执）：**严禁自动删除、修改、清除或绕过**；保留锁定供人工在游戏内核账后经 `ok-sp` UI「待核验记录」（`src/overview.py`）归档。`blocks_all_inputs: false` 分项锁不阻断其他模块。
+5. **待核验锁文件**（`configs/daily-pending.json`、`estate-pending.txt`、`daily-pending-{coffee,vine-shop,achievement,reputation,estate-assist}.json`、`daily-pending-{blocked,archiving}-*.json`）：归档/授权/局内作用域规则见唯一权威文档 [SKILL.md §0](../.agents/skills/ok-sp-automation/SKILL.md)，本索引不复写细则。
 6. **帧独立性与隐私脱敏**：`FrameGate` 拒收复用缓冲区（`np.may_share_memory`）与非递增时间戳；`blur_area` 遮挡左下 UID，无法确认无留边时输出占位图。
 
 ---
@@ -114,3 +110,4 @@ $PY = 'D:\ok-sp\python\python.exe'
 11. **`check_overlay_close` 也检查 `legacy_path`**：局部待核验隔离须同时在 `has_pending`、`pending_message`、`check_overlay_close` 放行 `estate-pending.txt`。
 12. **`enable_mcp=True` 偶发 pydantic 循环导入**：`create_mcp_app` 启动时序偶发（进程停在 `connecting`），直接重试 `oksp_run_plan`，勿手改运行记录。
 13. **常驻 MCP 进程缓存启动时模块与 schema**：中途改代码或切提交后检查 `oksp_status().mcp_bridge.stale`；为 `true` 时重启 MCP 或走 CLI `runner.py`。
+14. **勿用系统 `py -3`（3.14）跑架构自检**：`tests.test_architecture` 在 Python 3.14 会报 `catalog.py:0 ['__conditional_annotations__']` 伪错，统一用 `D:\ok-sp\python\python.exe`（3.12.10）。
