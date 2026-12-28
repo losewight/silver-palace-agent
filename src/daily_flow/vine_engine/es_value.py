@@ -6,7 +6,198 @@ from functools import lru_cache
 import random
 from . import advise
 from . import market
+from . import mc_adapter
+from . import mc_models
+from . import mc_solver
 from . import rollout as mc
+
+_R_STR = '23456789TJQKA'
+_S_STR = 'RSFM'
+_CARD_TO_CID = {r + s: (i << 2) | j for i, r in enumerate(_R_STR) for j, s in enumerate(_S_STR)}
+_CID_TO_CARD = tuple(r + s for r in _R_STR for s in _S_STR)
+_GAME_SUIT_ORDER = mc_solver._GAME_SUIT_ORDER
+_SMEARED_SUIT_IDX = mc_solver._SMEARED_SUIT_IDX
+_STRAIGHT_MASKS_SET = mc_solver._STRAIGHT_MASKS_SET
+_JUMP_MASKS_SET = mc_solver._JUMP_MASKS_SET
+_PAIR_HTS = frozenset((1, 2, 3, 6, 7))
+_KNOWN_SCORING_NAMES = frozenset(
+    set(mc_adapter.ITEM_TO_RULE) | set(mc_adapter.LOCAL_RULES) | set(mc_adapter.CROWN_FLAGS)
+    | {'特权', '白银生长'}
+)
+
+
+def _order_cid(cid):
+    return (-(cid >> 2), _GAME_SUIT_ORDER[cid & 3])
+
+
+def _five_alike_cids(cids):
+    if len(cids) != 5:
+        return False
+    r0 = cids[0] >> 2
+    return all((c >> 2) == r0 for c in cids[1:])
+
+
+def _proposals_cids(hand_cids, alliance, jump):
+    """Exact integer-CID equivalent of rollout.proposals(hand, owned)."""
+    ranks = {}
+    suits = {}
+    for c in hand_cids:
+        r = c >> 2
+        g = ranks.get(r)
+        if g is None:
+            ranks[r] = [c]
+        else:
+            g.append(c)
+        s = c & 3
+        sk = (0 if s in (0, 3) else 1) if alliance else s
+        sg = suits.get(sk)
+        if sg is None:
+            suits[sk] = [c]
+        else:
+            sg.append(c)
+    out = [hand_cids[:1]]
+    out.append(hand_cids[:4] if _five_alike_cids(hand_cids[:5]) else hand_cids[:5])
+    pairs = []
+    for g in ranks.values():
+        gl = len(g)
+        if gl >= 2:
+            pairs.append(g)
+            out.append((g[0], g[1]))
+            if gl > 2:
+                out.append(tuple(g[:4]))
+    npairs = len(pairs)
+    for i in range(npairs):
+        a = pairs[i]
+        a2 = (a[0], a[1])
+        a3 = (a[0], a[1], a[2]) if len(a) >= 3 else None
+        for j in range(i + 1, npairs):
+            b = pairs[j]
+            b2 = (b[0], b[1])
+            out.append(a2 + b2)
+            if a3 is not None:
+                out.append(a3 + b2)
+            if len(b) >= 3:
+                out.append(a2 + (b[0], b[1], b[2]))
+    for sg in suits.values():
+        if len(sg) >= 5 and not _five_alike_cids(sg[:5]):
+            out.append(tuple(sg[:5]))
+    high = [g[0] for g in ranks.values()]
+    nh = len(high)
+    step = 8 if jump else 4
+    for start in range(nh - 4):
+        if (high[start] >> 2) - (high[start + 4] >> 2) <= step:
+            out.append(tuple(high[start:start + 5]))
+    if 12 in ranks and nh >= 5:
+        gap = 2 if jump else 1
+        prev = -1
+        ok = True
+        for c in reversed(high[-4:]):
+            rv = c >> 2
+            if rv - prev > gap:
+                ok = False
+                break
+            prev = rv
+        if ok:
+            out.append((high[0], *high[-4:]))
+    return tuple(out)
+
+
+def _classify_cids(cids, smeared, jump, splash):
+    """Exact integer-CID equivalent of advise.evaluate's hand/scoring-card selection."""
+    k = len(cids)
+    rmask = 0
+    rcnt = [0] * 13
+    s0 = _SMEARED_SUIT_IDX[cids[0] & 3] if smeared else (cids[0] & 3)
+    is_flush = (k == 5)
+    c1 = c2 = 0
+    c1_ri = -1
+    for cid in cids:
+        ri = cid >> 2
+        c = rcnt[ri] + 1
+        rcnt[ri] = c
+        rmask |= (1 << ri)
+        if c > c1:
+            if ri != c1_ri:
+                c2 = c1
+            c1 = c
+            c1_ri = ri
+        elif c > c2:
+            c2 = c
+        if is_flush:
+            sg = _SMEARED_SUIT_IDX[cid & 3] if smeared else (cid & 3)
+            if sg != s0:
+                is_flush = False
+    is_straight = (k == 5 and (rmask in _STRAIGHT_MASKS_SET or (jump and rmask in _JUMP_MASKS_SET)))
+    dr = rmask.bit_count()
+    if is_flush and is_straight:
+        return 8, cids, True, 0
+    if c1 == 4:
+        sc = cids if splash else tuple(c for c in cids if rcnt[c >> 2] == 4)
+        return 7, sc, False, 0 if splash else k - len(sc)
+    if c1 == 3 and c2 == 2:
+        return 6, cids, False, 0
+    if is_flush:
+        return 4, cids, dr == 5, 0
+    if is_straight:
+        return 5, cids, True, 0
+    if c1 == 3:
+        sc = cids if splash else tuple(c for c in cids if rcnt[c >> 2] == 3)
+        return 3, sc, False, 0 if splash else k - len(sc)
+    if c1 == 2 and c2 == 2:
+        sc = cids if splash else tuple(c for c in cids if rcnt[c >> 2] == 2)
+        return 2, sc, False, 0 if splash else k - len(sc)
+    if c1 == 2:
+        sc = cids if splash else tuple(c for c in cids if rcnt[c >> 2] == 2)
+        return 1, sc, False, 0 if splash else k - len(sc)
+    if splash:
+        return 0, cids, len(cids) >= 2, 0
+    hi = cids[0]
+    hi_ri = hi >> 2
+    for c in cids[1:]:
+        ri = c >> 2
+        if ri > hi_ri:
+            hi = c
+            hi_ri = ri
+    return 0, (hi,), False, k - 1
+
+
+def _can_use_fast_scorer(st):
+    knowers = st['knowers']
+    names = {k.get('name', '') for k in knowers}
+    ids = {k.get('id') for k in knowers}
+    # 孪生之冠在含重复牌或同盟的同族下也会 +50（_FastHandScorer 只认 _HT_IS_PAIR）；苦修涉浮点 +1e-9 舍入。
+    if '孪生之冠' in names or '苦修' in names:
+        return False
+    if ('同盟' in names) != ('alliance' in ids) or ('辐射' in names) != ('radiate' in ids):
+        return False
+    for k in knowers:
+        nm = k.get('name', '')
+        if nm not in _KNOWN_SCORING_NAMES:
+            return False
+        blue = k.get('blue', 0) or 0
+        red = k.get('red', 0) or 0
+        mult = k.get('mult', 1)
+        joy = k.get('joy', 1)
+        if (isinstance(blue, bool) or isinstance(red, bool) or isinstance(mult, bool)
+                or not float(blue).is_integer() or not float(red).is_integer()
+                or mult != 1 or joy not in (1, 1.5)):
+            return False
+    for h, v in (st.get('levels') or {}).items():
+        if h not in mc_adapter.BASE and h not in mc_adapter.HAND_ALIASES:
+            return False
+        if not isinstance(v, (list, tuple)) or len(v) != 2:
+            return False
+        if not float(v[0]).is_integer():
+            return False
+    return True
+
+
+def _build_fast_scorer(st, discards, plays_left):
+    """Return mc_solver._FastHandScorer when bit-exact with advise.evaluate (offline_eval/enhanced), else None."""
+    if not _can_use_fast_scorer(st):
+        return None
+    mods = mc_adapter.build_modifiers(st['knowers'], st.get('levels'), discards)
+    return mc_solver._FastHandScorer(mods, discards_left=discards, plays_left=plays_left)
 
 TARGETS = (150,225,300,1500,2250,3000,4000,6000,8000,10000,15000,20000,25000,37500)
 CORE = {'双射之冠', '饱和集'}
@@ -26,6 +217,15 @@ def probe_hands(hand_size, plays, discards, rounds, no_face=False):
     rng = random.Random('value-policy-probes-v1')
     size = min(len(deck), hand_size + min(2, discards))
     return tuple(tuple(sorted(rng.sample(deck, size), key=mc.order)) for _ in range(rounds * plays))
+
+
+@lru_cache(maxsize=64)
+def _probe_proposals_cids(hand_size, plays, discards, rounds, no_face, alliance, jump):
+    hands = probe_hands(hand_size, plays, discards, rounds, no_face)
+    return tuple(
+        _proposals_cids(tuple(_CARD_TO_CID[c] for c in h), alliance, jump)
+        for h in hands
+    )
 
 
 def knower_key(st):
@@ -49,15 +249,41 @@ class ValueShop:
         if key in self._cache:
             return self._cache[key]
         plays = st['max_plays']
-        hands = probe_hands(self.hand_size_of(st), plays, st['max_disc'], self.p['rounds'], st.get('no_face', False))
+        d = st['max_disc']
+        hand_sz = self.hand_size_of(st)
+        no_face = st.get('no_face', False)
         owned = {k['name'] for k in st['knowers']}
+        scorer_mid = _build_fast_scorer(st, d, 2)
+        scorer_last = _build_fast_scorer(st, d, 1) if scorer_mid is not None else None
         out, s = [], 0
-        for i, h in enumerate(hands, 1):
-            state = dict(st, last_play=(i % plays == 0))
-            d = st['max_disc']
-            s += max(advise.evaluate(c, state, discards=d)['分数'] for c in mc.proposals(h, owned))
-            if i % plays == 0:
-                out.append(s); s = 0
+        if scorer_mid is not None and scorer_last is not None:
+            alliance = scorer_mid.has_tong_meng
+            jump = scorer_mid.jump
+            splash = scorer_mid.has_fu_she
+            all_props = _probe_proposals_cids(hand_sz, plays, d, self.p['rounds'], no_face, alliance, jump)
+            score_mid = scorer_mid.eval_cids
+            score_last = scorer_last.eval_cids
+            for i, props in enumerate(all_props, 1):
+                is_last = (i % plays == 0)
+                eval_fn = score_last if is_last else score_mid
+                best = 0
+                for cids in props:
+                    ht, sc_cids, ok, unsc = _classify_cids(cids, alliance, jump, splash)
+                    val = eval_fn(ht, sc_cids, ok, unsc)
+                    if val > best:
+                        best = val
+                s += best
+                if is_last:
+                    out.append(s)
+                    s = 0
+        else:
+            hands = probe_hands(hand_sz, plays, d, self.p['rounds'], no_face)
+            for i, h in enumerate(hands, 1):
+                state = dict(st, last_play=(i % plays == 0))
+                s += max(advise.evaluate(c, state, discards=d)['分数'] for c in mc.proposals(h, owned))
+                if i % plays == 0:
+                    out.append(s)
+                    s = 0
         self._cache[key] = out
         return out
 

@@ -637,71 +637,97 @@ class _FastHandScorer:
         max_k = 5 if n >= 5 else n
         smeared = self.has_tong_meng
         splash = self.has_fu_she
+        jump = self.jump
+        straight_masks = _STRAIGHT_MASKS_SET
+        jump_masks = _JUMP_MASKS_SET
+        smeared_idx = _SMEARED_SUIT_IDX
+        r_pts = _R_PTS
+        eval_cids = self.eval_cids
+        rcnt = [0] * 13
         best = 0
         for k in range(max_k, 0, -1):
+            check_flush = (k == 5)
             for combo in combinations(cids, k):
-                if k == 5 and len({c >> 2 for c in combo}) == 1:
-                    continue  # 五张相同点数未验证，不作为候选
                 rmask = 0
-                rcnt = [0] * 13
-                s0 = (_SMEARED_SUIT_IDX[combo[0] & 3] if smeared else (combo[0] & 3))
-                is_flush = (k == 5)
+                c1 = c2 = 0
+                c1_ri = -1
+                s0 = (smeared_idx[combo[0] & 3] if smeared else (combo[0] & 3)) if check_flush else 0
+                is_flush = check_flush
                 for cid in combo:
                     ri = cid >> 2
-                    rcnt[ri] += 1
+                    cnt = rcnt[ri] + 1
+                    rcnt[ri] = cnt
                     rmask |= (1 << ri)
+                    if cnt > c1:
+                        if ri != c1_ri:
+                            c2 = c1
+                        c1 = cnt
+                        c1_ri = ri
+                    elif cnt > c2:
+                        c2 = cnt
                     if is_flush:
-                        sg = (_SMEARED_SUIT_IDX[cid & 3] if smeared else (cid & 3))
+                        sg = smeared_idx[cid & 3] if smeared else (cid & 3)
                         if sg != s0:
                             is_flush = False
-                is_straight = (k == 5 and (rmask in _STRAIGHT_MASKS_SET or (self.jump and rmask in _JUMP_MASKS_SET)))
-                c1 = c2 = 0
-                for v in rcnt:
-                    if v > c1:
-                        c2 = c1
-                        c1 = v
-                    elif v > c2:
-                        c2 = v
+                distinct_ranks = rmask.bit_count()
+                if check_flush and distinct_ranks == 1:
+                    for cid in combo:
+                        rcnt[cid >> 2] = 0
+                    continue  # 五张相同点数未验证，不作为候选
+                is_straight = (check_flush and (rmask in straight_masks or (jump and rmask in jump_masks)))
                 if is_flush and is_straight:
                     ht = 8
                     sc_cids = combo
+                    distinct_ok = True
                 elif c1 == 4:
                     ht = 7
                     sc_cids = combo if splash else tuple(c for c in combo if rcnt[c >> 2] == 4)
+                    distinct_ok = False
                 elif c1 == 3 and c2 == 2:
                     ht = 6
                     sc_cids = combo
+                    distinct_ok = False
                 elif is_flush:
                     ht = 4
                     sc_cids = combo
+                    distinct_ok = (distinct_ranks == 5)
                 elif is_straight:
                     ht = 5
                     sc_cids = combo
+                    distinct_ok = True
                 elif c1 == 3:
                     ht = 3
                     sc_cids = combo if splash else tuple(c for c in combo if rcnt[c >> 2] == 3)
+                    distinct_ok = False
                 elif c1 == 2 and c2 == 2:
                     ht = 2
                     sc_cids = combo if splash else tuple(c for c in combo if rcnt[c >> 2] == 2)
+                    distinct_ok = False
                 elif c1 == 2:
                     ht = 1
                     sc_cids = combo if splash else tuple(c for c in combo if rcnt[c >> 2] == 2)
+                    distinct_ok = False
                 else:
                     ht = 0
                     if splash:
                         sc_cids = combo
                     else:
                         hi = combo[0]
-                        hi_key = (_R_PTS[hi >> 2], hi >> 2)
+                        hi_ri = hi >> 2
+                        hi_pts = r_pts[hi_ri]
                         for c in combo[1:]:
-                            ck = (_R_PTS[c >> 2], c >> 2)
-                            if ck > hi_key:
+                            cri = c >> 2
+                            cp = r_pts[cri]
+                            if cp > hi_pts or (cp == hi_pts and cri > hi_ri):
                                 hi = c
-                                hi_key = ck
+                                hi_ri = cri
+                                hi_pts = cp
                         sc_cids = (hi,)
-                distinct_ok = (len(sc_cids) >= 2 and len({c >> 2 for c in sc_cids}) == len(sc_cids))
+                    distinct_ok = (len(sc_cids) >= 2)
+                for cid in combo:
+                    rcnt[cid >> 2] = 0
                 unsc = 0 if splash else (k - len(sc_cids))
-                val = self.eval_cids(ht, sc_cids, distinct_ok, unscored=unsc)
+                val = eval_cids(ht, sc_cids, distinct_ok, unscored=unsc)
                 if val > best:
                     best = val
                     if cap is not None and best >= cap:
