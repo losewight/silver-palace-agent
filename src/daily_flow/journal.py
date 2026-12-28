@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import re
 import secrets
+import threading
 import time
 
 from src.daily_flow.contracts import ActionPlan
@@ -70,6 +71,22 @@ class PendingOperationError(RuntimeError):
     pass
 
 
+_VERSION_LOCK = threading.Lock()
+_JOURNAL_VERSION = 0
+
+
+def _bump_version() -> int:
+    global _JOURNAL_VERSION
+    with _VERSION_LOCK:
+        _JOURNAL_VERSION += 1
+        return _JOURNAL_VERSION
+
+
+def journal_version() -> int:
+    with _VERSION_LOCK:
+        return _JOURNAL_VERSION
+
+
 def _now() -> str:
     return datetime.now().astimezone().isoformat(timespec='seconds')
 
@@ -86,6 +103,7 @@ class ActionJournal:
         self.legacy_path = Path(legacy_path)
         self._written = None
         self._writing = False
+        self._clear_cache: tuple[int, float] | None = None
         self.archive_problem = ''  # 最近一次红藤旧局记录未能留档的原因（#147）
 
     def _path(self, kind):
@@ -137,11 +155,14 @@ class ActionJournal:
             return
         target = self._path(kind)
         try:
+            _bump_version()
             if os.name == 'nt':
                 self._root.rename(target)  # Windows 改名不会覆盖已存在的目标。
             else:
                 _put_back(target, self._root)
+            _bump_version()
         except OSError:
+            _bump_version()
             return  # 无法迁移时仍保留原保护。
 
     def vine_shop_record_id(self) -> str | None:
@@ -175,7 +196,9 @@ class ActionJournal:
             history = self.path.parent / 'vine-shop-history'
             history.mkdir(exist_ok=True)
             moved = history / f'not-verified-new-game-{time.time_ns()}-{_name_suffix()}.json'
+            _bump_version()
             self.path.rename(moved)
+            _bump_version()
             try:
                 taken = moved.read_bytes()
             except OSError:
@@ -201,8 +224,11 @@ class ActionJournal:
         移走的内容读不出时改用核对过的原内容，移走的那份留在留档目录。写到一半出错也留下文件继续阻止。
         """
         try:
+            _bump_version()
             _write_new_bytes(self.path, original if taken is None else taken)
+            _bump_version()
         except FileExistsError:
+            _bump_version()
             return  # 原位已有更新的记录，由它继续阻止
         if taken is not None:
             moved.unlink(missing_ok=True)
@@ -281,6 +307,25 @@ class ActionJournal:
         if message:
             raise PendingOperationError(message)
 
+    def assert_clear_cached(self, *, ttl: float = 0.35) -> None:
+        """仅限非变更战斗帧的短 TTL 只读核验；领奖/续战/消费等变更动作必须调用 assert_clear()。
+
+        结合进程内变更版本号与短 TTL 失效；不单靠目录 mtime，读取异常必清空缓存并向上抛出。
+        """
+        if ttl <= 0 or self._written or self._writing:
+            self._clear_cache = None
+            self.assert_clear()
+            return
+        ver = journal_version()
+        now = time.monotonic()
+        cached = self._clear_cache
+        if cached is not None and cached[0] == ver and now < cached[1]:
+            return
+        self._clear_cache = None
+        self.assert_clear()
+        if not self._written and not self._writing and journal_version() == ver:
+            self._clear_cache = (ver, time.monotonic() + ttl)
+
     def begin_estate(self, action):
         name = 'bonus' if action == '可获得奖励' else 'income'
         return self.begin(ActionPlan('estate', name, '城市地产', action, '核对地产收益和里程碑', mutating=True))
@@ -312,8 +357,11 @@ class ActionJournal:
         # 不同任务写不同文件，可能同时通过写前检查。写完再看共用的额度，有冲突就撤回这一笔：还没提交，不留待核记录。
         for other in _SCOPES:
             if other != kind and affects(kind, other) and (entry := _snapshot(other, self._path(other))):
+                _bump_version()
                 self.path.unlink()
                 self._written = None
+                self._clear_cache = None
+                _bump_version()
                 raise PendingOperationError(self._item_message(entry))
         return token
 
@@ -365,8 +413,11 @@ class ActionJournal:
             raise PendingOperationError('待核验记录与本次回执不匹配，保留原记录。')
         if not isinstance(evidence, str) or not evidence.strip():
             raise PendingOperationError('缺少核验证据，不能清除待核验记录。')
+        _bump_version()
         self.path.unlink()
         self._written = None
+        self._clear_cache = None
+        _bump_version()
 
     @_patient
     def withdraw_unsent(self, token: str) -> bool:
@@ -391,8 +442,11 @@ class ActionJournal:
                 or record.get('token') != token or record.get('uncertain') != ''
                 or self._written and record != self._written):
             return False
+        _bump_version()
         self.path.unlink()
         self._written = None
+        self._clear_cache = None
+        _bump_version()
         return True
 
     def mark_uncertain(self, token: str, reason: str) -> None:
@@ -669,34 +723,42 @@ def _blocker_snapshot(path: Path) -> PendingRecord:
 
 
 def _write_new(path: Path, payload: dict) -> None:
-    with path.open('x', encoding='utf8') as handle:
-        json.dump(payload, handle, ensure_ascii=False, indent=2)
-        handle.flush()
-        os.fsync(handle.fileno())
+    _bump_version()
+    try:
+        with path.open('x', encoding='utf8') as handle:
+            json.dump(payload, handle, ensure_ascii=False, indent=2)
+            handle.flush()
+            os.fsync(handle.fileno())
+    finally:
+        _bump_version()
 
 
 def _replace_json(path: Path, payload: dict, read: dict | None = None) -> None:
     """写满、落盘，再换名。read 是改之前读到的那一笔：每次换名前都重新核对，变了或没了就停，留着现有的文件。"""
-    tmp = path.with_name(path.name + '.tmp')
-    with _patient(tmp.open)('w', encoding='utf8') as handle:
-        json.dump(payload, handle, ensure_ascii=False, indent=2)
-        handle.flush()
-        os.fsync(handle.fileno())
+    _bump_version()
+    try:
+        tmp = path.with_name(path.name + '.tmp')
+        with _patient(tmp.open)('w', encoding='utf8') as handle:
+            json.dump(payload, handle, ensure_ascii=False, indent=2)
+            handle.flush()
+            os.fsync(handle.fileno())
 
-    @_patient
-    def swap():
-        if read is not None:
-            try:
-                same = json.loads(path.read_text(encoding='utf8')) == read
-            except PermissionError:
-                raise       # 只是被占着，隔一会儿再核对
-            except (OSError, ValueError, RecursionError):
-                same = False
-            if not same:
-                tmp.unlink(missing_ok=True)
-                raise PendingOperationError('待核验记录与本次回执不匹配，保留原记录。')
-        tmp.replace(path)
-    swap()
+        @_patient
+        def swap():
+            if read is not None:
+                try:
+                    same = json.loads(path.read_text(encoding='utf8')) == read
+                except PermissionError:
+                    raise       # 只是被占着，隔一会儿再核对
+                except (OSError, ValueError, RecursionError):
+                    same = False
+                if not same:
+                    tmp.unlink(missing_ok=True)
+                    raise PendingOperationError('待核验记录与本次回执不匹配，保留原记录。')
+            tmp.replace(path)
+        swap()
+    finally:
+        _bump_version()
 
 
 def archive_pending_record(record: PendingRecord, *, confirmed: bool,
@@ -805,7 +867,9 @@ def archive_checked_record(record: PendingRecord, *, journal: ActionJournal, lea
             _mark_result(result_path, result, '未归档：移出用的文件名已被占用，原记录保留在原位')
             raise PendingArchiveError('归档文件名冲突，未归档，请稍后重试。' + keep)
         try:
+            _bump_version()
             path.rename(released)
+            _bump_version()
         except OSError as error:
             original, moved_out = _exists(path), _exists(released)
             if isinstance(error, FileExistsError) and original is True:
@@ -880,13 +944,18 @@ def archive_checked_record(record: PendingRecord, *, journal: ActionJournal, lea
     finally:
         if guard is not None:
             _IN_FLIGHT.discard(guard.name)
+        _bump_version()
 
 
 def _write_new_bytes(path: Path, data: bytes) -> None:
-    with path.open('xb') as handle:
-        handle.write(data)
-        handle.flush()
-        os.fsync(handle.fileno())
+    _bump_version()
+    try:
+        with path.open('xb') as handle:
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+    finally:
+        _bump_version()
 
 
 _NAME_ATTEMPTS = 8
@@ -915,26 +984,30 @@ def _file_id(path: Path):
 def _publish_exclusive(tmp: Path, final: Path) -> bool:
     """把临时文件发布到正式名且绝不覆盖：先用 os.link（目标已存在即失败），再删临时名。
     不支持硬链接时，Windows 用不覆盖的改名。返回 False 表示正式名已被占用。"""
+    _bump_version()
     try:
-        os.link(tmp, final)
-    except FileExistsError:
-        return False
-    except OSError:
-        if os.name == 'nt':
-            try:
-                os.rename(tmp, final)
-            except FileExistsError:
-                return False
-            return True
-        if final.exists():
+        try:
+            os.link(tmp, final)
+        except FileExistsError:
             return False
-        os.replace(tmp, final)
+        except OSError:
+            if os.name == 'nt':
+                try:
+                    os.rename(tmp, final)
+                except FileExistsError:
+                    return False
+                return True
+            if final.exists():
+                return False
+            os.replace(tmp, final)
+            return True
+        try:
+            tmp.unlink()
+        except OSError:
+            pass  # 遗留的临时名不参与判断，下次归档清理
         return True
-    try:
-        tmp.unlink()
-    except OSError:
-        pass  # 遗留的临时名不参与判断，下次归档清理
-    return True
+    finally:
+        _bump_version()
 
 
 def _crash_point(step: str) -> None:
@@ -1092,10 +1165,13 @@ def _guard_resolved(guard: Path) -> bool:
 
 
 def _release_guard(guard: Path) -> None:
+    _bump_version()
     try:
         guard.unlink()
     except OSError:
         pass  # 留下的标记按上面的规则判断，已解决的不会阻止
+    finally:
+        _bump_version()
 
 
 _STALE_GUARD_SECONDS = 600
@@ -1132,15 +1208,19 @@ def _put_back(path: Path, moved: Path) -> bool:
     """把移出的文件原样放回。用 os.link，目标已存在即失败，不会覆盖期间新出现的记录。"""
     if _exists(path) is not False:
         return False
+    _bump_version()
     try:
-        os.link(moved, path)
-    except OSError:
-        return False
-    try:
-        moved.unlink()
-    except OSError:
-        pass
-    return True
+        try:
+            os.link(moved, path)
+        except OSError:
+            return False
+        try:
+            moved.unlink()
+        except OSError:
+            pass
+        return True
+    finally:
+        _bump_version()
 
 
 def _write_blocker(journal: 'ActionJournal', released: Path, result_path: Path) -> Path | None:
@@ -1179,4 +1259,7 @@ class NoPendingJournal:
         return ''
 
     def assert_clear(self) -> None:
+        return None
+
+    def assert_clear_cached(self, *, ttl: float = 0.35) -> None:
         return None

@@ -1,6 +1,6 @@
 """国服 PC 单场战斗。局部视觉判定与独立短按控制。"""
 from sys import exc_info
-from threading import Event, Lock, Timer
+from threading import Condition, Event, Lock, Thread, Timer
 from types import SimpleNamespace
 from typing import NamedTuple
 
@@ -44,11 +44,22 @@ def _ultimate_lit(frame, dx, dy):
 _FAR_Y, _FAR_X = np.ogrid[-68:69, -68:69]
 _FAR = np.hypot(_FAR_X, _FAR_Y)
 _SECTOR = ((np.arctan2(_FAR_Y, _FAR_X)+np.pi)*8/np.pi).astype(int) % 16
+_ULT_IN = (_FAR >= 43) & (_FAR < 50)
+_ULT_OUT = (_FAR >= 61) & (_FAR < 67)
+_ULT_SEC_IN = _SECTOR[_ULT_IN]
+_ULT_SEC_OUT = _SECTOR[_ULT_OUT]
+_ULT_CNT_IN = np.bincount(_ULT_SEC_IN, minlength=16).astype(np.float64)
+_ULT_CNT_OUT = np.bincount(_ULT_SEC_OUT, minlength=16).astype(np.float64)
+_ULT_INNER = _FAR < 30
 
 
 def _patch(frame, x, y, r):
     """以 (x, y) 为中心、边长 2r+1 的小块；超出画面的部分用边缘像素补齐。"""
-    rows, cols = np.clip(np.arange(y-r, y+r+1), 0, 1079), np.clip(np.arange(x-r, x+r+1), 0, 1919)
+    h, w = frame.shape[:2]
+    y0, y1, x0, x1 = y - r, y + r + 1, x - r, x + r + 1
+    if 0 <= y0 and y1 <= h and 0 <= x0 and x1 <= w:
+        return frame[y0:y1, x0:x1, :3].astype(np.float32)
+    rows, cols = np.clip(np.arange(y0, y1), 0, h - 1), np.clip(np.arange(x0, x1), 0, w - 1)
     return frame[np.ix_(rows, cols)][:, :, :3].astype(np.float32)
 
 
@@ -60,17 +71,18 @@ def any_ultimate(frame, dx, dy):
     icon = _patch(frame, 1694+dx, 975+dy, 68)
     high, low = icon.max(2), icon.min(2)
     color = high-low
-
-    def ring(image, a, b):
-        part = (_FAR >= a) & (_FAR < b)
-        return np.bincount(_SECTOR[part], image[part], 16)/np.bincount(_SECTOR[part], minlength=16)
-    glow = float(np.percentile(ring(high, 43, 50)-ring(high, 61, 67), 20))
-    vivid = float(np.percentile(ring(color, 43, 50), 20))
-    white = np.count_nonzero(low[_FAR < 30] > 180)
+    glow = float(np.percentile(
+        np.bincount(_ULT_SEC_IN, high[_ULT_IN], 16) / _ULT_CNT_IN
+        - np.bincount(_ULT_SEC_OUT, high[_ULT_OUT], 16) / _ULT_CNT_OUT, 20))
+    vivid = float(np.percentile(np.bincount(_ULT_SEC_IN, color[_ULT_IN], 16) / _ULT_CNT_IN, 20))
+    white = np.count_nonzero(low[_ULT_INNER] > 180)
     return glow >= 15 and vivid >= 40 and white >= 260, glow < 10 and vivid < 60
 
 
-_EIGHTHS = [(_FAR[28:109, 28:109] < 27) & (_SECTOR[28:109, 28:109]//2 == k) for k in range(8)]
+_SKILL_FAR = _FAR[28:109, 28:109]
+_SKILL_EDGE = (_SKILL_FAR > 30) & (_SKILL_FAR < 36)
+_SKILL_INNER = _SKILL_FAR < 27
+_EIGHTHS = [_SKILL_INNER & (_SECTOR[28:109, 28:109]//2 == k) for k in range(8)]
 
 
 def any_skill(frame, dx, dy):
@@ -82,12 +94,18 @@ def any_skill(frame, dx, dy):
     1.29 倍以上、比圆盘边缘亮 58 以上；灰图标最接近的一张是 1.24 倍、亮 38。"""
     import cv2
     low = _patch(frame, 1805+dx, 882+dy, 40).min(2)
-    far, soft = _FAR[28:109, 28:109], cv2.blur(low, (3, 3))
-    edge = float(np.percentile(low[(far > 30) & (far < 36)], 75))
-    light = float(np.sort(soft[far < 27])[-150:].mean())
-    key = np.sort(_patch(frame, 1768+dx, 898+dy, 8).min(2), axis=None)
-    letter, cap = float(key[-40:].mean()), float(key[len(key)//2])
-    stroke = sorted(float(np.sort(soft[part])[-19:].mean()) for part in _EIGHTHS)[2]
+    soft = cv2.blur(low, (3, 3))
+    edge = float(np.percentile(low[_SKILL_EDGE], 75))
+    inner = soft[_SKILL_INNER]
+    light = float(np.partition(inner, inner.size - 150)[-150:].mean())
+    key = _patch(frame, 1768+dx, 898+dy, 8).min(2).ravel()
+    letter = float(np.partition(key, key.size - 40)[-40:].mean())
+    cap = float(np.partition(key, key.size // 2)[key.size // 2])
+    strokes = []
+    for part in _EIGHTHS:
+        vals = soft[part]
+        strokes.append(float(np.partition(vals, vals.size - 19)[-19:].mean()))
+    stroke = sorted(strokes)[2]
     lit = light >= 180 or letter-cap >= 30 and stroke >= 1.15*letter and stroke-edge >= 50
     return lit and edge < 170, not lit and light <= 175
 
@@ -118,11 +136,22 @@ def _center_prompt(hit, parts, key_box, text_box, key_threshold, text_threshold,
     """
     for scale in PROMPT_SCALES if _scaled(hit) else (1.0,):
         extra = {} if scale == 1.0 else {'scale': scale}
-        key = hit(parts[0], *key_box, threshold=key_threshold, **extra)
-        if not key:
-            continue
-        if alone and _scaled(hit) and scale == 1.0 and hit(parts[0], *key_box, threshold=PROMPT_SOLID):
-            return True
+        need_score = alone and _scaled(hit) and scale == 1.0 and key_threshold < PROMPT_SOLID
+        match_fn = getattr(hit, 'match', None) if need_score else None
+        if callable(match_fn):
+            matched = match_fn(parts[0], *key_box, threshold=key_threshold, **extra)
+            if not matched:
+                continue
+            key, conf = matched
+            if conf >= PROMPT_SOLID:
+                return True
+        else:
+            key = hit(parts[0], *key_box, threshold=key_threshold, **extra)
+            if not key:
+                continue
+            if alone and _scaled(hit) and scale == 1.0:
+                if key_threshold >= PROMPT_SOLID or hit(parts[0], *key_box, threshold=PROMPT_SOLID):
+                    return True
         text = hit(parts[1], *text_box, threshold=text_threshold, **extra)
         if text and abs(key[0]-text[0]) <= 5 and 22 <= text[1]-key[1] <= 37:
             return True
@@ -150,13 +179,46 @@ def center_dodge(hit, alone=True):
 
 def frame_hit(frame, features):
     """run_combat 与回放共用的局部匹配。scale 仅供中央提示的淡入缩放，仍交给 OK 的 find_feature。"""
-    from src.daily_flow.template_match import Feature, unique_hit
+    from src.daily_flow.template_match import Feature, unique_hit, valid_point
 
     def hit(name, x, y, r, b, threshold=.90, scale=1.0):
         feature = Feature('sp_auto_'+name, (x/1920, y/1080, r/1920, b/1080))
         if scale not in PROMPT_SCALES:
             return None
         return unique_hit(frame, features, feature, threshold, scale=scale)
+
+    def match(name, x, y, r, b, threshold=.90, scale=1.0):
+        """单次匹配同时返回 (中心点, 置信度)，避免 _center_prompt 在 1.0 比例下重复匹配同一图标。"""
+        if scale not in PROMPT_SCALES or not features or not features.check_size(frame):
+            return None
+        full_name = 'sp_auto_'+name
+        if not features.feature_exists(full_name):
+            return None
+        import cv2
+        h, w = frame.shape[:2]
+        template = features.feature_dict[full_name].mat
+        options = {}
+        if scale != 1.0:
+            template = cv2.resize(template, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA)
+            options['template'] = template
+        rx, ry, rr, rb = x/1920, y/1080, r/1920, b/1080
+        if (template.shape[0] > (rb-ry)*h or template.shape[1] > (rr-rx)*w
+                or max(v[0] for v in cv2.meanStdDev(template)[1]) < 5):
+            raise RuntimeError('无效视觉模板')
+        hits = features.find_feature(frame, full_name, threshold=threshold,
+                                     x=rx, y=ry, to_x=rr, to_y=rb, limit=2, **options) or ()
+        if len(hits) > 1:
+            raise RuntimeError('视觉目标存在多个匹配')
+        if not hits:
+            return None
+        found = hits[0]
+        if (found.width <= 0 or found.height <= 0 or
+                not (rx*w <= found.x and found.x+found.width <= rr*w and
+                     ry*h <= found.y and found.y+found.height <= rb*h)):
+            return None
+        cx, cy = found.center()
+        point = round(cx*1920/w), round(cy*1080/h)
+        return (point, float(found.confidence)) if valid_point(point) else None
 
     def score(name, x, y, r, b):
         """搜索区内最高匹配分。只供两种样式互相比较，不能单独当作命中。"""
@@ -167,6 +229,7 @@ def frame_hit(frame, features):
                                       to_x=r/1920, to_y=b/1080, limit=1)
         return float(found[0].confidence) if found else 0.
     hit.scaled = True
+    hit.match = match
     hit.score = score
     return hit
 
@@ -231,11 +294,13 @@ class Player:
             self.prompts[name] = tuple(box)
         self.reject = ''  # 最近一帧未确认战斗的原因，供回放和排查
         self.clock = False
+        self._clock_checked = False
         # 最近一次完整确认：(时间, 布局, 是否已有两次)。只供目标行短暂读不清时衔接。
         self.confirmed = None
         self.last_step = None
         self.bridging = False
         self.single = False  # 本场曾在目标行清楚时读到 0/1
+        self._single_checked_at = None
         self.begun = False  # 本场曾同时看到倒计时和目标行的交叉剑
         self.prompted = None  # 上一眼完整确认且只有一种中央提示时的 (时间, 结果)
 
@@ -265,7 +330,7 @@ class Player:
 
     def step(self, frame, task, hit, now=None):
         """now 为本帧时间，只有战斗循环和战斗回放提供；不提供时不衔接，每帧都须完整证据。"""
-        self.reject, self.clock = '', False
+        self.reject, self.clock, self._clock_checked = '', False, False
         if now is None:
             return self._read(frame, task, hit, None)
         again = self._second_look(task, hit, now)
@@ -274,6 +339,7 @@ class Player:
             return again
         if self.last_step is not None and not 0 <= now - self.last_step <= PROMPT_STALE:
             self.confirmed = None  # 断帧期间战斗可能已结束
+            self._single_checked_at = None
         self.last_step = now
         recent = self.confirmed if self.confirmed and now - self.confirmed[0] <= BRIDGE_SECONDS else None
         bridge = recent[1] if recent and recent[2] and self.single else None
@@ -286,11 +352,14 @@ class Player:
             state = self._read(frame, task, hit, None)  # 不衔接时目标行读不清即为未确认，不再读后面的项目
         if not self.clock:
             self.confirmed = None  # 倒计时消失：演出、结算、暂停菜单或战斗结束，须重新确认两次
+            self._single_checked_at = None
         elif state['page'] == 'combat' and not state.get('bridged'):
             layout = state['layout']
             self.confirmed = now, layout, bool(recent and recent[1] == layout)
-            self.single = self.single or bool(_readable(lambda: any(
-                hit('combat_'+key, 200, 243, 291, 298, threshold=.89) for key in SINGLE_MARKS[:2])))
+            if not self.single and (self._single_checked_at is None or now - self._single_checked_at >= .5):
+                self._single_checked_at = now
+                self.single = bool(_readable(lambda: any(
+                    hit('combat_'+key, 200, 243, 291, 298, threshold=.89) for key in SINGLE_MARKS[:2])))
         if state['page'] == 'unknown':
             state['sighted'] = self._sighted(task, hit)
         elif state['page'] == 'combat' and state['parry'] != state['dodge'] and not state.get('bridged'):
@@ -344,17 +413,23 @@ class Player:
         # 先认目标行的交叉剑：图标还在就是没打完，不必再逐张比对完成标记和目标文字。
         # 那几张长条图在非 1080p 客户区要按多种比例各比一遍，4K 实测占每帧识别时间的一半以上。
         fighting = (self.untimed or self.quick) and fight_icon.visible(frame)
-        # Matched locally against a verified completion mark, not generic HUD text.
-        # 打完时倒计时先消失，还在就不必比：4K 下这几张长条图占历练每帧识别时间的三分之一以上。
-        if (not fighting and not find('clock', 870, 140, 999, 214, .74)
-                and any(find(key, 54, 235, 395, 308, .97) for key in DONE_MARKS)):
-            return dict(base, page='settlement', label='已识别目标完成')
+        clock_seen = None
+        if not fighting:
+            clock_seen = bool(find('clock', 870, 140, 999, 214, .74))
+            self._clock_checked = True
+            # Matched locally against a verified completion mark, not generic HUD text.
+            # 打完时倒计时先消失，还在就不必比：4K 下这几张长条图占历练每帧识别时间的三分之一以上。
+            if not clock_seen and any(find(key, 54, 235, 395, 308, .97) for key in DONE_MARKS):
+                return dict(base, page='settlement', label='已识别目标完成')
 
         if fighting and self.untimed and fight_icon.cleared(frame):
             return dict(base, page='cleared', label='敌人已全部击败')
 
         # 单目标仅接受已观察到的完整标题和数字；不能从常驻按键提示推断正在战斗。
-        timed = self.clock = bool(find('clock', 870, 140, 999, 214, .74) or self.extra('clock', frame, task, find))
+        if clock_seen is None:
+            clock_seen = bool(find('clock', 870, 140, 999, 214, .74))
+            self._clock_checked = True
+        timed = self.clock = bool(clock_seen or self.extra('clock', frame, task, find))
         self.begun = self.begun or timed and fighting
         bridged = False
         if timed:
@@ -824,12 +899,18 @@ def send_action(native, flag, guard, *, on_attempt=None):
 
 
 class AttackHold:
-    """仅在新帧持续确认普攻时延长按住时间。失去新帧时由独立计时器松键。"""
+    """仅在新帧持续确认普攻时延长按住时间。失去新帧时由独立守护线程（或注入的 timer_factory）松键。"""
     def __init__(self, timer_factory=Timer):
         self.timer_factory = timer_factory
         self.lock = Lock()
+        self._cond = Condition(self.lock)
         self.release_call = None
         self.timer = None
+        self._deadline = 0.0
+        self._armed_seq = 0
+        self._pending_expired = None
+        self._watchdog_thread = None
+        self._watchdog_stop = None
         self.error = None
         self.starting = False
         self.restart_at = 0
@@ -838,9 +919,49 @@ class AttackHold:
         self.button = 'left'
         self.seconds = KEYS['attack'][1]
 
+    def _watchdog(self, stop_flag):
+        from time import monotonic
+        while True:
+            with self._cond:
+                while not stop_flag.is_set() and self._deadline <= 0:
+                    self._cond.wait()
+                if stop_flag.is_set():
+                    return
+                remaining = self._deadline - monotonic()
+                if remaining > 0:
+                    self._cond.wait(remaining)
+                    continue
+                if stop_flag.is_set():
+                    return
+                if self.release_call is None:
+                    if self._pending_expired is not None and self.starting:
+                        self._pending_expired.set()
+                    self._deadline = 0.0
+                    self._pending_expired = None
+                    continue
+                renew = self.renew_until - monotonic()
+                if renew > 0 and not self.starting:
+                    self._deadline = self.renew_until
+                    continue
+                self._release_locked(self.release_call)
+
+    def _ensure_watchdog_locked(self):
+        if self._watchdog_thread is None or not self._watchdog_thread.is_alive():
+            stop_flag = Event()
+            thread = Thread(target=self._watchdog, args=(stop_flag,), name='AttackHoldWatchdog', daemon=True)
+            self._watchdog_stop = stop_flag
+            self._watchdog_thread = thread
+            try:
+                thread.start()
+            except Exception:
+                self._watchdog_stop = None
+                self._watchdog_thread = None
+                raise
+
     def start(self, native, guard):
         from time import monotonic
         guard()
+        use_watchdog = self.timer_factory is Timer
         with self.lock:
             if self.error:
                 raise RuntimeError('普攻释放失败，停止战斗任务') from self.error
@@ -858,34 +979,49 @@ class AttackHold:
             self.cursor_covered = getattr(controller, 'cursor_covered', None)
             release = lambda: device.release(code)
             expired = Event()
-            def expire():
-                expired.set()
-                with self.lock:
-                    if self.release_call is not release:
-                        return
-                    remaining = self.renew_until - monotonic()
-                    if remaining > 0 and not self.starting:
-                        try:
-                            follow = self.timer_factory(remaining, expire, args=())
-                            follow.daemon = True
-                            self.timer = follow
-                            follow.start()
+            timer = None
+            seq = 0
+            if use_watchdog:
+                self._ensure_watchdog_locked()
+                self._armed_seq += 1
+                seq = self._armed_seq
+                self._pending_expired = expired
+                self._deadline = monotonic() + self.seconds
+                self.starting = True
+                self._cond.notify_all()
+            else:
+                def expire():
+                    expired.set()
+                    with self.lock:
+                        if self.release_call is not release:
                             return
-                        except Exception as error:
-                            self.error = error
-                    self._release_locked(release)
-            timer = self.timer_factory(self.seconds, expire, args=())
-            timer.daemon = True
-            self.timer = timer
-            self.starting = True
+                        remaining = self.renew_until - monotonic()
+                        if remaining > 0 and not self.starting:
+                            try:
+                                follow = self.timer_factory(remaining, expire, args=())
+                                follow.daemon = True
+                                self.timer = follow
+                                follow.start()
+                                return
+                            except Exception as error:
+                                self.error = error
+                        self._release_locked(release)
+                timer = self.timer_factory(self.seconds, expire, args=())
+                timer.daemon = True
+                self.timer = timer
+                self.starting = True
         dispatched = completed = False
         try:
-            timer.start()
+            if timer is not None:
+                timer.start()
             guard()
             with self.lock:
-                if expired.is_set() or self.timer is not timer:
+                if expired.is_set() or (use_watchdog and self._armed_seq != seq) or (
+                        not use_watchdog and self.timer is not timer):
                     return False
                 self.release_call = release
+                if use_watchdog:
+                    self._pending_expired = None
                 dispatched = True
             # 后端可能阻塞。不要持锁调用，否则计时线程也无法尝试松键。
             device.press(code)
@@ -895,7 +1031,11 @@ class AttackHold:
             with self.lock:
                 self.starting = False
                 if not dispatched:
-                    if self.timer is timer:
+                    if use_watchdog and self._armed_seq == seq:
+                        self._deadline = 0.0
+                        self._pending_expired = None
+                        self._cond.notify_all()
+                    elif not use_watchdog and self.timer is timer:
                         self.timer = None
                         timer.cancel()
                 elif not completed or self.release_call is None:
@@ -909,6 +1049,8 @@ class AttackHold:
             return
         release = self.release_call
         timer, self.timer = self.timer, None
+        self._deadline = 0.0
+        self._pending_expired = None
         try:
             release()
         except Exception as error:
@@ -917,11 +1059,20 @@ class AttackHold:
             self.release_call = None
             self.restart_at = monotonic() + .035
         finally:
+            self._cond.notify_all()
             if timer is not None:
                 timer.cancel()
 
     def stop(self):
         with self.lock:
+            self._armed_seq += 1
+            if self._watchdog_stop is not None:
+                self._watchdog_stop.set()
+                self._watchdog_stop = None
+                self._watchdog_thread = None
+            self._deadline = 0.0
+            self._pending_expired = None
+            self._cond.notify_all()
             if self.starting and self.release_call is None:
                 self.timer = None
             self._release_locked()
@@ -1019,7 +1170,12 @@ def run_combat(task, native, lease, journal, *, player=None, allow_manual_skills
     attack_hold = AttackHold()
     previous_frame = None
     last_report = None
-    # OK 每比对一次模板就通知界面画框，一帧几十次，会和识别抢时间；打完恢复
+    journal.assert_clear()
+    journal_frame_check = getattr(journal, 'assert_clear_cached', None) or journal.assert_clear
+    # OK 每比对一次模板就通知界面画框，一帧几十次，会和识别抢时间；打完恢复原属性。
+    feature_dict = vars(features) if hasattr(features, '__dict__') else None
+    had_draw_boxes = feature_dict is not None and '_draw_boxes_enabled' in feature_dict
+    prev_draw_boxes = feature_dict.get('_draw_boxes_enabled') if had_draw_boxes else None
     features._draw_boxes_enabled = lambda: False
     try:
         while True:
@@ -1162,7 +1318,8 @@ def run_combat(task, native, lease, journal, *, player=None, allow_manual_skills
                     task.info_set('战斗识别', '敌人已全部击败，停手')
             elif handoff:
                 # 外层已确认过战斗；进入子循环时也可能恰好在演出或已切到战后页。
-                clock_visible = hit('combat_clock', 870, 140, 999, 214, .74)
+                clock_visible = (player.clock if getattr(player, '_clock_checked', False)
+                                 else hit('combat_clock', 870, 140, 999, 214, .74))
                 if clock_visible:
                     last_clock = now
                 # 短暂丢帧优先恢复战斗。单独残留的时钟不能长期阻止战后交接。
@@ -1186,7 +1343,7 @@ def run_combat(task, native, lease, journal, *, player=None, allow_manual_skills
                                   lost_after or (resume_wait if entered else 45)):
                 return f'战斗画面消失，已停止。共操作 {total} 次' if entered else '未确认战斗，未发送输入'
             if action:
-                journal.assert_clear()
+                journal_frame_check()
 
                 def attempted():
                     stamp = monotonic()
@@ -1238,7 +1395,10 @@ def run_combat(task, native, lease, journal, *, player=None, allow_manual_skills
             task.sleep(.002 if state['page'] == 'combat' else .065)
     finally:
         had_error = exc_info()[0] is not None
-        vars(features).pop('_draw_boxes_enabled', None)
+        if had_draw_boxes:
+            features._draw_boxes_enabled = prev_draw_boxes
+        else:
+            vars(features).pop('_draw_boxes_enabled', None)
         try:
             attack_hold.stop()
         except RuntimeError:
