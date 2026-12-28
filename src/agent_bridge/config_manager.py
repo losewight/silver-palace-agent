@@ -2,12 +2,14 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 from src.agent_bridge.catalog import (
     CANONICAL_TASKS,
-    get_catalog,
+    _cached_task_schema,
     resolve_dungeon,
     resolve_rate,
     resolve_task_name,
@@ -140,29 +142,38 @@ def _estimate_for_task(canonical: str, cfg: dict[str, Any]) -> dict[str, Any] | 
     return None
 
 
-def get_task_config(root: Path, task_name: str | None = None) -> dict[str, Any]:
+def get_task_config(
+    root: Path,
+    task_name: str | None = None,
+    *,
+    include_estimate: bool = True,
+) -> dict[str, Any]:
     root = Path(root)
     if task_name is not None:
         canonical = resolve_task_name(task_name)
         path = config_path(root, canonical)
         cfg = _read_json(path)
-        return {
+        entry: dict[str, Any] = {
             'task': canonical,
             'path': str(path),
             'exists': path.exists(),
             'config': cfg,
-            'estimate': _estimate_for_task(canonical, cfg),
         }
+        if include_estimate:
+            entry['estimate'] = _estimate_for_task(canonical, cfg)
+        return entry
     result: dict[str, Any] = {}
     for canonical in CANONICAL_TASKS:
         path = config_path(root, canonical)
         cfg = _read_json(path)
-        result[canonical] = {
+        item: dict[str, Any] = {
             'path': str(path),
             'exists': path.exists(),
             'config': cfg,
-            'estimate': _estimate_for_task(canonical, cfg),
         }
+        if include_estimate:
+            item['estimate'] = _estimate_for_task(canonical, cfg)
+        result[canonical] = item
     return result
 
 
@@ -173,7 +184,7 @@ def normalize_updates(canonical: str, current: dict[str, Any], updates: dict[str
     from src.daily_flow import consumption_plan
     from src.daily_flow.modules import training_options, training_queue, training_run
 
-    fields = get_catalog(task=canonical)['schema']['fields']
+    fields = _cached_task_schema(canonical)['fields']
     merged = dict(current)
     # Seed defaults for missing keys so ok-sp estimators have complete dicts
     for k, meta in fields.items():
@@ -328,6 +339,7 @@ def apply_task_config(
     updates: dict[str, Any],
     *,
     dry_run: bool = False,
+    include_config: bool = True,
 ) -> dict[str, Any]:
     root = Path(root)
     canonical = resolve_task_name(task_name)
@@ -345,16 +357,18 @@ def apply_task_config(
     warnings: list[str] = []
     if isinstance(est, dict) and est.get('reason'):
         warnings.append(str(est['reason']))
-    return {
+    result: dict[str, Any] = {
         'task': canonical,
         'path': str(path),
         'dry_run': dry_run,
         'changed_keys': list(diff.keys()),
         'diff': diff,
-        'config': after,
         'estimate': est,
         'warnings': warnings,
     }
+    if include_config:
+        result['config'] = after
+    return result
 
 
 def snapshot_configs(root: Path, task_names: list[str] | tuple[str, ...]) -> dict[str, str | None]:
@@ -384,7 +398,7 @@ def restore_configs(root: Path, snapshot: dict[str, str | None]) -> list[str]:
 
 def inspect_pending(root: Path) -> dict[str, Any]:
     """Read-only inspection of all ok-sp pending / blocker records (never mutates)."""
-    from src.daily_flow.journal import _SCOPES, affects, blocks_all_inputs, list_pending_records
+    from src.daily_flow.journal import _SCOPES, blocks_all_inputs, list_pending_records
 
     root = Path(root)
     cfg_dir = root / 'configs'
@@ -438,7 +452,6 @@ def inspect_pending(root: Path) -> dict[str, Any]:
         except Exception:
             for item in items:
                 item.setdefault('blocks_all_inputs', True)
-    _ = affects  # referenced by blocking_pending_for_tasks
     return {
         'has_pending': bool(items),
         'count': len(items),
@@ -464,18 +477,21 @@ _TASK_PENDING_SCOPES: dict[str, tuple[str, ...]] = {
 }
 
 
-def blocking_pending_for_tasks(root: Path, task_names: list[str] | tuple[str, ...]) -> dict[str, Any]:
-    """Check whether pending records block the given task(s) using upstream journal scope rules."""
-    from src.daily_flow.journal import affects, blocks_all_inputs
+def filter_blocking_pending(
+    pending_info: dict[str, Any],
+    task_names: list[str] | tuple[str, ...],
+) -> dict[str, Any]:
+    """Pure filter over an inspect_pending() payload using upstream journal scope rules."""
+    if not pending_info.get('has_pending'):
+        return pending_info
+    from src.daily_flow.journal import affects
 
-    info = inspect_pending(root)
-    if not info['has_pending']:
-        return info
     needed_scopes: set[str] = set()
     for t in task_names:
         needed_scopes.update(_TASK_PENDING_SCOPES.get(t, ('daily',)))
+    records = pending_info.get('records', ())
     blocking: list[dict[str, Any]] = []
-    for rec in info['records']:
+    for rec in records:
         if rec.get('blocks_all_inputs', True):
             blocking.append(rec)
             continue
@@ -486,12 +502,105 @@ def blocking_pending_for_tasks(root: Path, task_names: list[str] | tuple[str, ..
         'has_pending': bool(blocking),
         'count': len(blocking),
         'records': blocking,
-        'scoped_ignored': len(info['records']) - len(blocking),
+        'scoped_ignored': len(records) - len(blocking),
     }
 
 
-def _inspect_windows_and_processes() -> dict[str, Any]:
-    import os
+def blocking_pending_for_tasks(root: Path, task_names: list[str] | tuple[str, ...]) -> dict[str, Any]:
+    """Check whether pending records block the given task(s) using upstream journal scope rules."""
+    return filter_blocking_pending(inspect_pending(root), task_names)
+
+
+def discover_local_mcp_servers(
+    project_directories: list[Path | str] | tuple[Path | str, ...] | Path | str | None = None,
+    *,
+    artifact_directory: str = 'logs/mcp',
+) -> list[dict[str, Any]]:
+    """Read live ok-script LocalMcpServer records using stdlib + psutil only.
+
+    Avoids importing ok.core.mcp_server (~500-730 ms cold-start tax that pulls in
+    ok, cv2, and numpy plus emits startup INFO logging). Mirrors ok-script's
+    connection-file validation, PID create_time check, and loopback TCP check.
+    """
+    if project_directories is None:
+        dirs = [Path.cwd()]
+    elif isinstance(project_directories, (str, os.PathLike)):
+        dirs = [Path(project_directories)]
+    else:
+        dirs = [Path(p) for p in project_directories]
+
+    candidates: list[tuple[Path, Path, dict[str, Any], int]] = []
+    for project in dirs:
+        directory = (project / artifact_directory).resolve()
+        paths: list[Path] = []
+        conns_dir = directory / 'connections'
+        try:
+            with os.scandir(conns_dir) as entries:
+                names = sorted(e.name for e in entries if e.name.endswith('.json') and e.is_file())
+            paths.extend(conns_dir / name for name in names)
+        except OSError:
+            pass
+        legacy = directory / 'connection.json'
+        if legacy.is_file():
+            paths.append(legacy)
+        for path in paths:
+            try:
+                record = json.loads(path.read_text(encoding='utf-8'))
+                url = urlsplit(record['url'])
+                pid = record['pid']
+                token = record['token']
+                if (
+                    url.scheme != 'http'
+                    or url.hostname != '127.0.0.1'
+                    or url.path != '/mcp'
+                    or not url.port
+                    or url.username
+                    or url.password
+                    or url.query
+                    or url.fragment
+                    or type(pid) is not int
+                    or pid <= 0
+                    or not isinstance(token, str)
+                    or not token
+                ):
+                    continue
+                candidates.append((project, path, record, int(url.port)))
+            except (OSError, ValueError, KeyError, TypeError):
+                continue
+
+    if not candidates:
+        return []
+
+    import psutil
+
+    servers: dict[tuple[int, str], dict[str, Any]] = {}
+    for project, path, record, port in candidates:
+        pid = record['pid']
+        try:
+            process = psutil.Process(pid)
+            if 'process_start_time' in record and record['process_start_time'] != process.create_time():
+                continue
+            if not any(
+                conn.status == psutil.CONN_LISTEN
+                and conn.laddr.ip == '127.0.0.1'
+                and conn.laddr.port == port
+                for conn in process.net_connections(kind='tcp')
+            ):
+                continue
+            servers.setdefault(
+                (pid, record['url']),
+                {
+                    **record,
+                    'project_directory': record.get('project_directory', str(project.resolve())),
+                    'connection_file': str(path),
+                },
+            )
+        except (OSError, ValueError, KeyError, TypeError, psutil.Error):
+            continue
+    return list(servers.values())
+
+
+def _collect_processes(*, include_game: bool = True) -> dict[str, Any]:
     import psutil
 
     self_pid = os.getpid()
@@ -505,9 +614,9 @@ def _inspect_windows_and_processes() -> dict[str, Any]:
                 continue
             name = proc.info['name'] or ''
             low = name.casefold()
-            if low == GAME_EXE.casefold():
+            if include_game and low == GAME_EXE.casefold():
                 game_procs.append({'pid': pid, 'name': name})
-            elif low in ('silverpalacelaunchercn.exe', 'launcher.exe'):
+            elif include_game and low in ('silverpalacelaunchercn.exe', 'launcher.exe'):
                 launcher_procs.append({'pid': pid, 'name': name})
             elif low in ('ok-sp.exe', 'pyappify-launcher.exe'):
                 try:
@@ -520,13 +629,61 @@ def _inspect_windows_and_processes() -> dict[str, Any]:
                 cmd_low = cmdline.casefold()
                 if 'ok-sp-agent' not in cmd_low:
                     is_main = 'ok-sp' in cmd_low and ('main.py' in cmd_low or ' -m ok ' in cmd_low)
-                    is_active_runner = 'agent_bridge.runner' in cmd_low and (
-                        ' run-plan' in cmd_low or ' serve-mcp' in cmd_low
-                    )
+                    is_active_runner = (
+                        'agent_bridge.runner' in cmd_low
+                        or 'agent_bridge\\runner.py' in cmd_low
+                        or 'agent_bridge/runner.py' in cmd_low
+                    ) and (' run-plan' in cmd_low or ' serve-mcp' in cmd_low)
                     if is_main or is_active_runner:
                         oksp_procs.append({'pid': pid, 'name': name, 'cmdline': cmdline[:220]})
         except (psutil.Error, OSError):
             continue
+    return {
+        'game_processes': game_procs,
+        'launcher_processes': launcher_procs,
+        'oksp_processes': oksp_procs,
+    }
+
+
+def list_oksp_processes() -> list[dict[str, Any]]:
+    """Lightweight check for running ok-sp / active agent_bridge runner processes (no GUI/pending/log scans)."""
+    return _collect_processes(include_game=False)['oksp_processes']
+
+
+def _latest_dir_entries(
+    folder: Path,
+    *,
+    suffix: str,
+    exclude_suffix: str = '',
+    limit: int,
+) -> list[Path]:
+    ranked: list[tuple[float, Path]] = []
+    try:
+        with os.scandir(folder) as entries:
+            for entry in entries:
+                name = entry.name
+                if not name.endswith(suffix):
+                    continue
+                if exclude_suffix and name.endswith(exclude_suffix):
+                    continue
+                try:
+                    if not entry.is_file():
+                        continue
+                    mtime = entry.stat().st_mtime
+                except OSError:
+                    continue
+                ranked.append((mtime, folder / name))
+    except OSError:
+        return []
+    ranked.sort(key=lambda item: item[0], reverse=True)
+    return [path for _, path in ranked[:limit]]
+
+
+def _inspect_windows_and_processes() -> dict[str, Any]:
+    procs = _collect_processes(include_game=True)
+    game_procs = procs['game_processes']
+    launcher_procs = procs['launcher_processes']
+    oksp_procs = procs['oksp_processes']
 
     game_windows: list[dict[str, Any]] = []
     try:
@@ -570,18 +727,59 @@ def _inspect_windows_and_processes() -> dict[str, Any]:
     }
 
 
+def restore_minimized_game_windows(*, wait_seconds: float = 2.0) -> list[dict[str, Any]]:
+    """Restore minimized SilverPalace game windows via SW_RESTORE without altering foreground/size guards."""
+    if os.name != 'nt':
+        return []
+    info = _inspect_windows_and_processes()
+    targets = [
+        w for w in info.get('game_windows', ())
+        if isinstance(w, dict) and isinstance(w.get('hwnd'), int) and w.get('minimized')
+    ]
+    if not targets:
+        return []
+    import time
+    import win32con
+    import win32gui
+
+    restored: list[dict[str, Any]] = []
+    deadline = time.monotonic() + max(0.0, float(wait_seconds))
+    for win in targets:
+        hwnd = win['hwnd']
+        try:
+            win32gui.ShowWindow(hwnd, win32con.SW_RESTORE)
+        except Exception as exc:
+            restored.append({'hwnd': hwnd, 'pid': win.get('pid'), 'restored': False, 'error': str(exc)})
+            continue
+        w = h = 0
+        while True:
+            try:
+                _, _, w, h = win32gui.GetClientRect(hwnd)
+            except Exception:
+                break
+            if w > 0 and h > 0 or time.monotonic() >= deadline:
+                break
+            time.sleep(0.1)
+        restored.append({
+            'hwnd': hwnd,
+            'pid': win.get('pid'),
+            'restored': True,
+            'client_width': w,
+            'client_height': h,
+        })
+    return restored
+
+
 def inspect_status(root: Path) -> dict[str, Any]:
     """Comprehensive read-only snapshot of game, ok-sp runtime, pending locks, reports, and screenshots."""
     root = Path(root)
     proc_info = _inspect_windows_and_processes()
     pending = inspect_pending(root)
 
-    # Discover live ok-script native LocalMcpServer instances
+    # Discover live ok-script native LocalMcpServer instances without importing ok/cv2/numpy
     live_mcp: list[dict[str, Any]] = []
     try:
-        from ok.core.mcp_server import discover_mcp_servers
-
-        for srv in discover_mcp_servers([root]):
+        for srv in discover_local_mcp_servers([root]):
             live_mcp.append({
                 'url': srv['url'],
                 'pid': srv['pid'],
@@ -591,55 +789,49 @@ def inspect_status(root: Path) -> dict[str, Any]:
     except Exception:
         pass
 
-    # Latest daily reports
+    # Latest daily reports (os.scandir reuses cached mtime on Windows)
     daily_dir = root / 'reports' / 'daily'
     latest_daily: list[dict[str, Any]] = []
-    if daily_dir.is_dir():
-        for p in sorted(daily_dir.glob('*.json'), key=lambda x: x.stat().st_mtime, reverse=True)[:3]:
-            try:
-                data = json.loads(p.read_text(encoding='utf-8'))
-                latest_daily.append({
-                    'file': str(p),
-                    'run_id': data.get('run_id'),
-                    'started_at': data.get('started_at'),
-                    'finished_at': data.get('finished_at'),
-                    'overall_status': data.get('overall_status'),
-                    'pending': data.get('pending'),
-                    'action_count': data.get('action_count'),
-                    'verified_count': data.get('verified_count'),
-                })
-            except Exception:
-                latest_daily.append({'file': str(p)})
+    for p in _latest_dir_entries(daily_dir, suffix='.json', limit=3):
+        try:
+            data = json.loads(p.read_text(encoding='utf-8'))
+            latest_daily.append({
+                'file': str(p),
+                'run_id': data.get('run_id'),
+                'started_at': data.get('started_at'),
+                'finished_at': data.get('finished_at'),
+                'overall_status': data.get('overall_status'),
+                'pending': data.get('pending'),
+                'action_count': data.get('action_count'),
+                'verified_count': data.get('verified_count'),
+            })
+        except Exception:
+            latest_daily.append({'file': str(p)})
 
     # Latest agent runs (exclude *.backup.json snapshots)
     runs_dir = root / 'reports' / 'agent' / 'runs'
     latest_agent_runs: list[dict[str, Any]] = []
-    if runs_dir.is_dir():
-        run_files = [p for p in runs_dir.glob('*.json') if not p.name.endswith('.backup.json')]
-        for p in sorted(run_files, key=lambda x: x.stat().st_mtime, reverse=True)[:5]:
-            try:
-                data = json.loads(p.read_text(encoding='utf-8'))
-                latest_agent_runs.append({
-                    'run_id': data.get('run_id'),
-                    'state': data.get('state'),
-                    'started_at': data.get('started_at'),
-                    'finished_at': data.get('finished_at'),
-                    'current_step': data.get('current_step'),
-                    'total_steps': len(data.get('steps', [])),
-                    'summary': data.get('summary'),
-                    'file': str(p),
-                })
-            except Exception:
-                latest_agent_runs.append({'file': str(p)})
+    for p in _latest_dir_entries(runs_dir, suffix='.json', exclude_suffix='.backup.json', limit=5):
+        try:
+            data = json.loads(p.read_text(encoding='utf-8'))
+            latest_agent_runs.append({
+                'run_id': data.get('run_id'),
+                'state': data.get('state'),
+                'started_at': data.get('started_at'),
+                'finished_at': data.get('finished_at'),
+                'current_step': data.get('current_step'),
+                'total_steps': len(data.get('steps', [])),
+                'summary': data.get('summary'),
+                'file': str(p),
+            })
+        except Exception:
+            latest_agent_runs.append({'file': str(p)})
 
     # Latest error screenshots
     err_dir = root / 'screenshots' / 'error'
-    latest_errors: list[str] = []
-    if err_dir.is_dir():
-        latest_errors = [
-            str(p)
-            for p in sorted(err_dir.glob('*.png'), key=lambda x: x.stat().st_mtime, reverse=True)[:8]
-        ]
+    latest_errors = [
+        str(p) for p in _latest_dir_entries(err_dir, suffix='.png', limit=8)
+    ]
 
     return {
         'ok_sp_version': VERSION,
@@ -651,3 +843,113 @@ def inspect_status(root: Path) -> dict[str, Any]:
         'latest_agent_runs': latest_agent_runs,
         'latest_error_screenshots': latest_errors,
     }
+
+
+_ACTIVE_RUN_STATES = frozenset({'running', 'queued', 'connecting', 'launching'})
+_DIAGNOSTIC_RUN_STATES = frozenset({'failed', 'blocked_pending', 'partial'})
+_RUN_SUFFIXES = ('.events.jsonl', '.console.log', '.backup.json', '.final.png', '.cancel', '.json')
+
+
+def _run_stem(name: str) -> str | None:
+    for suffix in _RUN_SUFFIXES:
+        if name.endswith(suffix):
+            return name[:-len(suffix)]
+    return None
+
+
+def _is_pid_alive(pid: int) -> bool:
+    """Return True if pid exists (conservative True on probe error so live runs are never pruned)."""
+    try:
+        import psutil
+        return bool(psutil.pid_exists(pid))
+    except Exception:
+        return True
+
+
+def prune_agent_runs(
+    runs_dir: Path,
+    *,
+    keep_runs: int = 30,
+    keep_final_pngs: int = 10,
+    keep_diagnostic: int = 20,
+    protect: str | None = None,
+) -> list[Path]:
+    """Bounded retention for agent run artifacts inside runs_dir (never touches configs/)."""
+    runs_dir = Path(runs_dir)
+    if not runs_dir.is_dir():
+        return []
+    groups: dict[str, list[Path]] = {}
+    pngs: list[tuple[float, str, Path]] = []
+    for entry in runs_dir.iterdir():
+        if not entry.is_file() or entry.name.endswith('.tmp'):
+            continue
+        stem = _run_stem(entry.name)
+        if not stem:
+            continue
+        groups.setdefault(stem, []).append(entry)
+        if entry.name.endswith('.final.png'):
+            try:
+                pngs.append((entry.stat().st_mtime, stem, entry))
+            except OSError:
+                continue
+
+    removed: list[Path] = []
+    # 1. Cap .final.png files first (they dominate disk usage at ~3 MB each)
+    pngs.sort(key=lambda item: (item[0], item[1]), reverse=True)
+    kept_pngs = 0
+    for _mtime, stem, path in pngs:
+        if stem == protect or kept_pngs < max(0, keep_final_pngs):
+            kept_pngs += 1
+            continue
+        try:
+            path.unlink(missing_ok=True)
+            removed.append(path)
+        except OSError:
+            pass
+
+    # 2. Cap run records while preserving active runs and recent diagnostic runs
+    ranked: list[tuple[float, str, list[Path]]] = []
+    for stem, files in groups.items():
+        mtimes = []
+        for fp in files:
+            try:
+                mtimes.append(fp.stat().st_mtime)
+            except OSError:
+                continue
+        ranked.append((max(mtimes, default=0.0), stem, files))
+    ranked.sort(key=lambda item: (item[0], item[1]), reverse=True)
+
+    kept_normal = 0
+    kept_diag = 0
+    for _mtime, stem, files in ranked:
+        if stem == protect:
+            kept_normal += 1
+            continue
+        if kept_normal < max(0, keep_runs):
+            kept_normal += 1
+            continue
+        state = ''
+        meta_pid: Any = None
+        meta_path = runs_dir / f'{stem}.json'
+        if meta_path.is_file():
+            try:
+                meta_data = json.loads(meta_path.read_text(encoding='utf-8'))
+                state = str(meta_data.get('state') or '')
+                meta_pid = meta_data.get('pid')
+            except (OSError, ValueError):
+                state = 'failed'  # keep unreadable metadata conservatively
+        if state in _ACTIVE_RUN_STATES:
+            # Recycle strictly inside runs_dir ONLY when a recorded positive PID is confirmed dead.
+            # Records without a PID stay preserved conservatively.
+            if not (type(meta_pid) is int and meta_pid > 0 and not _is_pid_alive(meta_pid)):
+                continue
+        if state in _DIAGNOSTIC_RUN_STATES and kept_diag < max(0, keep_diagnostic):
+            kept_diag += 1
+            continue
+        for fp in files:
+            try:
+                fp.unlink(missing_ok=True)
+                removed.append(fp)
+            except OSError:
+                pass
+    return removed

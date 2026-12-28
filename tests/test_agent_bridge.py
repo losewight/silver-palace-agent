@@ -62,15 +62,85 @@ class AgentBridgeCatalogTests(unittest.TestCase):
         self.assertEqual(set(cat['tasks'].keys()), expected)
 
     def test_catalog_summary_and_single_task_are_compact(self):
-        summary = get_catalog(summary=True)
-        self.assertLess(len(json.dumps(summary, ensure_ascii=False)), 6000)
-        self.assertIn('field_count', summary['tasks']['DailyUnifiedTask'])
+        import subprocess
+        import sys
+        from src.agent_bridge import catalog
+
+        # Cold summary must work from static task_registry metadata with zero task/cv2/numpy imports.
+        repo_root = Path(__file__).resolve().parents[1]
+        code = (
+            'import json, sys; from src.agent_bridge.catalog import get_catalog; '
+            's = get_catalog(summary=True); '
+            'print(json.dumps({"size": len(json.dumps(s, ensure_ascii=False)), '
+            '"tasks": list(s["tasks"]), '
+            '"has_groups": bool(s.get("training_groups")), '
+            '"task_mod": any(k.startswith("src.tasks.") for k in sys.modules), '
+            '"cv2": "cv2" in sys.modules, "numpy": "numpy" in sys.modules, '
+            '"pyside": "PySide6" in sys.modules, '
+            '"has_config_file": "config_file" in s["tasks"]["DailyUnifiedTask"], '
+            '"has_shorthand": "shorthand_keys" in s["tasks"]["DailyUnifiedTask"], '
+            '"has_queue_key": "training_queue_max_items" in s}))'
+        )
+        proc = subprocess.run([sys.executable, '-B', '-c', code], cwd=str(repo_root),
+                              capture_output=True, text=True, check=True, timeout=30)
+        cold = json.loads(proc.stdout.strip().splitlines()[-1])
+        self.assertLess(cold['size'], 6000)
+        self.assertIn('DailyUnifiedTask', cold['tasks'])
+        self.assertTrue(cold['has_groups'])
+        self.assertFalse(cold['task_mod'])
+        self.assertFalse(cold['cv2'])
+        self.assertFalse(cold['numpy'])
+        self.assertFalse(cold['pyside'])
+        self.assertTrue(cold['has_config_file'])
+        self.assertTrue(cold['has_shorthand'])
+        self.assertFalse(cold['has_queue_key'])
+
         single = get_catalog(task='日常')
         self.assertEqual(single['task'], 'DailyUnifiedTask')
         self.assertIn('声望奖励', single['schema']['fields'])
         self.assertIn('成就奖励', single['schema']['fields'])
         self.assertIn('每日送礼', single['schema']['fields'])
         self.assertLess(len(json.dumps(single, ensure_ascii=False)), 8000)
+
+        # Once cached in-process, summary enriches field_count without extra imports.
+        cached_summary = catalog.get_catalog(summary=True)
+        self.assertIn('field_count', cached_summary['tasks']['DailyUnifiedTask'])
+
+    def test_catalog_cli_flags_and_non_training_skips_training_queue(self):
+        import subprocess
+        import sys
+
+        repo_root = Path(__file__).resolve().parents[1]
+        p_sum = subprocess.run(
+            [sys.executable, '-B', '-X', 'utf8', '-m', 'src.agent_bridge.runner', 'catalog', '--summary'],
+            cwd=str(repo_root), capture_output=True, text=True, encoding='utf-8', check=True, timeout=30,
+        )
+        self.assertEqual(p_sum.stdout.count('\n'), 1)  # compact single-line JSON by default
+        summary = json.loads(p_sum.stdout)
+        self.assertIn('DailyUnifiedTask', summary['tasks'])
+        self.assertIn('hint', summary)
+
+        p_one = subprocess.run(
+            [sys.executable, '-B', '-X', 'utf8', '-m', 'src.agent_bridge.runner', 'catalog', '--task', 'TrainingTask', '--verbose'],
+            cwd=str(repo_root), capture_output=True, text=True, encoding='utf-8', check=True, timeout=30,
+        )
+        one = json.loads(p_one.stdout)
+        self.assertEqual(one['task'], 'TrainingTask')
+        self.assertEqual(one['training_queue_max_items'], 8)
+        self.assertIn('field_descriptions', one['schema'])
+
+        # Non-training single-task lookup must not pull in training_queue.
+        code = (
+            'import json, sys; from src.agent_bridge.catalog import get_catalog; '
+            'r = get_catalog(task="BountyTask"); '
+            'print(json.dumps({"groups": r["training_groups"], '
+            '"tq": "src.daily_flow.modules.training_queue" in sys.modules}))'
+        )
+        p_bounty = subprocess.run([sys.executable, '-B', '-c', code], cwd=str(repo_root),
+                                  capture_output=True, text=True, check=True, timeout=30)
+        bounty = json.loads(p_bounty.stdout.strip().splitlines()[-1])
+        self.assertIsNone(bounty['groups'])
+        self.assertFalse(bounty['tq'])
 
     def test_daily_and_training_catalog_live_fields(self):
         tasks = get_catalog()['tasks']
@@ -448,15 +518,159 @@ class AgentPlanTaskTests(unittest.TestCase):
                 rc = runner.main(['config-set', '--task', 'DailyUnifiedTask', '--json-file', str(payload_file), '--dry-run'])
             self.assertEqual(rc, 0)
             res = json.loads(buf_file.getvalue())
-            self.assertFalse(res['config']['声望奖励'])
-            self.assertTrue(res['config']['成就奖励'])
+            self.assertNotIn('config', res)
+            self.assertFalse(res['diff']['声望奖励']['after'])
+            self.assertTrue(res['diff']['成就奖励']['after'])
 
             buf_stdin = io.StringIO()
             fake_stdin = SimpleNamespace(buffer=io.BytesIO(json.dumps({'声望奖励': True}, ensure_ascii=False).encode('utf-8')))
             with patch.object(runner.sys, 'stdin', fake_stdin), contextlib.redirect_stdout(buf_stdin):
                 rc2 = runner.main(['config-set', '--task', 'DailyUnifiedTask', '--json', '-', '--dry-run'])
             self.assertEqual(rc2, 0)
-            self.assertTrue(json.loads(buf_stdin.getvalue())['config']['声望奖励'])
+            res2 = json.loads(buf_stdin.getvalue())
+            # CLI config-set omits full merged 'config' by default for token efficiency.
+            self.assertNotIn('config', res2)
+            self.assertEqual(res2['diff']['声望奖励']['after'], True)
+            self.assertEqual(buf_stdin.getvalue().count('\n'), 1)
+
+            # Opt-in --include-config restores full merged config payload.
+            buf_inc = io.StringIO()
+            with contextlib.redirect_stdout(buf_inc):
+                rc3 = runner.main(['config-set', '--task', 'DailyUnifiedTask', '--json-file', str(payload_file), '--dry-run', '--include-config'])
+            self.assertEqual(rc3, 0)
+            self.assertFalse(json.loads(buf_inc.getvalue())['config']['声望奖励'])
+
+            # CLI --no-estimate skips estimate computation and avoids training_queue/cv2 import.
+            buf_get = io.StringIO()
+            with contextlib.redirect_stdout(buf_get):
+                rc4 = runner.main(['config-get', '--task', 'TrainingTask', '--no-estimate'])
+            self.assertEqual(rc4, 0)
+            got = json.loads(buf_get.getvalue())
+            self.assertNotIn('estimate', got)
+
+            buf_pretty = io.StringIO()
+            with contextlib.redirect_stdout(buf_pretty):
+                rc5 = runner.main(['--pretty', 'config-get', '--task', 'TrainingTask', '--no-estimate'])
+            self.assertEqual(rc5, 0)
+            self.assertGreater(buf_pretty.getvalue().count('\n'), 1)
+
+    def test_config_get_no_estimate_skips_cv2_and_numpy(self):
+        import subprocess
+        import sys
+
+        repo_root = Path(__file__).resolve().parents[1]
+        code = (
+            'import json, sys; from pathlib import Path; '
+            'from src.agent_bridge.config_manager import get_task_config; '
+            'r = get_task_config(Path("."), None, include_estimate=False); '
+            'print(json.dumps({"has_est": any("estimate" in v for v in r.values()), '
+            '"cv2": "cv2" in sys.modules, "numpy": "numpy" in sys.modules, '
+            '"tq": "src.daily_flow.modules.training_queue" in sys.modules}))'
+        )
+        proc = subprocess.run([sys.executable, '-B', '-c', code], cwd=str(repo_root),
+                              capture_output=True, text=True, check=True, timeout=30)
+        loaded = json.loads(proc.stdout.strip().splitlines()[-1])
+        self.assertEqual(loaded, {'has_est': False, 'cv2': False, 'numpy': False, 'tq': False})
+
+    def test_discover_local_mcp_servers_and_list_oksp_processes(self):
+        from unittest.mock import patch
+        from src.agent_bridge.config_manager import discover_local_mcp_servers, list_oksp_processes
+
+        # Empty dir returns [] without importing ok/cv2.
+        self.assertEqual(discover_local_mcp_servers([self.root]), [])
+
+        conns = self.root / 'logs' / 'mcp' / 'connections'
+        conns.mkdir(parents=True)
+        conn_file = conns / 'live.json'
+        conn_file.write_text(json.dumps({
+            'url': 'http://127.0.0.1:18765/mcp',
+            'pid': os.getpid(),
+            'token': 'unit-test-token',
+            'process_start_time': 12345.0,
+        }), encoding='utf-8')
+        bad_file = conns / 'bad.json'
+        bad_file.write_text(json.dumps({
+            'url': 'http://example.com:80/mcp',
+            'pid': os.getpid(),
+            'token': 'bad',
+        }), encoding='utf-8')
+
+        fake_conn = SimpleNamespace(status='LISTEN', laddr=SimpleNamespace(ip='127.0.0.1', port=18765))
+
+        class FakeProc:
+            def __init__(self, _pid):
+                pass
+
+            def create_time(self):
+                return 12345.0
+
+            def net_connections(self, kind='tcp'):
+                return [fake_conn]
+
+        with patch('psutil.Process', FakeProc), patch('psutil.CONN_LISTEN', 'LISTEN'):
+            found = discover_local_mcp_servers([self.root])
+        self.assertEqual(len(found), 1)
+        self.assertEqual(found[0]['url'], 'http://127.0.0.1:18765/mcp')
+        self.assertEqual(found[0]['pid'], os.getpid())
+        self.assertEqual(found[0]['connection_file'], str(conn_file))
+
+        class FakeIterProc:
+            def __init__(self, pid, name, cmdline):
+                self.info = {'pid': pid, 'name': name}
+                self._cmdline = cmdline
+
+            def cmdline(self):
+                return self._cmdline
+
+        procs = [
+            FakeIterProc(100, 'SilverPalaceClient-Win64-Shipping.exe', ['game.exe']),
+            FakeIterProc(200, 'pythonw.exe', ['pythonw.exe', r'D:\ok-sp\src\agent_bridge\runner.py', 'run-plan']),
+            FakeIterProc(300, 'python.exe', ['python.exe', r'D:\ok-sp\src\agent_bridge\runner.py', 'status']),
+        ]
+        with patch('psutil.process_iter', return_value=procs):
+            oksp = list_oksp_processes()
+        self.assertEqual([p['pid'] for p in oksp], [200])
+
+    def test_build_plan_file_initial_state_and_update_run_meta(self):
+        from src.agent_bridge.runner import update_run_meta
+
+        built = build_plan_file(
+            self.root,
+            [{'task': '咖啡'}],
+            initial_pid=4242,
+            initial_state='launching',
+            initial_summary='launching test',
+        )
+        run_file = Path(built['run_file'])
+        rec = json.loads(run_file.read_text(encoding='utf-8'))
+        self.assertEqual(rec['pid'], 4242)
+        self.assertEqual(rec['state'], 'launching')
+        self.assertEqual(rec['summary'], 'launching test')
+        update_run_meta(run_file, {'state': 'connecting'})
+        self.assertEqual(json.loads(run_file.read_text(encoding='utf-8'))['state'], 'connecting')
+
+    def test_plan_task_post_step_checks_pending_once(self):
+        from unittest.mock import patch
+        from src.agent_bridge import config_manager as cm, plan_task as pt
+
+        built = build_plan_file(self.root, [{'task': '日常'}])
+        os.environ[PLAN_ENV] = built['plan_path']
+        os.environ[RUN_FILE_ENV] = built['run_file']
+
+        t1 = _FakeSubTask('一键日常', 'DailyUnifiedTask')
+        task = self._make_plan_task([t1])
+        calls = []
+        real_inspect = cm.inspect_pending
+
+        def spy_inspect(root):
+            calls.append(root)
+            return real_inspect(root)
+
+        with patch.object(cm, 'inspect_pending', side_effect=spy_inspect), \
+                patch.object(pt, 'inspect_pending', side_effect=spy_inspect):
+            task.run()
+        # Once before step 1 (via _blocking_pending) + once after step 1 (reused via filter_blocking_pending).
+        self.assertEqual(len(calls), 2)
 
     def test_final_screenshot_saved_and_uid_blurred(self):
         import numpy as np
@@ -583,13 +797,79 @@ class AgentPlanTaskTests(unittest.TestCase):
         self.assertTrue(removed)
         self.assertTrue(cfg_sentinel.exists())
         self.assertTrue((runs_dir / 'run_00.json').exists())   # failed diagnostic preserved
-        self.assertTrue((runs_dir / 'run_01.json').exists())   # active running preserved
+        self.assertTrue((runs_dir / 'run_01.json').exists())   # active running preserved (no PID)
         self.assertTrue((runs_dir / 'run_04.json').exists())   # protected current run
         self.assertTrue((runs_dir / 'run_05.json').exists())   # newest run
         self.assertFalse((runs_dir / 'run_02.json').exists())  # old succeeded pruned
         self.assertEqual(len(list(runs_dir.glob('*.final.png'))), 2)
 
+    def test_prune_agent_runs_recycles_dead_pid_active_only_and_preserves_configs(self):
+        from unittest.mock import patch
+        from src.agent_bridge.plan_task import prune_agent_runs
+
+        runs_dir = self.root / 'reports' / 'agent' / 'runs'
+        runs_dir.mkdir(parents=True)
+        cfg_sentinel = self.root / 'configs' / 'daily-pending.json'
+        cfg_sentinel.write_text('{"keep":true}', encoding='utf-8')
+        base_ts = 1_700_000_000.0
+        specs = [
+            ('dead_conn', 'connecting', 999991),
+            ('alive_run', 'running', 999992),
+            ('nopid_run', 'running', None),
+            ('newest_ok', 'succeeded', None),
+        ]
+        for idx, (rid, state, pid) in enumerate(specs):
+            payload = {'run_id': rid, 'state': state}
+            if pid is not None:
+                payload['pid'] = pid
+            fp = runs_dir / f'{rid}.json'
+            fp.write_text(json.dumps(payload), encoding='utf-8')
+            os.utime(fp, (base_ts + idx * 10, base_ts + idx * 10))
+
+        with patch('src.agent_bridge.config_manager._is_pid_alive', side_effect=lambda p: p == 999992):
+            prune_agent_runs(runs_dir, keep_runs=1, keep_final_pngs=1, keep_diagnostic=0)
+
+        self.assertTrue(cfg_sentinel.exists())
+        self.assertFalse((runs_dir / 'dead_conn.json').exists())
+        self.assertTrue((runs_dir / 'alive_run.json').exists())
+        self.assertTrue((runs_dir / 'nopid_run.json').exists())
+        self.assertTrue((runs_dir / 'newest_ok.json').exists())
+
+    def test_tail_log_lines_reverse_seek_utf16_and_dupe_folding(self):
+        from src.agent_bridge.runner import tail_log_lines
+
+        log_path = self.root / 'big.log'
+        lines = [
+            '2026-12-28 10:00:00,000 INFO TaskExecutor HotelTask:info_set 状态 房间1',
+            *[f'2026-12-28 10:00:01,{i:03d} INFO TaskExecutor FeatureSet:read_from_json spam {i}' for i in range(5)],
+            *[f'2026-12-28 10:00:02,{i:03d} INFO TaskExecutor HotelTask:info_set 状态 寻找门' for i in range(4)],
+            '2026-12-28 10:00:03,000 INFO TaskExecutor HotelTask:info_set 状态 过门完成',
+        ]
+        # Pad with filler above the 64 KiB chunk boundary to verify multi-chunk reverse seek + seam folding.
+        filler = [f'2026-12-28 09:00:00,000 DEBUG Worker filler line {i:04d} ' + ('x' * 120) for i in range(600)]
+        log_path.write_text('\n'.join(filler + lines) + '\n', encoding='utf-8')
+        got = tail_log_lines(log_path, limit=3, exclude_noise=True, collapse_dupes=True)
+        self.assertEqual(len(got), 3)
+        self.assertIn('房间1', got[0])
+        self.assertIn('寻找门 [x4]', got[1])
+        self.assertIn('过门完成', got[2])
+        self.assertFalse(any('FeatureSet:read_from_json' in ln for ln in got))
+
+        u16_path = self.root / 'utf16.log'
+        u16_lines = [
+            '2026-12-28 10:00:01,000 INFO T 中文一',
+            '2026-12-28 10:00:02,000 INFO T 中文二',
+            '2026-12-28 10:00:03,000 INFO T 中文二',
+        ]
+        u16_path.write_bytes(('\n'.join(u16_lines) + '\n').encode('utf-16'))
+        got_u16 = tail_log_lines(u16_path, limit=2, collapse_dupes=True)
+        self.assertEqual(len(got_u16), 2)
+        self.assertIn('中文一', got_u16[0])
+        self.assertIn('中文二 [x2]', got_u16[1])
+
     def test_wait_for_run_event_callback(self):
+        from unittest.mock import patch
+        from src.agent_bridge import runner
         from src.agent_bridge.runner import wait_for_run
 
         runs_dir = self.root / 'reports' / 'agent' / 'runs'
@@ -607,12 +887,27 @@ class AgentPlanTaskTests(unittest.TestCase):
         logs_dir.mkdir(parents=True, exist_ok=True)
         (logs_dir / 'ok-script.log').write_text(
             '2026-12-28 10:00:01,000 INFO FeatureSet:read_from_json spam\n'
-            '2026-12-28 10:00:02,000 INFO DailyUnifiedTask:info_set 结论 完成\n',
+            '2026-12-28 10:00:02,000 INFO DailyUnifiedTask:info_set 结论 等待中\n'
+            '2026-12-28 10:00:03,000 INFO DailyUnifiedTask:info_set 结论 等待中\n'
+            '2026-12-28 10:00:04,000 INFO DailyUnifiedTask:info_set 结论 完成\n',
             encoding='utf-8',
         )
 
+        # Unrelated log-file churn inside runs_dir must not trigger redundant json.loads calls.
+        noise_file = runs_dir / f'{rid}.console.log'
+        real_loads = json.loads
+        loads_count = 0
+
+        def spy_loads(text, *args, **kwargs):
+            nonlocal loads_count
+            loads_count += 1
+            return real_loads(text, *args, **kwargs)
+
         def _finish_soon():
-            time.sleep(0.15)
+            for i in range(4):
+                time.sleep(0.03)
+                noise_file.write_text(f'log line {i}\n', encoding='utf-8')
+            time.sleep(0.08)
             tmp = run_file.with_suffix('.tmp')
             tmp.write_text(json.dumps({
                 'run_id': rid,
@@ -626,15 +921,118 @@ class AgentPlanTaskTests(unittest.TestCase):
         t = threading.Thread(target=_finish_soon, daemon=True)
         t.start()
         t0 = time.monotonic()
-        rc, summary = wait_for_run(self.root, rid, timeout=5.0)
+        with patch.object(runner.json, 'loads', side_effect=spy_loads):
+            rc, summary = wait_for_run(self.root, rid, timeout=5.0)
         elapsed = time.monotonic() - t0
         t.join(timeout=2)
         self.assertEqual(rc, 0)
         self.assertEqual(summary['state'], 'succeeded')
         self.assertFalse(summary['timed_out'])
         self.assertLess(elapsed, 2.0)
-        self.assertFalse(any('FeatureSet:read_from_json' in ln for ln in summary['ok_script_log_tail']))
-        self.assertTrue(any('结论 完成' in ln for ln in summary['ok_script_log_tail']))
+        self.assertNotIn('ok_script_log_tail', summary)
+        # Initial read + changed terminal read + _compact_run_summary read = 3 (no churn re-parses).
+        self.assertLessEqual(loads_count, 3)
+
+        # Failed run retains filtered/folded log tail and caps top-level error.
+        rid_fail = '20261228_100001_wait02'
+        fail_file = runs_dir / f'{rid_fail}.json'
+        fail_file.write_text(json.dumps({
+            'run_id': rid_fail,
+            'state': 'failed',
+            'pid': os.getpid(),
+            'error': 'E' * 900,
+            'summary': '失败',
+            'steps': [{'index': 1, 'task': 'DailyUnifiedTask', 'status': 'failed'}],
+        }, ensure_ascii=False), encoding='utf-8')
+        rc_f, sum_f = wait_for_run(self.root, rid_fail, timeout=2.0)
+        self.assertEqual(rc_f, 1)
+        self.assertEqual(len(sum_f['error']), 400)
+        self.assertFalse(any('FeatureSet:read_from_json' in ln for ln in sum_f['ok_script_log_tail']))
+        self.assertTrue(any('等待中 [x2]' in ln for ln in sum_f['ok_script_log_tail']))
+        self.assertTrue(any('结论 完成' in ln for ln in sum_f['ok_script_log_tail']))
+
+    def test_wait_for_run_openprocess_error_codes_and_unclean_exit(self):
+        from unittest.mock import patch
+        import win32api
+        from src.agent_bridge.runner import wait_for_run
+
+        runs_dir = self.root / 'reports' / 'agent' / 'runs'
+        runs_dir.mkdir(parents=True, exist_ok=True)
+
+        class _FakeWinError(OSError):
+            def __init__(self, code: int):
+                super().__init__(code, f'winerror {code}')
+                self.winerror = code
+
+        # ERROR_ACCESS_DENIED (5): must NOT declare process exited; keep waiting for directory event.
+        rid_denied = '20261228_100002_wait03'
+        denied_file = runs_dir / f'{rid_denied}.json'
+        denied_file.write_text(json.dumps({
+            'run_id': rid_denied,
+            'state': 'running',
+            'pid': 424242,
+            'summary': '运行中',
+            'steps': [{'index': 1, 'task': 'DailyUnifiedTask', 'status': 'running'}],
+        }, ensure_ascii=False), encoding='utf-8')
+
+        def _finish_denied():
+            time.sleep(0.08)
+            tmp = denied_file.with_suffix('.tmp')
+            tmp.write_text(json.dumps({
+                'run_id': rid_denied,
+                'state': 'succeeded',
+                'pid': 424242,
+                'summary': '完成',
+                'steps': [{'index': 1, 'task': 'DailyUnifiedTask', 'status': 'succeeded'}],
+            }, ensure_ascii=False), encoding='utf-8')
+            tmp.replace(denied_file)
+
+        t = threading.Thread(target=_finish_denied, daemon=True)
+        t.start()
+        with patch.object(win32api, 'OpenProcess', side_effect=_FakeWinError(5)) as mock_open:
+            rc_d, sum_d = wait_for_run(self.root, rid_denied, timeout=3.0)
+        t.join(timeout=2)
+        self.assertEqual(rc_d, 0)
+        self.assertEqual(sum_d['state'], 'succeeded')
+        # Same PID should not trigger repeated OpenProcess calls on directory wakes.
+        self.assertEqual(mock_open.call_count, 1)
+
+        # ERROR_INVALID_PARAMETER (87) with non-terminal JSON: explicit unclean-exit error.
+        rid_dead = '20261228_100003_wait04'
+        dead_file = runs_dir / f'{rid_dead}.json'
+        dead_file.write_text(json.dumps({
+            'run_id': rid_dead,
+            'state': 'running',
+            'pid': 525252,
+            'summary': '运行中',
+            'steps': [{'index': 1, 'task': 'DailyUnifiedTask', 'status': 'running'}],
+        }, ensure_ascii=False), encoding='utf-8')
+        with patch.object(win32api, 'OpenProcess', side_effect=_FakeWinError(87)):
+            rc_x, sum_x = wait_for_run(self.root, rid_dead, timeout=2.0)
+        self.assertEqual(rc_x, 1)
+        self.assertTrue(sum_x.get('process_exited_without_terminal'))
+        self.assertIn('已退出但未写入终态', sum_x.get('error', ''))
+
+    def test_restore_minimized_game_windows(self):
+        from unittest.mock import patch
+        import win32con
+        import win32gui
+        from src.agent_bridge.config_manager import restore_minimized_game_windows
+
+        fake_info = {
+            'game_windows': [
+                {'hwnd': 111, 'pid': 10, 'minimized': False, 'client_width': 1536, 'client_height': 864},
+                {'hwnd': 222, 'pid': 20, 'minimized': True, 'client_width': 0, 'client_height': 0},
+            ]
+        }
+        with patch('src.agent_bridge.config_manager._inspect_windows_and_processes', return_value=fake_info), \
+             patch.object(win32gui, 'ShowWindow') as mock_show, \
+             patch.object(win32gui, 'GetClientRect', return_value=(0, 0, 1536, 864)):
+            restored = restore_minimized_game_windows(wait_seconds=0.5)
+        mock_show.assert_called_once_with(222, win32con.SW_RESTORE)
+        self.assertEqual(len(restored), 1)
+        self.assertTrue(restored[0]['restored'])
+        self.assertEqual(restored[0]['client_width'], 1536)
 
 
 class AgentMcpServerWrapperTests(unittest.TestCase):
@@ -740,7 +1138,7 @@ class AgentMcpServerWrapperTests(unittest.TestCase):
             old_root = mod.OK_SP_ROOT
             mod.OK_SP_ROOT = root
             try:
-                with patch.object(mod, 'inspect_status', return_value={'oksp_processes': []}), \
+                with patch.object(mod, 'list_oksp_processes', return_value=[]), \
                      patch.object(mod, '_launch_elevated_runner', return_value={'pid': 12345, 'executable': 'py', 'args': []}) as mock_launch:
                     res = mod.oksp_run_plan(steps=[{'task': 'DailyUnifiedTask', 'overrides': {'声望奖励': True}}], keep_mcp_alive=True)
                     self.assertTrue(res['started'], res)

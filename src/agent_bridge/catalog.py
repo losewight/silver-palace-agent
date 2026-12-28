@@ -281,6 +281,38 @@ def clear_schema_cache() -> None:
         _SCHEMA_CACHE.clear()
 
 
+def _summary_task_entry(canonical: str, *, include_descriptions: bool = False) -> dict[str, Any]:
+    """Build a summary entry from static task_registry metadata with zero task-module imports."""
+    from src import task_registry as registry
+
+    meta = registry.TASKS.get(canonical)
+    with _SCHEMA_CACHE_LOCK:
+        cached = (
+            _SCHEMA_CACHE.get((VERSION, canonical, bool(include_descriptions)))
+            or _SCHEMA_CACHE.get((VERSION, canonical, False))
+        )
+    if cached is not None:
+        item: dict[str, Any] = {
+            'title': cached['title'],
+            'config_file': cached['config_file'],
+            'description': cached['description'],
+            'field_count': len(cached['fields']),
+        }
+        if meta is not None and meta.group:
+            item['group'] = meta.group
+    else:
+        item = {
+            'title': canonical,
+            'config_file': f'configs/{canonical}.json',
+            'description': meta.summary if meta is not None else '',
+        }
+        if meta is not None and meta.group:
+            item['group'] = meta.group
+    if canonical in _SHORTHAND_KEYS:
+        item['shorthand_keys'] = list(_SHORTHAND_KEYS[canonical].keys())
+    return item
+
+
 def get_catalog(
     task: str | None = None,
     *,
@@ -288,40 +320,58 @@ def get_catalog(
     include_descriptions: bool = False,
 ) -> dict[str, Any]:
     """Return a live catalog of registered ok-sp tasks, dungeons, and validated schemas."""
-    from src.daily_flow.modules import training_catalog, training_queue
-
-    groups = {group: list(names) for group, names in training_catalog.GROUPS.items()}
-
     if task:
         canonical = resolve_task_name(task)
         schema = _cached_task_schema(canonical, include_descriptions=include_descriptions)
+        groups = None
+        queue_max_items = None
+        queue_max_rounds = None
+        scrolled = None
+        if canonical in ('DailyUnifiedTask', 'TrainingTask'):
+            from src.daily_flow.modules import training_catalog
+
+            groups = {group: list(names) for group, names in training_catalog.GROUPS.items()}
+            if canonical == 'TrainingTask':
+                from src.daily_flow.modules import training_queue
+
+                queue_max_items = training_queue.MAX_ITEMS
+                queue_max_rounds = training_queue.MAX_ROUNDS
+                scrolled = training_queue.SCROLLED
         return {
             'version': VERSION,
             'task': canonical,
             'schema': schema,
-            'training_groups': groups if canonical in ('DailyUnifiedTask', 'TrainingTask') else None,
-            'training_queue_max_items': training_queue.MAX_ITEMS if canonical == 'TrainingTask' else None,
-            'training_queue_max_rounds_per_item': training_queue.MAX_ROUNDS if canonical == 'TrainingTask' else None,
-            'special_scroll_dungeon': training_queue.SCROLLED if canonical == 'TrainingTask' else None,
+            'training_groups': groups,
+            'training_queue_max_items': queue_max_items,
+            'training_queue_max_rounds_per_item': queue_max_rounds,
+            'special_scroll_dungeon': scrolled,
         }
 
-    tasks: dict[str, Any] = {}
-    for canonical in CANONICAL_TASKS:
-        full = _cached_task_schema(canonical, include_descriptions=include_descriptions)
-        if summary:
-            item: dict[str, Any] = {
-                'title': full['title'],
-                'config_file': full['config_file'],
-                'description': full['description'],
-                'field_count': len(full['fields']),
-            }
-            if 'shorthand_keys' in full:
-                item['shorthand_keys'] = list(full['shorthand_keys'].keys())
-            tasks[canonical] = item
-        else:
-            tasks[canonical] = full
+    from src.daily_flow.modules import training_catalog
 
-    result: dict[str, Any] = {
+    groups = {group: list(names) for group, names in training_catalog.GROUPS.items()}
+
+    if summary:
+        tasks = {
+            canonical: _summary_task_entry(canonical, include_descriptions=include_descriptions)
+            for canonical in CANONICAL_TASKS
+        }
+        return {
+            'version': VERSION,
+            'game_exe': GAME_EXE,
+            'game_class': GAME_CLASS,
+            'tasks': tasks,
+            'training_groups': groups,
+            'hint': '传入 task="<任务名或别名>"（CLI: --task <name>）获取完整字段 schema（加 verbose/--verbose 含字段说明与队列限制）。',
+        }
+
+    from src.daily_flow.modules import training_queue
+
+    tasks = {
+        canonical: _cached_task_schema(canonical, include_descriptions=include_descriptions)
+        for canonical in CANONICAL_TASKS
+    }
+    return {
         'version': VERSION,
         'game_exe': GAME_EXE,
         'game_class': GAME_CLASS,
@@ -331,6 +381,3 @@ def get_catalog(
         'training_queue_max_rounds_per_item': training_queue.MAX_ROUNDS,
         'special_scroll_dungeon': training_queue.SCROLLED,
     }
-    if summary:
-        result['hint'] = '传入 task="<任务名或别名>" 获取该任务的完整字段 schema（加 verbose=True 含字段说明）。'
-    return result

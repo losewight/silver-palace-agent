@@ -6,6 +6,7 @@ from datetime import datetime
 import json
 import os
 from pathlib import Path
+import re
 import secrets
 import sys
 import threading
@@ -25,10 +26,12 @@ from src.agent_bridge.config_manager import (
     get_task_config,
     inspect_pending,
     inspect_status,
-    normalize_updates,
+    restore_minimized_game_windows,
 )
 PLAN_ENV = 'OK_SP_AGENT_PLAN'
 RUN_FILE_ENV = 'OK_SP_AGENT_RUN_FILE'
+_LOG_PREFIX_RE = re.compile(r'^\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2}(?:[.,]\d+)?\s+[A-Z]+\s+\S+\s+')
+_TOP_ERROR_MAX_CHARS = 400
 
 
 def _now_tag() -> str:
@@ -39,10 +42,13 @@ def _now_iso() -> str:
     return datetime.now().astimezone().isoformat(timespec='seconds')
 
 
-def _emit_json(data: Any) -> None:
+def _emit_json(data: Any, *, pretty: bool = False) -> None:
     if hasattr(sys.stdout, 'reconfigure'):
         sys.stdout.reconfigure(encoding='utf-8')
-    print(json.dumps(data, ensure_ascii=False, indent=2))
+    if pretty:
+        print(json.dumps(data, ensure_ascii=False, indent=2))
+    else:
+        print(json.dumps(data, ensure_ascii=False, separators=(',', ':')))
 
 
 def _update_run_file(run_file: Path, patch: dict[str, Any]) -> None:
@@ -51,6 +57,20 @@ def _update_run_file(run_file: Path, patch: dict[str, Any]) -> None:
     tmp = run_file.with_suffix(run_file.suffix + '.tmp')
     tmp.write_text(json.dumps(rec, ensure_ascii=False, indent=2), encoding='utf-8')
     tmp.replace(run_file)
+
+
+def update_run_meta(run_file: Path, patch: dict[str, Any]) -> None:
+    """Public atomic metadata patch helper for external callers such as server.py."""
+    _update_run_file(Path(run_file), patch)
+
+
+def _best_effort_prune(run_file: Path) -> None:
+    try:
+        from src.agent_bridge.config_manager import prune_agent_runs
+
+        prune_agent_runs(run_file.parent, protect=run_file.stem)
+    except Exception:
+        pass
 
 
 def _register_agent_plan_title_entry() -> None:
@@ -95,6 +115,9 @@ def build_plan_file(
     continue_on_error: bool = False,
     restore_configs_after: bool = False,
     run_id: str | None = None,
+    initial_pid: int | None = None,
+    initial_state: str = 'queued',
+    initial_summary: str | None = None,
 ) -> dict[str, Any]:
     """Validate every step in a plan, compute estimates/warnings, and persist under reports/agent/plans/."""
     if not isinstance(steps, list) or not steps:
@@ -158,8 +181,8 @@ def build_plan_file(
         'run_id': rid,
         'plan_path': str(plan_path),
         'console_log': str(console_log),
-        'pid': None,
-        'state': 'queued',
+        'pid': initial_pid,
+        'state': initial_state,
         'created_at': payload['created_at'],
         'started_at': None,
         'finished_at': None,
@@ -176,7 +199,7 @@ def build_plan_file(
             }
             for i, s in enumerate(validated_steps, 1)
         ],
-        'summary': '已入队，等待提权进程启动并连接游戏',
+        'summary': initial_summary if initial_summary is not None else '已入队，等待提权进程启动并连接游戏',
     }
     run_file.write_text(json.dumps(init_run, ensure_ascii=False, indent=2), encoding='utf-8')
     return {
@@ -234,6 +257,7 @@ def run_plan_in_process(
             'summary': err,
         })
         print(err)
+        _best_effort_prune(run_file)
         return 2
 
     if cancel_file.exists():
@@ -242,7 +266,15 @@ def run_plan_in_process(
             'finished_at': _now_iso(),
             'summary': '在连接游戏前收到取消指令，已退出',
         })
+        _best_effort_prune(run_file)
         return 0
+
+    try:
+        restored = restore_minimized_game_windows()
+        if restored:
+            print(f'检测到最小化游戏窗口，已尝试恢复：{restored}')
+    except Exception as exc:
+        print(f'恢复最小化游戏窗口时出现警告：{exc}')
 
     app_holder: list[Any] = [None]
     stop_watcher = threading.Event()
@@ -265,6 +297,7 @@ def run_plan_in_process(
                 'finished_at': _now_iso(),
                 'summary': '连接游戏后收到取消指令，未执行任务',
             })
+            _best_effort_prune(run_file)
             return 0
 
         config['onetime_tasks'] = [
@@ -309,6 +342,7 @@ def run_plan_in_process(
                 'finished_at': _now_iso(),
                 'summary': f'启动或运行阶段异常：{exc}',
             })
+        _best_effort_prune(run_file)
         return 1
     finally:
         stop_watcher.set()
@@ -374,13 +408,167 @@ def serve_mcp_in_process(*, gui: bool = True, port: int = 8765, connect: bool = 
 TERMINAL_STATES = frozenset({'succeeded', 'partial', 'failed', 'cancelled', 'blocked_pending'})
 
 
-def _tail_clean_lines(path: Path, limit: int = 20) -> list[str]:
+def is_noisy_log_line(line: str) -> bool:
+    """True for high-volume non-actionable loader spam lines."""
+    return 'FeatureSet:read_from_json ' in line
+
+
+def log_line_dedup_key(line: str) -> str:
+    """Normalize a log line by stripping leading timestamp/level/thread for duplicate folding."""
+    if not line:
+        return ''
+    return _LOG_PREFIX_RE.sub('', line, count=1)
+
+
+def collapse_duplicate_log_lines(lines: list[str]) -> list[str]:
+    """Collapse consecutive duplicate log lines (ignoring timestamp/level/thread) with [xN] suffix."""
+    if not lines:
+        return []
+    out: list[str] = []
+    cur_line = lines[0]
+    cur_key = log_line_dedup_key(cur_line)
+    cur_count = 1
+    for line in lines[1:]:
+        key = log_line_dedup_key(line)
+        if key and key == cur_key:
+            cur_count += 1
+        else:
+            out.append(f'{cur_line} [x{cur_count}]' if cur_count > 1 else cur_line)
+            cur_line = line
+            cur_key = key
+            cur_count = 1
+    out.append(f'{cur_line} [x{cur_count}]' if cur_count > 1 else cur_line)
+    return out
+
+
+def _detect_log_encoding(fh) -> tuple[str, bool]:
+    head = fh.read(512)
+    if head.startswith(b'\xfe\xff'):
+        return 'utf-16-be', True
+    if head.startswith(b'\xff\xfe'):
+        return 'utf-16-le', True
+    if b'\x00' in head:
+        return 'utf-16-le', True
+    return 'utf-8', False
+
+
+def tail_log_lines(
+    path: Path,
+    limit: int = 20,
+    *,
+    pattern: str = '',
+    exclude_noise: bool = False,
+    collapse_dupes: bool = False,
+    max_scan_bytes: int | None = None,
+) -> list[str]:
+    """Bounded EOF reverse-seek log tail reader with optional noise filtering and dupe folding."""
+    path = Path(path)
     if not path.is_file():
         return []
-    raw = path.read_bytes()
-    text = raw.decode('utf-16', errors='replace') if raw.startswith((b'\xff\xfe', b'\xfe\xff')) or (b'\x00' in raw[:512]) else raw.decode('utf-8', errors='replace')
-    lines = [ln for ln in text.splitlines() if 'FeatureSet:read_from_json ' not in ln]
-    return lines[-max(1, min(limit, 200)):]
+    try:
+        file_size = path.stat().st_size
+    except OSError:
+        return []
+    if file_size <= 0:
+        return []
+
+    cap = max(1, min(int(limit), 500))
+    rx = re.compile(pattern, re.IGNORECASE) if pattern else None
+    scan_limit = max_scan_bytes if max_scan_bytes is not None else (512 * 1024 if rx else 256 * 1024)
+    chunk_size = 64 * 1024
+
+    # When folding duplicates, walk newest -> oldest so each run keeps its earliest timestamp + [xN].
+    runs: list[list[Any]] = []  # [key, earliest_line, count]
+    plain: list[str] = []
+    # Collect one extra folded run so the oldest emitted line finishes merging across chunk seams.
+    target_runs = cap + 1 if collapse_dupes else cap
+
+    with path.open('rb') as fh:
+        encoding, is_utf16 = _detect_log_encoding(fh)
+        pos = file_size
+        if is_utf16 and (pos % 2 == 1):
+            pos -= 1
+        carry = b''
+        scanned = 0
+        while pos > 0 and scanned < scan_limit:
+            step = min(chunk_size, pos, scan_limit - scanned)
+            if is_utf16:
+                step = step if step >= 2 else 2
+                step -= step % 2
+                if pos - step < 0:
+                    step = pos
+            start = pos - step
+            fh.seek(start)
+            chunk = fh.read(step)
+            pos = start
+            scanned += len(chunk)
+            data = chunk + carry
+            if pos > 0:
+                sep = b'\n\x00' if encoding == 'utf-16-le' else (b'\x00\n' if encoding == 'utf-16-be' else b'\n')
+                split_at = data.find(sep)
+                if split_at == -1:
+                    carry = data
+                    continue
+                carry = data[:split_at]
+                data = data[split_at + len(sep):]
+            else:
+                carry = b''
+            text = data.decode(encoding, errors='replace')
+            if pos == 0 and text.startswith('\ufeff'):
+                text = text[1:]
+            chunk_lines = text.splitlines()
+            for line in reversed(chunk_lines):
+                if exclude_noise and is_noisy_log_line(line):
+                    continue
+                if rx is not None and not rx.search(line):
+                    continue
+                if collapse_dupes:
+                    key = log_line_dedup_key(line)
+                    if runs and key and key == runs[-1][0]:
+                        runs[-1][1] = line
+                        runs[-1][2] += 1
+                    else:
+                        runs.append([key, line, 1])
+                        if len(runs) > target_runs:
+                            break
+                else:
+                    plain.append(line)
+                    if len(plain) >= target_runs:
+                        break
+            if (collapse_dupes and len(runs) > target_runs) or (not collapse_dupes and len(plain) >= target_runs):
+                break
+        if carry and pos == 0 and ((collapse_dupes and len(runs) <= target_runs) or (not collapse_dupes and len(plain) < target_runs)):
+            text = carry.decode(encoding, errors='replace')
+            if text.startswith('\ufeff'):
+                text = text[1:]
+            for line in reversed(text.splitlines()):
+                if exclude_noise and is_noisy_log_line(line):
+                    continue
+                if rx is not None and not rx.search(line):
+                    continue
+                if collapse_dupes:
+                    key = log_line_dedup_key(line)
+                    if runs and key and key == runs[-1][0]:
+                        runs[-1][1] = line
+                        runs[-1][2] += 1
+                    else:
+                        runs.append([key, line, 1])
+                else:
+                    plain.append(line)
+                    if len(plain) >= target_runs:
+                        break
+
+    if collapse_dupes:
+        selected = runs[:cap]
+        selected.reverse()
+        return [f'{ln} [x{cnt}]' if cnt > 1 else ln for _k, ln, cnt in selected]
+    plain = plain[:cap]
+    plain.reverse()
+    return plain
+
+
+def _tail_clean_lines(path: Path, limit: int = 20) -> list[str]:
+    return tail_log_lines(path, limit=limit, exclude_noise=True, collapse_dupes=True)
 
 
 def _compact_run_summary(run_file: Path, root: Path, *, timed_out: bool = False) -> dict[str, Any]:
@@ -414,19 +602,80 @@ def _compact_run_summary(run_file: Path, root: Path, *, timed_out: bool = False)
         if isinstance(pa, dict) and pa.get('has_pending'):
             item['pending_after_files'] = [r.get('file') for r in pa.get('records', ()) if isinstance(r, dict)]
         steps_out.append(item)
-    return {
+    state = record.get('state')
+    raw_error = record.get('error')
+    out: dict[str, Any] = {
         'run_id': record.get('run_id', run_file.stem),
-        'state': record.get('state'),
+        'state': state,
         'timed_out': timed_out,
         'pid': record.get('pid'),
         'started_at': record.get('started_at'),
         'finished_at': record.get('finished_at'),
         'summary': record.get('summary'),
         'final_screenshot': record.get('final_screenshot'),
-        'error': record.get('error'),
+        'error': str(raw_error)[:_TOP_ERROR_MAX_CHARS] if raw_error else raw_error,
         'steps': steps_out,
-        'ok_script_log_tail': _tail_clean_lines(root / 'logs' / 'ok-script.log', limit=20),
     }
+    if state != 'succeeded' or timed_out:
+        out['ok_script_log_tail'] = _tail_clean_lines(root / 'logs' / 'ok-script.log', limit=20)
+    return out
+
+
+def _latest_run_file_scandir(runs_dir: Path) -> Path | None:
+    best_mtime = -1.0
+    best_path: Path | None = None
+    try:
+        with os.scandir(runs_dir) as entries:
+            for entry in entries:
+                name = entry.name
+                if not name.endswith('.json') or name.endswith('.backup.json'):
+                    continue
+                try:
+                    if not entry.is_file():
+                        continue
+                    mtime = entry.stat().st_mtime
+                except OSError:
+                    continue
+                if mtime >= best_mtime:
+                    best_mtime = mtime
+                    best_path = runs_dir / name
+    except OSError:
+        return None
+    return best_path
+
+
+def _read_run_if_changed(
+    run_file: Path,
+    last_sig: tuple[int, int] | None,
+) -> tuple[dict[str, Any] | None, tuple[int, int] | None]:
+    try:
+        st = run_file.stat()
+        sig = (st.st_mtime_ns, st.st_size)
+    except OSError:
+        return {}, None
+    if last_sig is not None and sig == last_sig:
+        return None, last_sig
+    try:
+        return json.loads(run_file.read_text(encoding='utf-8')), sig
+    except (OSError, ValueError):
+        return {}, None
+
+
+def _winerror_code(exc: BaseException) -> int | None:
+    code = getattr(exc, 'winerror', None)
+    if isinstance(code, int):
+        return code
+    if exc.args and isinstance(exc.args[0], int):
+        return exc.args[0]
+    return None
+
+
+def _unclean_exit_summary(run_file: Path, root: Path, pid: int | None) -> dict[str, Any]:
+    summary = _compact_run_summary(run_file, root, timed_out=False)
+    summary['process_exited_without_terminal'] = True
+    if not summary.get('error'):
+        summary['error'] = f'进程 (pid={pid}) 已退出但未写入终态'
+    return summary
 
 
 def wait_for_run(root: Path, run_id: str = '', *, timeout: float = 600.0) -> tuple[int, dict[str, Any]]:
@@ -434,91 +683,170 @@ def wait_for_run(root: Path, run_id: str = '', *, timeout: float = 600.0) -> tup
     root = Path(root)
     runs_dir = root / 'reports' / 'agent' / 'runs'
     if run_id:
-        run_file = runs_dir / f'{run_id}.json'
+        run_file: Path | None = runs_dir / f'{run_id}.json'
     else:
-        candidates = sorted(
-            (p for p in runs_dir.glob('*.json') if not p.name.endswith('.backup.json')),
-            key=lambda x: x.stat().st_mtime,
-            reverse=True,
-        ) if runs_dir.is_dir() else []
-        run_file = candidates[0] if candidates else None
+        run_file = _latest_run_file_scandir(runs_dir)
     if run_file is None or not run_file.is_file():
         return 1, {'found': False, 'error': f'未找到运行记录：{run_id or "(latest)"}'}
 
     deadline = time.monotonic() + max(1.0, float(timeout))
     win_wait = os.name == 'nt'
-    while True:
+    last_sig: tuple[int, int] | None = None
+    rec: dict[str, Any] = {}
+    if not win_wait:
+        while True:
+            updated, last_sig = _read_run_if_changed(run_file, last_sig)
+            if updated is not None:
+                rec = updated
+            state = rec.get('state')
+            if state in TERMINAL_STATES:
+                summary = _compact_run_summary(run_file, root, timed_out=False)
+                code = 0 if state in ('succeeded', 'partial') else 2 if state == 'blocked_pending' else 1
+                return code, summary
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return 3, _compact_run_summary(run_file, root, timed_out=True)
+            time.sleep(min(0.25, remaining))
+
+    import win32api
+    import win32con
+    import win32event
+    import win32file
+
+    h_dir = None
+    h_proc = None
+    h_proc_pid: int | None = None
+    try:
+        # Arm directory notification BEFORE first read to eliminate TOCTOU stalls when pid is None.
         try:
-            rec = json.loads(run_file.read_text(encoding='utf-8'))
-        except (OSError, ValueError):
-            rec = {}
-        state = rec.get('state')
-        pid = rec.get('pid')
-        if state in TERMINAL_STATES:
-            summary = _compact_run_summary(run_file, root, timed_out=False)
-            code = 0 if state in ('succeeded', 'partial') else 2 if state == 'blocked_pending' else 1
-            return code, summary
-
-        remaining_ms = int((deadline - time.monotonic()) * 1000)
-        if remaining_ms <= 0:
-            return 3, _compact_run_summary(run_file, root, timed_out=True)
-
-        if win_wait:
-            import win32api
-            import win32con
-            import win32event
-            import win32file
-
-            handles = []
-            h_proc = None
+            h_dir = win32file.FindFirstChangeNotification(
+                str(run_file.parent),
+                False,
+                win32con.FILE_NOTIFY_CHANGE_LAST_WRITE | win32con.FILE_NOTIFY_CHANGE_FILE_NAME,
+            )
+        except Exception:
             h_dir = None
-            try:
-                if isinstance(pid, int) and pid > 0:
-                    try:
-                        h_proc = win32api.OpenProcess(win32con.SYNCHRONIZE, False, pid)
-                        handles.append(h_proc)
-                    except Exception:
-                        # Process already exited between reading JSON and opening handle; re-read once
-                        try:
-                            rec2 = json.loads(run_file.read_text(encoding='utf-8'))
-                        except (OSError, ValueError):
-                            rec2 = {}
-                        if rec2.get('state') in TERMINAL_STATES:
-                            continue
-                        if state in ('running', 'connecting', 'launching'):
-                            return 1, _compact_run_summary(run_file, root, timed_out=False)
-                h_dir = win32file.FindFirstChangeNotification(
-                    str(run_file.parent),
-                    False,
-                    win32con.FILE_NOTIFY_CHANGE_LAST_WRITE | win32con.FILE_NOTIFY_CHANGE_FILE_NAME,
-                )
-                handles.append(h_dir)
-                # Cap each kernel wait at 15s so external state transitions are always rechecked promptly
-                win32event.WaitForMultipleObjects(handles, False, min(remaining_ms, 15000))
-            finally:
-                if h_dir is not None:
-                    try:
-                        win32file.FindCloseChangeNotification(h_dir)
-                    except Exception:
-                        pass
+
+        while True:
+            updated, last_sig = _read_run_if_changed(run_file, last_sig)
+            if updated is not None:
+                rec = updated
+            state = rec.get('state')
+            pid = rec.get('pid')
+            if state in TERMINAL_STATES:
+                summary = _compact_run_summary(run_file, root, timed_out=False)
+                code = 0 if state in ('succeeded', 'partial') else 2 if state == 'blocked_pending' else 1
+                return code, summary
+
+            remaining_ms = int((deadline - time.monotonic()) * 1000)
+            if remaining_ms <= 0:
+                return 3, _compact_run_summary(run_file, root, timed_out=True)
+
+            if h_dir is None:
+                try:
+                    h_dir = win32file.FindFirstChangeNotification(
+                        str(run_file.parent),
+                        False,
+                        win32con.FILE_NOTIFY_CHANGE_LAST_WRITE | win32con.FILE_NOTIFY_CHANGE_FILE_NAME,
+                    )
+                except Exception:
+                    h_dir = None
+
+            new_pid = pid if (isinstance(pid, int) and pid > 0) else None
+            if new_pid != h_proc_pid:
                 if h_proc is not None:
                     try:
                         win32api.CloseHandle(h_proc)
                     except Exception:
                         pass
-        else:
-            time.sleep(min(0.25, remaining_ms / 1000.0))
+                    h_proc = None
+                    h_proc_pid = None
+                if new_pid is not None:
+                    try:
+                        h_proc = win32api.OpenProcess(win32con.SYNCHRONIZE, False, new_pid)
+                        h_proc_pid = new_pid
+                    except Exception as exc:
+                        # Record PID so we don't retry OpenProcess on every directory wake.
+                        h_proc_pid = new_pid
+                        err_code = _winerror_code(exc)
+                        # Only ERROR_INVALID_PARAMETER (87) confirms the PID no longer exists;
+                        # ERROR_ACCESS_DENIED (5) happens when watching an elevated process
+                        # from a non-elevated waiter, so fall back to directory notifications.
+                        if err_code == 87:
+                            rec2, last_sig = _read_run_if_changed(run_file, None)
+                            if rec2 is not None:
+                                rec = rec2
+                            if rec.get('state') in TERMINAL_STATES:
+                                continue
+                            if rec.get('state') in ('running', 'connecting', 'launching'):
+                                return 1, _unclean_exit_summary(run_file, root, new_pid)
+
+            handles = []
+            proc_idx: int | None = None
+            dir_idx: int | None = None
+            if h_proc is not None:
+                proc_idx = len(handles)
+                handles.append(h_proc)
+            if h_dir is not None:
+                dir_idx = len(handles)
+                handles.append(h_dir)
+            if not handles:
+                time.sleep(min(0.25, remaining_ms / 1000.0))
+                continue
+
+            rc = win32event.WaitForMultipleObjects(handles, False, min(remaining_ms, 15000))
+            if proc_idx is not None and rc == win32event.WAIT_OBJECT_0 + proc_idx:
+                # Target process signaled exit: re-check final JSON cleanly (once after brief grace).
+                rec2, last_sig = _read_run_if_changed(run_file, None)
+                if rec2 is not None:
+                    rec = rec2
+                if rec.get('state') in TERMINAL_STATES:
+                    continue
+                time.sleep(0.05)
+                rec3, last_sig = _read_run_if_changed(run_file, None)
+                if rec3 is not None:
+                    rec = rec3
+                if rec.get('state') in TERMINAL_STATES:
+                    continue
+                if rec.get('state') in ('running', 'connecting', 'launching'):
+                    return 1, _unclean_exit_summary(run_file, root, h_proc_pid)
+            elif dir_idx is not None and rc == win32event.WAIT_OBJECT_0 + dir_idx:
+                try:
+                    win32file.FindNextChangeNotification(h_dir)
+                except Exception:
+                    try:
+                        win32file.FindCloseChangeNotification(h_dir)
+                    except Exception:
+                        pass
+                    h_dir = None
+    finally:
+        if h_dir is not None:
+            try:
+                win32file.FindCloseChangeNotification(h_dir)
+            except Exception:
+                pass
+        if h_proc is not None:
+            try:
+                win32api.CloseHandle(h_proc)
+            except Exception:
+                pass
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog='oksp-agent-runner')
+    parser.add_argument('--pretty', action='store_true', help='Pretty-print JSON output with indent=2')
     sub = parser.add_subparsers(dest='cmd', required=True)
 
     sub.add_parser('status')
-    sub.add_parser('catalog')
+
+    p_cat = sub.add_parser('catalog')
+    p_cat.add_argument('--task', default='', help='Task name or alias for single-task schema')
+    p_cat.add_argument('--summary', action='store_true', help='Zero-import overview from static task_registry metadata')
+    p_cat.add_argument('--verbose', action='store_true', help='Include field descriptions')
 
     p_get = sub.add_parser('config-get')
     p_get.add_argument('--task')
+    p_get.add_argument('--no-estimate', action='store_true', help='Skip stamina/cost estimation (avoids training_run/cv2 import)')
 
     p_set = sub.add_parser('config-set')
     p_set.add_argument('--task', required=True)
@@ -526,6 +854,7 @@ def main(argv: list[str] | None = None) -> int:
     p_set_src.add_argument('--json', dest='updates_json', help='JSON string or "-" to read UTF-8 JSON from stdin')
     p_set_src.add_argument('--json-file', dest='updates_json_file', help='Path to a UTF-8 JSON file')
     p_set.add_argument('--dry-run', action='store_true')
+    p_set.add_argument('--include-config', action='store_true', help='Include full merged config object in output')
 
     p_run = sub.add_parser('run-plan')
     p_run.add_argument('--plan', required=True)
@@ -553,17 +882,21 @@ def main(argv: list[str] | None = None) -> int:
     if args.cmd == 'status':
         with contextlib.redirect_stdout(sys.stderr):
             payload = inspect_status(WORKING_DIR)
-        _emit_json(payload)
+        _emit_json(payload, pretty=args.pretty)
         return 0
     if args.cmd == 'catalog':
         with contextlib.redirect_stdout(sys.stderr):
-            payload = get_catalog()
-        _emit_json(payload)
+            payload = get_catalog(
+                args.task.strip() or None,
+                summary=args.summary,
+                include_descriptions=args.verbose,
+            )
+        _emit_json(payload, pretty=args.pretty)
         return 0
     if args.cmd == 'config-get':
         with contextlib.redirect_stdout(sys.stderr):
-            payload = get_task_config(WORKING_DIR, args.task)
-        _emit_json(payload)
+            payload = get_task_config(WORKING_DIR, args.task, include_estimate=not args.no_estimate)
+        _emit_json(payload, pretty=args.pretty)
         return 0
     if args.cmd == 'config-set':
         if args.updates_json_file:
@@ -574,8 +907,14 @@ def main(argv: list[str] | None = None) -> int:
             raw_json = args.updates_json
         updates = json.loads(raw_json)
         with contextlib.redirect_stdout(sys.stderr):
-            payload = apply_task_config(WORKING_DIR, args.task, updates, dry_run=args.dry_run)
-        _emit_json(payload)
+            payload = apply_task_config(
+                WORKING_DIR,
+                args.task,
+                updates,
+                dry_run=args.dry_run,
+                include_config=args.include_config,
+            )
+        _emit_json(payload, pretty=args.pretty)
         return 0
     if args.cmd == 'run-plan':
         return run_plan_in_process(
@@ -593,11 +932,11 @@ def main(argv: list[str] | None = None) -> int:
         )
     if args.cmd == 'wait-run':
         rc, payload = wait_for_run(WORKING_DIR, args.run_id.strip(), timeout=args.timeout)
-        _emit_json(payload)
+        _emit_json(payload, pretty=args.pretty)
         return rc
     if args.cmd == 'archive-pending':
         if not args.confirmed:
-            _emit_json({'archived': False, 'error': '归档必须显式传入 --confirmed（请先确认已在游戏内核对到账）'})
+            _emit_json({'archived': False, 'error': '归档必须显式传入 --confirmed（请先确认已在游戏内核对到账）'}, pretty=args.pretty)
             return 2
         from src.daily_flow.journal import ActionJournal, archive_pending_record, list_pending_records
         cfg_dir = WORKING_DIR / 'configs'
@@ -610,7 +949,7 @@ def main(argv: list[str] | None = None) -> int:
                 'archived': False,
                 'error': f'需要唯一匹配的待核验记录（匹配到 {len(matches)} 条）',
                 'available': [r.file_name for r in records],
-            })
+            }, pretty=args.pretty)
             return 2
         res = archive_pending_record(matches[0], confirmed=True, journal=journal)
         _emit_json({
@@ -618,7 +957,7 @@ def main(argv: list[str] | None = None) -> int:
             'file_name': res.file_name,
             'archived_name': res.archived_name,
             'result_name': res.result_name,
-        })
+        }, pretty=args.pretty)
         return 0
     return 1
 
