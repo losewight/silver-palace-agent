@@ -296,6 +296,52 @@ class AgentBridgeConfigTests(unittest.TestCase):
         )
         self.assertFalse(any('历练未启用' in w for w in built['warnings']))
 
+    def test_gather_task_catalog_aliases_and_pending_scopes(self):
+        from src.agent_bridge.catalog import CANONICAL_TASKS
+        from src.agent_bridge.config_manager import _TASK_PENDING_SCOPES, filter_blocking_pending
+        self.assertEqual(len(CANONICAL_TASKS), 11)
+        self.assertIn('GatherTask', CANONICAL_TASKS)
+        for alias in ('gather', 'gathertask', '自动采集', '采集'):
+            self.assertEqual(resolve_task_name(alias), 'GatherTask')
+        self.assertEqual(_TASK_PENDING_SCOPES['GatherTask'], ('daily',))
+        self.assertEqual(_TASK_PENDING_SCOPES['VineTask'], ('vine',))
+        # Archivable vine_shop record does not block VineTask (archived on new game per #618/#625),
+        # whereas corrupt/unarchivable record (blocks_all_inputs=True) still blocks.
+        archivable = {'has_pending': True, 'count': 1, 'records': [
+            {'kind': 'vine_shop', 'blocks_all_inputs': False, 'file_name': 'daily-pending-vine-shop.json'}]}
+        self.assertFalse(filter_blocking_pending(archivable, ['VineTask'])['has_pending'])
+        corrupt = {'has_pending': True, 'count': 1, 'records': [
+            {'kind': 'vine_shop', 'blocks_all_inputs': True, 'file_name': 'daily-pending-vine-shop.json'}]}
+        self.assertTrue(filter_blocking_pending(corrupt, ['VineTask'])['has_pending'])
+
+    def test_dungeon_shorthands_disable_goal_unless_explicitly_set(self):
+        # Default shorthand overrides GOAL=True -> False so explicit dungeon/all_dungeons actually runs.
+        res_all = apply_task_config(self.root, 'DailyUnifiedTask', {'all_dungeons': ['英雄的道路']}, dry_run=True)
+        self.assertFalse(res_all['config']['按培养目标选副本'])
+        res_all_explicit = apply_task_config(
+            self.root, 'DailyUnifiedTask', {'all_dungeons': ['英雄的道路'], '按培养目标选副本': True}, dry_run=True)
+        self.assertTrue(res_all_explicit['config']['按培养目标选副本'])
+
+        for task_name in ('DailyUnifiedTask', 'TrainingTask'):
+            with self.subTest(task=task_name):
+                res = apply_task_config(self.root, task_name, {'dungeon': '英雄的道路'}, dry_run=True)
+                self.assertFalse(res['config']['按培养目标选副本'])
+                res_exp = apply_task_config(
+                    self.root, task_name, {'dungeon': '英雄的道路', '按培养目标选副本': True}, dry_run=True)
+                self.assertTrue(res_exp['config']['按培养目标选副本'])
+
+    def test_register_agent_plan_title_entry_updates_child_title(self):
+        from src import child_title
+        from src.agent_bridge.runner import _register_agent_plan_title_entry
+        original = child_title.TITLE_ENTRY_TASKS
+        child_title.TITLE_ENTRY_TASKS = tuple(m for m in original if m != 'src.agent_bridge.plan_task')
+        self.addCleanup(setattr, child_title, 'TITLE_ENTRY_TASKS', original)
+        dummy = object.__new__(AgentPlanTask)
+        self.assertFalse(child_title._task_needs_title_entry(dummy))
+        _register_agent_plan_title_entry()
+        self.assertIn('src.agent_bridge.plan_task', child_title.TITLE_ENTRY_TASKS)
+        self.assertTrue(child_title._task_needs_title_entry(dummy))
+
     def test_headless_preview_stub(self):
         stub = HeadlessPreview()
         stub.ready.emit(None, {'ok': True})

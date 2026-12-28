@@ -217,6 +217,7 @@ def normalize_updates(canonical: str, current: dict[str, Any], updates: dict[str
             merged[consumption_plan.TRAIN_ALL_PLAN_KEY] = consumption_plan.training_all_to_config(resolved_names)
             expanded.setdefault(consumption_plan.TRAIN_MODE_KEY, consumption_plan.MODE_ALL)
             expanded.setdefault(training_options.AUTO, True)
+            expanded.setdefault(training_options.GOAL, False)
             if expanded.get(consumption_plan.TRAIN_MODE_KEY) == consumption_plan.MODE_ALL:
                 expanded.setdefault(training_run.RATE, consumption_plan.RATE_AUTO)
 
@@ -232,6 +233,7 @@ def normalize_updates(canonical: str, current: dict[str, Any], updates: dict[str
             group, name = resolve_dungeon(str(dungeon_val))
             expanded[training_options.TARGET] = group
             expanded[group] = name
+            expanded.setdefault(training_options.GOAL, False)
             if canonical == 'DailyUnifiedTask':
                 expanded.setdefault(training_options.AUTO, True)
                 mode_hint = expanded.get(consumption_plan.TRAIN_MODE_KEY, merged.get(consumption_plan.TRAIN_MODE_KEY))
@@ -468,10 +470,11 @@ _TASK_PENDING_SCOPES: dict[str, tuple[str, ...]] = {
     'CombatTask': (),
     'CoffeeTask': ('coffee',),
     'CoffeeIdleTask': ('coffee',),
-    'VineTask': ('vine', 'vine_shop'),
+    'VineTask': ('vine',),
     'HotelTask': ('hotel', 'hotel_perks'),
     'BountyTask': (),
     'StreetHuntTask': ('street',),
+    'GatherTask': ('daily',),
     'AutoEstateTask': ('estate',),
     'EstateTask': ('estate',),
 }

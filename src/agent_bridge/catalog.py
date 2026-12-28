@@ -71,6 +71,10 @@ TASK_ALIASES: dict[str, str] = {
     '自动刷狼人': 'StreetHuntTask',
     '刷狼人': 'StreetHuntTask',
     '狼人': 'StreetHuntTask',
+    'gather': 'GatherTask',
+    'gathertask': 'GatherTask',
+    '自动采集': 'GatherTask',
+    '采集': 'GatherTask',
 }
 
 CANONICAL_TASKS: tuple[str, ...] = tuple(cls_name for _, cls_name in MANUAL_TASKS)

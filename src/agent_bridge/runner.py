@@ -75,11 +75,11 @@ def _best_effort_prune(run_file: Path) -> None:
 
 def _register_agent_plan_title_entry() -> None:
     """Ensure ok-sp's launcher focuses the game and clicks through the title screen for AgentPlanTask."""
-    from src import child_session_runtime
+    from src import child_title
 
     mod = 'src.agent_bridge.plan_task'
-    if mod not in child_session_runtime.TITLE_ENTRY_TASKS:
-        child_session_runtime.TITLE_ENTRY_TASKS = (*child_session_runtime.TITLE_ENTRY_TASKS, mod)
+    if mod not in child_title.TITLE_ENTRY_TASKS:
+        child_title.TITLE_ENTRY_TASKS = (*child_title.TITLE_ENTRY_TASKS, mod)
 
 
 def _redirect_console_log(log_path: Path) -> None:
