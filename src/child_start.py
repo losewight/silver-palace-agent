@@ -242,11 +242,14 @@ class StartRequest:
             raise transport.InputNotSent('这次启动已经发送过同一条命令，没有重复发送。')
         self.sent.add(cmd)
         try:
-            with transport._ready_connection(self.client, self.identity, cmd):  # 等连接时也可能取消，连上后再核对
+            with transport._ready_connection(self.client, self.identity, cmd) as send:  # 等连接时也可能取消，连上后再核对
                 if self.stopped():
                     raise StartStopped('启动已停止，没有发送。')
                 self.record.note(self.identity.session, cmd)
-                reply = transport._send_once(self.client, self.identity, cmd, kwargs)
+                if send is not None:
+                    reply = send(kwargs)
+                else:
+                    reply = transport._send_once(self.client, self.identity, cmd, kwargs)
         except transport.InputUnclear as error:
             _log(f'{cmd} 结果不明，只等待，不重发：{error}')
             return None

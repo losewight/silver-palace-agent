@@ -70,6 +70,17 @@ def _send_once(client, identity, cmd, kwargs):
             raise InputUnclear(f"子会话命令 {cmd} 结果不明，未重发，已停止: {exc}") from exc
 
 
+def _send_once_locked(client, identity, cmd, kwargs):
+    """在 _ready_connection 已持锁并核验完 agent 身份后直接发送一次命令，避免二次锁与二次握手读盘。"""
+    try:
+        return _exchange(client, cmd, kwargs)
+    except BaseException as exc:
+        _disconnect(client)
+        if not isinstance(exc, Exception):
+            raise
+        raise InputUnclear(f"子会话命令 {cmd} 结果不明，未重发，已停止: {exc}") from exc
+
+
 @contextmanager
 def _ready_connection(client, identity, cmd):
     """占住到 identity 对应 agent 的连接。先等到其他命令结束并连上，调用方再做发送前的最后核对。"""
@@ -81,7 +92,7 @@ def _ready_connection(client, identity, cmd):
         except Exception as exc:
             _disconnect(client)
             raise InputNotSent(f"子会话命令 {cmd} 未发送，无法连接 agent: {exc}") from exc
-        yield
+        yield lambda payload: _send_once_locked(client, identity, cmd, payload)
 
 
 def _send_release(client, identity, cmd, kwargs):

@@ -813,12 +813,14 @@ def install_launcher_closer(app):
 
     def refresh_bound():
         if in_child_session():
-            state['bound'] = None
+            with lock:
+                state['bound'] = None
             cancel_pending('已切换到子会话')
             return None
         info = _capture_bound_game_info()
         if info is None:
-            return state['bound']
+            with lock:
+                return state['bound']
         with lock:
             prev = state['bound']
             state['bound'] = info
@@ -832,6 +834,10 @@ def install_launcher_closer(app):
             cancel_pending('检测到新游戏窗口')
         return info
 
+    def current_generation():
+        with lock:
+            return state['generation']
+
     def kill_now(source, bound, gen):
         if not bound:
             _log(f'关闭官方启动器({source})：跳过（未绑定当前游戏安装路径或会话归属）')
@@ -842,7 +848,7 @@ def install_launcher_closer(app):
                 launcher_root=bound['launcher_root'],
                 target_session=bound['session_id'],
                 bound_game=bound,
-                cancelled=lambda: gen != state['generation'] or in_child_session(),
+                cancelled=lambda: gen != current_generation() or in_child_session(),
             )
             _log(f'关闭官方启动器({source})：' + (f'已结束 {killed}' if killed else '未结束（无匹配进程、归属不明或存在新局）'))
         except Exception as exc:
@@ -851,7 +857,7 @@ def install_launcher_closer(app):
     def run_wait_kill(source, bound, gen, cancel_event, timeout=30.0):
         try:
             def is_cancelled():
-                return cancel_event.is_set() or gen != state['generation'] or in_child_session()
+                return cancel_event.is_set() or gen != current_generation() or in_child_session()
 
             def do_kill():
                 killed = kill_official_launchers(
@@ -917,7 +923,9 @@ def install_launcher_closer(app):
         if message in ('Auto exit because game exited', 'Successfully Executed Task, Exiting Game and App!'):
             if not enabled() or in_child_session():
                 return
-            bound = state['bound'] or refresh_bound()
+            with lock:
+                bound = state['bound']
+            bound = bound or refresh_bound()
             if not bound:
                 _log(f'关闭官方启动器：跳过退出事件 {message}（未绑定游戏安装路径或会话归属）')
                 return
@@ -933,7 +941,9 @@ def install_launcher_closer(app):
         elif message == 'Game Exited':
             if not enabled() or in_child_session():
                 return
-            bound = state['bound'] or refresh_bound()
+            with lock:
+                bound = state['bound']
+            bound = bound or refresh_bound()
             spawn_kill('Game Exited', bound, timeout=30.0)
 
     def on_quit(*_args, **_kwargs):
@@ -941,10 +951,11 @@ def install_launcher_closer(app):
             pending = state['game_exit_pending']
             gen = state['pending_gen']
             bound = state['pending_bound']
+            current_gen = state['generation']
             state['game_exit_pending'] = False
             state['pending_gen'] = None
             state['pending_bound'] = None
-        if pending and gen == state['generation'] and enabled() and not in_child_session():
+        if pending and gen == current_gen and enabled() and not in_child_session():
             # 游戏窗口已经关闭（或 stop_hwnd 已结束进程），退出时只排除当前正在退出的 game 实例，
             # 立即强杀对应安装路径和会话的启动器，避免同步等待后台收尾超时跳过。
             kill_now('on_quit', bound, gen)

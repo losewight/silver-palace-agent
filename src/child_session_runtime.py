@@ -335,7 +335,8 @@ class ChildInputBase:
         held.discard(name)
 
     def held_names(self):
-        return sorted(self._held_keys | self._held_buttons)
+        with self._lock:
+            return sorted(self._held_keys | self._held_buttons)
 
     @property
     def busy(self):
@@ -572,18 +573,20 @@ class ChildInputBase:
 
     def _click_client_locked(self, action, x, y, guard, once):
         guard()
-        self.clickable()
         client = click_policy.to_client((x, y), self.size)
         timing = click_policy.timing(action, y)
         with self._guarded():
-            self.check()
+            # 单次点击合并相邻零间隔重复 ok_probe（4 → 2 次），仍保留移动前与 hover 后发送前的实时核验。
+            self.clickable()
             self._call("move", x=client[0], y=client[1])
             self.point = client
             time.sleep(timing.hover)
             guard()
-            self.clickable()
+            if self._closed:
+                raise DriverRetired("子会话输入驱动已关闭。")
             probe = self._probe(client[0], client[1])
             self._require_front(probe)
+            self._require_pointer(probe)
             if not (probe.get("cursor_at_point") and probe.get("point_clear") and probe.get("cursor_on_game")):
                 raise RuntimeError("子会话点击目标未确认或被遮挡，停止点击。")
             with once:
@@ -754,7 +757,8 @@ class ChildInputBase:
                 self._call("mouse_up", key="right")
             except Exception:
                 pass
-            self._held_buttons.discard("right")
+            with self._lock:
+                self._held_buttons.discard("right")
             raise RuntimeError("周本连续扫描线程未按时停止，已松开右键")
         if worker_error[0] is not None:
             raise worker_error[0]

@@ -84,8 +84,10 @@ class _WgcCaptureWorker:
     def __init__(self, agent, capture_factory=None):
         self._agent = agent
         self._capture_factory = capture_factory
-        self._queue = queue.Queue()
         self._lock = threading.Lock()
+        self._cond = threading.Condition(self._lock)
+        self._pending = None
+        self._close_reply = None
         self._thread = None
         self._closed = False
         self._capture = None
@@ -127,22 +129,42 @@ class _WgcCaptureWorker:
         uninit = _init_sta_apartment()
         try:
             while True:
-                op, reply_q = self._queue.get()
-                if op == "close":
+                with self._cond:
+                    while self._close_reply is None and self._pending is None:
+                        self._cond.wait()
+                    if self._close_reply is not None:
+                        reply_q, self._close_reply = self._close_reply, None
+                        close_now = True
+                    else:
+                        req, self._pending = self._pending, None
+                        close_now = False
+                if close_now:
                     self._close_capture()
                     reply_q.put((None, None))
                     return
+                with self._cond:
+                    active = any(not ev.is_set() for _, ev in req["waiters"])
+                if not active:
+                    continue
+                frame = None
+                error = None
                 try:
                     frame = self._capture_once()
-                    reply_q.put((frame, None))
                 except Exception as first:
                     self._agent.log(f"wgc capture reset after {first!r}")
                     self._close_capture()
                     try:
                         frame = self._capture_once()
-                        reply_q.put((frame, None))
                     except Exception as second:
-                        reply_q.put((None, second))
+                        error = second
+                with self._cond:
+                    waiters = list(req["waiters"])
+                for rq, ev in waiters:
+                    if not ev.is_set():
+                        try:
+                            rq.put_nowait((frame, error))
+                        except queue.Full:
+                            pass
         finally:
             self._close_capture()
             try:
@@ -152,24 +174,50 @@ class _WgcCaptureWorker:
 
     def capture_frame(self):
         self._ensure_started()
-        if self._closed:
-            return None
         reply_q = queue.Queue(maxsize=1)
-        self._queue.put(("frame", reply_q))
-        frame, error = reply_q.get(timeout=15.0)
+        cancelled = threading.Event()
+        with self._cond:
+            if self._closed:
+                return None
+            if self._pending is None:
+                self._pending = {"waiters": [(reply_q, cancelled)]}
+            else:
+                self._pending["waiters"].append((reply_q, cancelled))
+            self._cond.notify_all()
+        try:
+            frame, error = reply_q.get(timeout=15.0)
+        except BaseException:
+            cancelled.set()
+            with self._cond:
+                if self._pending is not None:
+                    self._pending["waiters"] = [
+                        item for item in self._pending["waiters"] if item[0] is not reply_q
+                    ]
+                    if not self._pending["waiters"]:
+                        self._pending = None
+            raise
         if error is not None:
             raise error
         return frame
 
     def close(self):
-        with self._lock:
+        with self._cond:
             if self._closed:
                 return
             self._closed = True
+            pending, self._pending = self._pending, None
+            if pending is not None:
+                for rq, _ in pending["waiters"]:
+                    try:
+                        rq.put_nowait((None, None))
+                    except queue.Full:
+                        pass
             thread = self._thread
-        if thread is not None and thread.is_alive():
-            reply_q = queue.Queue(maxsize=1)
-            self._queue.put(("close", reply_q))
+            reply_q = queue.Queue(maxsize=1) if (thread is not None and thread.is_alive()) else None
+            if reply_q is not None:
+                self._close_reply = reply_q
+            self._cond.notify_all()
+        if reply_q is not None:
             try:
                 reply_q.get(timeout=6.0)
             except Exception:
@@ -242,8 +290,18 @@ def _vks_for(agent, key):
         return set()
 
 
+_OWNED_VK_FALLBACK_LOCK = threading.Lock()
+
+
+def _owned_vk_lock(agent):
+    lock = getattr(agent, "_ok_owned_vk_lock", None)
+    return lock if lock is not None else _OWNED_VK_FALLBACK_LOCK
+
+
 def _manual_pressed(agent, extra=()):
-    return _pressed_vks() - set(getattr(agent, "_ok_owned_vk", set())) - set(extra)
+    with _owned_vk_lock(agent):
+        owned = set(getattr(agent, "_ok_owned_vk", set()))
+    return _pressed_vks() - owned - set(extra)
 
 
 def _latch_if_unsafe(agent, result):
@@ -303,13 +361,20 @@ def _agent_probe(agent, req):
         width, height = int(right - left), int(bottom - top)
         _, game_pid = win32process.GetWindowThreadProcessId(hwnd)
         try:
-            game_exe = os.path.basename(psutil.Process(game_pid).exe())
+            proc = psutil.Process(game_pid)
         except Exception:
+            proc = None
+        if proc is not None:
+            try:
+                game_exe = os.path.basename(proc.exe())
+            except Exception:
+                game_exe = ""
+            try:
+                result["game_age"] = int(time.time() - proc.create_time())
+            except Exception:
+                pass  # 只用来判断是否刚启动
+        else:
             game_exe = ""
-        try:
-            result["game_age"] = int(time.time() - psutil.Process(game_pid).create_time())
-        except Exception:
-            pass  # 只用来判断是否刚启动
         result.update({"exists": bool(visible and not iconic and width > 0 and height > 0),
                        "visible": visible, "iconic": iconic,
                        "title": win32gui.GetWindowText(hwnd) or "",
@@ -487,7 +552,64 @@ def _launcher_control_on_sta(invoke=False):
         return {"ok": False, "reason": f"launcher control failed: {exc}"}
 
 
-_LAUNCHER_QUEUE = queue.Queue()
+class _LauncherQueue:
+    """Bounded single-slot mailbox with priority close; compatible with .put((op, reply_q))."""
+
+    def __init__(self):
+        self._cond = threading.Condition()
+        self._pending = None
+        self._close = None
+        self._closed = False
+
+    def put(self, item):
+        op, reply_q = item[0], item[1]
+        cancelled = item[2] if len(item) > 2 else None
+        with self._cond:
+            if op == "close":
+                if self._pending is not None:
+                    _, old_q, _ = self._pending
+                    self._pending = None
+                    try:
+                        old_q.put_nowait({"ok": False, "reason": "launcher worker closing"})
+                    except queue.Full:
+                        pass
+                self._close = (op, reply_q, None)
+                self._closed = True
+            elif self._closed:
+                try:
+                    reply_q.put_nowait({"ok": False, "reason": "launcher worker closing"})
+                except queue.Full:
+                    pass
+            elif self._pending is not None:
+                try:
+                    reply_q.put_nowait({"ok": False, "reason": "launcher control busy"})
+                except queue.Full:
+                    pass
+            else:
+                self._pending = (op, reply_q, cancelled)
+            self._cond.notify_all()
+
+    def get(self):
+        with self._cond:
+            while self._close is None and self._pending is None:
+                self._cond.wait()
+            if self._close is not None:
+                item, self._close = self._close, None
+                return item
+            item, self._pending = self._pending, None
+            return item
+
+    def reset_open(self):
+        with self._cond:
+            self._closed = False
+
+    def clear_pending_if(self, reply_q):
+        with self._cond:
+            if self._pending is not None and self._pending[1] is reply_q:
+                self._pending = None
+
+
+_LAUNCHER_QUEUE = _LauncherQueue()
 _LAUNCHER_LOCK = threading.Lock()
 _LAUNCHER_THREAD = None
 
@@ -503,15 +625,21 @@ def _launcher_worker_loop():
     pythoncom.CoInitialize()
     try:
         while True:
-            invoke, reply_q = _LAUNCHER_QUEUE.get()
+            invoke, reply_q, cancelled = _LAUNCHER_QUEUE.get()
             if invoke == "close":
                 reply_q.put({"ok": True})
                 return
+            if cancelled is not None and cancelled.is_set():
+                continue
             try:
                 result = _launcher_control_on_sta(invoke)
             except Exception as exc:
                 result = {"ok": False, "reason": f"launcher control failed: {exc}"}
-            reply_q.put(result)
+            if cancelled is None or not cancelled.is_set():
+                try:
+                    reply_q.put_nowait(result)
+                except queue.Full:
+                    pass
     finally:
         try:
             pythoncom.CoUninitialize()
@@ -525,14 +653,18 @@ def _launcher_control(invoke=False):
     invoke = bool(invoke)
     with _LAUNCHER_LOCK:
         if _LAUNCHER_THREAD is None or not _LAUNCHER_THREAD.is_alive():
+            _LAUNCHER_QUEUE.reset_open()
             _LAUNCHER_THREAD = threading.Thread(
                 target=_launcher_worker_loop, name="OkSpChildLauncherWorker", daemon=True)
             _LAUNCHER_THREAD.start()
     reply_q = queue.Queue(maxsize=1)
-    _LAUNCHER_QUEUE.put((invoke, reply_q))
+    cancelled = threading.Event()
+    _LAUNCHER_QUEUE.put((invoke, reply_q, cancelled))
     try:
         return reply_q.get(timeout=15.0)
     except queue.Empty:
+        cancelled.set()
+        _LAUNCHER_QUEUE.clear_pending_if(reply_q)
         return {"ok": False, "reason": "launcher control timed out"}
 
 
@@ -658,7 +790,8 @@ def _install():
                     pass
             raise
         if agent is not None:
-            agent._ok_owned_vk.update(vks)
+            with _owned_vk_lock(agent):
+                agent._ok_owned_vk.update(vks)
         return result
 
     def key_up(self, hwnd, key):
@@ -668,7 +801,8 @@ def _install():
             return original["key_up"](self, hwnd, key)
         finally:
             if agent is not None:
-                agent._ok_owned_vk.difference_update(vks)
+                with _owned_vk_lock(agent):
+                    agent._ok_owned_vk.difference_update(vks)
 
     def mouse_down(self, hwnd, x=-1, y=-1, key="left"):
         agent = getattr(self, "_probe_agent", None)
@@ -699,7 +833,8 @@ def _install():
                     pass
             raise
         if agent is not None and vk:
-            agent._ok_owned_vk.add(vk)
+            with _owned_vk_lock(agent):
+                agent._ok_owned_vk.add(vk)
         return result
 
     def mouse_up(self, hwnd, key="left"):
@@ -711,7 +846,8 @@ def _install():
         finally:
             if agent is not None and vk:
                 # Only the exact button this release targets is no longer owned.
-                agent._ok_owned_vk.discard(vk)
+                with _owned_vk_lock(agent):
+                    agent._ok_owned_vk.discard(vk)
 
     def safe_send_key(self, hwnd, key, down_time=0.02):
         try:
@@ -724,7 +860,9 @@ def _install():
             except Exception:
                 agent = getattr(self, "_probe_agent", None)
                 if agent is not None:
-                    agent._ok_owned_vk.difference_update(_vks_for(agent, key))
+                    vks = _vks_for(agent, key)
+                    with _owned_vk_lock(agent):
+                        agent._ok_owned_vk.difference_update(vks)
 
     def move_relative(self, hwnd, dx, dy):
         self._front(hwnd)
@@ -745,6 +883,7 @@ def _install():
     original_init = agent_server.Agent.__init__
     def agent_init(self, *args, **kwargs):
         self._ok_stop_latch = False
+        self._ok_owned_vk_lock = threading.Lock()
         self._ok_owned_vk = set()
         original_init(self, *args, **kwargs)
         self.input._probe_agent = self
