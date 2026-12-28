@@ -160,9 +160,16 @@ class DailyOrchestrator:
             **fields,
         )
 
-    def _run_once(self, module: DailyModule, lease, keep_menu: bool) -> ModuleResult:
+    def _run_once(self, module: DailyModule, lease, keep_menu: bool, *,
+                  keep_estate: bool = False, start_on_estate: bool = False) -> ModuleResult:
         try:
-            options = {'keep_menu': True} if keep_menu else {}
+            options = {}
+            if keep_menu:
+                options['keep_menu'] = True
+            if keep_estate:
+                options['keep_estate'] = True
+            if start_on_estate:
+                options['start_on_estate'] = True
             result = module.run(self.task, lease, self.actions, **options)
         except Exception as error:
             if self.propagate_exceptions and isinstance(error, self.propagate_exceptions):
@@ -176,7 +183,8 @@ class DailyOrchestrator:
         return result
 
     def _run_resumable(self, module: DailyModule, lease, keep_menu: bool,
-                       report: DailyReport) -> tuple[ModuleResult, bool]:
+                       report: DailyReport, *,
+                       keep_estate: bool = False, start_on_estate: bool = False) -> tuple[ModuleResult, bool]:
         """弹窗或失焦打断本步骤时，只读等待窗口恢复，再从本步骤继续。
 
         已发出的领取或结算留有待核记录时不继续；F10、用户按键或移动鼠标不继续。
@@ -185,10 +193,16 @@ class DailyOrchestrator:
         """
         wait = getattr(self.task, 'wait_window_ready', None)
         resumes = 0
+        first_attempt = True
         seen = None  # 已出现过的回执身份 (提交, 核验)；只有带回执身份的模块（历练）才会有。
         while True:
             INTERRUPTIONS.clear()
-            result = self._run_once(module, lease, keep_menu)
+            result = self._run_once(
+                module, lease, keep_menu,
+                keep_estate=keep_estate,
+                start_on_estate=(start_on_estate and first_attempt),
+            )
+            first_attempt = False
             own = (result.actions, result.verified_actions)
             receipts = _receipts(result)
             if receipts is not None:
@@ -326,6 +340,7 @@ class DailyOrchestrator:
             self.actions.clock = self.clock
             stopped = timed_out = False
             continued = False
+            on_estate = False
             previous = locks.copy()
             for index, module in enumerate(enabled):
                 check_task_runtime(self.task)
@@ -388,12 +403,22 @@ class DailyOrchestrator:
                 # 主菜单，下一次一键日常直接从同一菜单继续。只有后续模块确实
                 # 支持菜单入口时才把交接意图传给它；不支持的项目仍各自回主界面。
                 keep_menu = (getattr(module, 'supports_menu', False) is True
-                             and (following is None or (
-                                 getattr(following, 'supports_menu', False) is True
-                                 and self._evidence(following) in AUTO_EVIDENCE)))
+                             and ((following is None and not getattr(module, 'home_when_last', False))
+                                  or (following is not None
+                                      and getattr(following, 'supports_menu', False) is True
+                                      and self._evidence(following) in AUTO_EVIDENCE)))
+                keep_estate = (getattr(module, 'supports_estate', False) is True
+                               and following is not None
+                               and getattr(following, 'supports_estate', False) is True
+                               and self._evidence(following) in AUTO_EVIDENCE)
+                start_on_estate = on_estate and getattr(module, 'supports_estate', False) is True
+                on_estate = False
                 scope = root.for_module(module.module_id) if isinstance(root, ActionJournal) else root
                 self.actions.journal = scope
-                result, stop_round = self._run_resumable(module, lease, keep_menu, report)
+                result, stop_round = self._run_resumable(
+                    module, lease, keep_menu, report,
+                    keep_estate=keep_estate, start_on_estate=start_on_estate,
+                )
                 self.actions.journal = root
                 # 仅进入识别逻辑不能证明继续执行。只读完成与真正派发的动作都算进展。
                 if locks and (result.status in _DONE or result.actions > 0 or result.verified_actions > 0):
@@ -404,6 +429,8 @@ class DailyOrchestrator:
                 if current != locks or (scope is not root and scope._written):
                     result.status = ModuleStatus.UNCERTAIN
                     result.returned_home = result.returned_menu = False
+                    if getattr(result, 'returned_estate', False):
+                        result.returned_estate = False
                     try:
                         matches = own and own.archivable and scope._read() == scope._written
                     except PendingOperationError:
@@ -414,12 +441,25 @@ class DailyOrchestrator:
                         result.note += f'；已锁定本项（{own.file_name}）'
                         locks = current
 
+                handed_estate = bool(
+                    getattr(result, 'returned_estate', False)
+                    and keep_estate
+                    and not stop_round
+                    and result.status in (
+                        ModuleStatus.COMPLETED, ModuleStatus.SKIPPED_NO_WORK,
+                        ModuleStatus.SKIPPED_COOLDOWN, ModuleStatus.PARTIAL)
+                )
+                if getattr(result, 'returned_estate', False) and not handed_estate:
+                    result.returned_estate = False
+                if handed_estate:
+                    on_estate = True
+
                 # 模块已经用新画面确认停在主菜单时，不因为“本项部分完成”就把
                 # 交接降级成回大世界。失败仍按既有恢复流程处理；结果不明由下面的
                 # UNCERTAIN 分支硬停，有待核记录、失焦、超时在上方先行拦截。
                 if result.returned_menu and not (keep_menu and result.status in (
                         ModuleStatus.COMPLETED, ModuleStatus.SKIPPED_NO_WORK,
-                        ModuleStatus.PARTIAL)):
+                        ModuleStatus.SKIPPED_COOLDOWN, ModuleStatus.PARTIAL)):
                     result.returned_menu = False
                     result.returned_home = False
                 can_follow = next((m for m in enabled[index+1:] if not locked(m) and self._evidence(m) in AUTO_EVIDENCE), None)
@@ -433,7 +473,7 @@ class DailyOrchestrator:
                         and (own or result.status in (ModuleStatus.FAILED, ModuleStatus.PARTIAL,
                                               ModuleStatus.UNCONFIRMED, ModuleStatus.NOT_RETURNED,
                                               ModuleStatus.NOT_AUTHORIZED, ModuleStatus.NOT_IMPLEMENTED))
-                        and result.returned_home is not True and not result.returned_menu
+                        and result.returned_home is not True and not result.returned_menu and not handed_estate
                         and not self.actions.journal.has_pending() and not self.actions.expired()):
                     try:
                         exit_page = getattr(module, 'pending_exit_page', None) if own else None
@@ -470,7 +510,7 @@ class DailyOrchestrator:
                     stopped = True
                     report.notes.append(
                         f'{result.display_name()} 未完成，按该模块要求停止后续自动输入。')
-                elif result.returned_home is not True and not result.returned_menu:
+                elif result.returned_home is not True and not result.returned_menu and not handed_estate:
                     stopped = True
                     report.notes.append(
                         f'{result.display_name()} 未确认返回主界面，停止后续自动模块。')
@@ -489,7 +529,8 @@ class DailyOrchestrator:
             elif any(result.status is ModuleStatus.NOT_RETURNED
                      or (result.status not in {
                          ModuleStatus.NOT_IMPLEMENTED, ModuleStatus.PENDING, ModuleStatus.NOT_AUTHORIZED}
-                         and result.returned_home is not True and not result.returned_menu)
+                         and result.returned_home is not True and not result.returned_menu
+                         and not getattr(result, 'returned_estate', False))
                      for result in report.modules):
                 status = 'not_returned'
             elif timed_out:

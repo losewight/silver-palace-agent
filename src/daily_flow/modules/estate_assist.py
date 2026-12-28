@@ -32,8 +32,12 @@ class _Changed(RuntimeError):
 class EstateAssistRun:
     """一轮协助。每一步都等到画面确认才走下一步；等不到就抛出，由模块报告停在哪里。"""
 
-    def __init__(self, task, native, lease, gateway):
+    def __init__(self, task, native, lease, gateway, *, keep_menu=False, start_on_estate=False):
         self.task, self.native, self.lease, self.gateway = task, native, lease, gateway
+        self.keep_menu = keep_menu
+        self.start_on_estate = start_on_estate
+        self.returned_home = False
+        self.returned_menu = False
         self.gate = FrameGate()
         self.actions = self.verified = 0            # 留了记录的点击；其中看到结果的
         self.part = None                            # 正在做领取还是派遣
@@ -122,14 +126,20 @@ class EstateAssistRun:
 
     # ---- 走到地产页，和退回大世界 ----
     def look(self, frame):
-        """(现在在哪一页, 读到的文字)，认不出时页面为 None。大世界到地产页沿用城市地产的识别。"""
-        page = ui.page(frame, self.task)  # 协助总览上方也写着「城市地产」，先认它
-        if page:
-            return page, ()
+        """(现在在哪一页, 读到的文字)，认不出时页面为 None。大世界到地产页沿用城市地产的识别。
+
+        仅在地产或未识别画面上再核对协助总览/选人/报告标题（协助总览上方也写着「城市地产」），
+        避免在主界面、主菜单和城中动向每帧多做 2 次 OCR。
+        """
         from src.estate_reader import read_estate  # 依赖 OK，运行时才导入
         view, boxes, logs = read_estate(self.task, frame, .75)
-        if rejection(logs) in PAGE_CONFIRMED:
-            return ESTATE, boxes
+        confirmed = rejection(logs) in PAGE_CONFIRMED
+        if confirmed or view.page in (ESTATE, UNKNOWN):
+            page = ui.page(frame, self.task)
+            if page:
+                return page, ()
+            if confirmed:
+                return ESTATE, boxes
         return None if view.page == UNKNOWN else view.page, boxes
 
     def place(self, frame):
@@ -146,8 +156,13 @@ class EstateAssistRun:
         return check
 
     def open_estate(self):
-        """从大世界或主菜单走到地产页。窗口被打断后重来时，可能停在协助的某一页，先退回去。"""
-        here = self.wait(self.place, 10, '没有认出大世界或主菜单，没去派协助')
+        """从大世界、主菜单或交接过来的城市地产页出发。窗口被打断后重来时，可能停在协助的某一页，先退回去。"""
+        if self.start_on_estate:
+            here = self.wait(self.place, 5, '没有认出城市地产、大世界或主菜单，没去派协助')
+            if here == ESTATE:
+                return
+        else:
+            here = self.wait(self.place, 10, '没有认出大世界或主菜单，没去派协助')
         if here not in (HOME, MENU):
             self.leave()
         if here != MENU:
@@ -157,13 +172,17 @@ class EstateAssistRun:
                           '城中动向里没找到「地产」')
         self.act(lambda still: self.click('estate', estate, still), self.at(CITY), self.at(ESTATE), '没有打开城市地产', seconds=25)
 
-    def leave(self):
-        """一页页退回大世界。认不出现在的画面就不按键。"""
+    def leave(self, *, stop_at=HOME):
+        """一页页退回大世界（或 keep_menu 交接时的主菜单）。认不出现在的画面就不按键。"""
+        targets = (HOME, MENU) if stop_at == MENU else (HOME,)
         here = self.wait(self.place, 15, '没有认出现在的画面，没有继续返回')
-        while here != HOME:
+        while here not in targets:
             close = (lambda still: self.click('close', ui.CLOSE, still)) if here == ui.REPORT else self.back
             here = self.act(close, self.at(here),
-                            lambda frame: page if (page := self.place(frame)) != here else None, '没有退回大世界')
+                            lambda frame: page if (page := self.place(frame)) != here else None,
+                            '没有退回主菜单' if stop_at == MENU else '没有退回大世界')
+        self.returned_home = here == HOME
+        self.returned_menu = here == MENU
 
     def retreat(self):
         """中途停下后退回大世界，后面的项目才能照常进行。退不回去时返回 False。
@@ -297,7 +316,9 @@ class EstateAssistRun:
 
     def run(self):
         """先领完成的，再看还有没有空着的，有就派人。"""
+        t0 = monotonic()
         self.open_estate()
+        t_open = monotonic()
         state = self.wait(self.state, 10, '没有读到地产页右上角的协助次数')
         if state == ui.CLAIMABLE:
             self.dispatch(self.claim())
@@ -307,7 +328,11 @@ class EstateAssistRun:
                 self.dispatch()
             else:
                 self.idle = NO_PLACE
-        self.leave()
+        t_work = monotonic()
+        self.leave(stop_at=MENU if self.keep_menu else HOME)
+        t_end = monotonic()
+        if callable(getattr(self.task, 'log_info', None)):
+            self.task.log_info(f'地产协助耗时：进页 {t_open-t0:.1f}s · 查办 {t_work-t_open:.1f}s · 返回 {t_end-t_work:.1f}s')
 
     def results(self):
         """领取和派遣各自的结果，没走到的为空。"""
@@ -322,24 +347,28 @@ class EstateAssistModule:
     # 总调度按 order 从小到大执行：紧跟在城市地产（10）后面，普通收益的结果由城市地产自己报告。
     module_id, title, config_key, order = 'estate_assist', '地产协助', ENABLED, 11
     evidence_level = EvidenceLevel.PC_TEST
+    supports_menu = True
+    supports_estate = True
+    home_when_last = True
 
-    def run(self, task, lease, gateway):
+    def run(self, task, lease, gateway, *, keep_menu=False, start_on_estate=False):
         lease.assert_valid()
         gateway.journal.assert_clear()
         native = task.executor.interaction.foreground_input()
-        run = EstateAssistRun(task, native, lease, gateway)
+        run = EstateAssistRun(task, native, lease, gateway, keep_menu=keep_menu, start_on_estate=start_on_estate)
 
-        def result(status, home, *why):
+        def result(status, home, *why, menu=False):
             for part, text in run.results().items():
                 lines = text, *(why if part == run.part else ())    # 停下的原因写在正在做的那一行
                 task.info_set(part, '；'.join(filter(None, lines)) or '没有走到这一步')
             return ModuleResult(self.module_id, status, self.title, self.evidence_level, actions=run.actions,
-                                verified_actions=run.verified, returned_home=home,
+                                verified_actions=run.verified, returned_home=home, returned_menu=menu,
                                 note='；'.join(filter(None, (*why, run.summary()))))
         try:
             run.run()
             return result(ModuleStatus.PARTIAL if run.left else
-                          ModuleStatus.COMPLETED if run.verified else ModuleStatus.SKIPPED_NO_WORK, True)
+                          ModuleStatus.COMPLETED if run.verified else ModuleStatus.SKIPPED_NO_WORK,
+                          run.returned_home, menu=run.returned_menu)
         except RuntimeError as error:
             why = str(error).rstrip('。')
             if gateway.journal.has_pending():

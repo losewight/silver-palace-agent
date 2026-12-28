@@ -110,16 +110,19 @@ def rejection(logs):
 
 
 class EstateRun:
-    def __init__(self, now, stop_uncertain=False, allow_single_column_extra=None, *, income_status_only=False):
+    def __init__(self, now, stop_uncertain=False, allow_single_column_extra=None, *,
+                 income_status_only=False, keep_menu=False, keep_estate=False):
         self.session = EstateSession()
         self.stop_uncertain = stop_uncertain
         self.allow_single_column_extra = allow_single_column_extra
         self.income_status_only = income_status_only
+        self.keep_menu = keep_menu
+        self.keep_estate = keep_estate
         self.skipped_cooldown = False
         self.incomplete_evidence = False
         self.expected = HOME
         self.deadline = now + 30  # 首轮含 OCR 初始化
-        self.returning = self.finished = self.home = False
+        self.returning = self.finished = self.home = self.menu = self.estate = False
         self.pending = None
         self.pending_since = None
         self.settled_at = None
@@ -224,6 +227,9 @@ class EstateRun:
         return action
 
     def _leave(self, now):
+        if self.keep_estate and not self.pending and not self.incomplete_evidence:
+            self.estate = self.finished = True
+            return
         self.returning = True
         return self._send(ESC, CITY, now)
 
@@ -308,6 +314,9 @@ class EstateRun:
         if self.returning:
             if stable == HOME:
                 self.home = self.finished = True
+                return
+            if self.keep_menu and stable == MENU:
+                self.menu = self.finished = True
                 return
             return self._send(ESC, NEXT_PAGE.get(stable, HOME), now)
         if stable == HOME:

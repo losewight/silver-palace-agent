@@ -42,6 +42,9 @@ class EstateModule:
     config_key = '城市地产'
     order = 10
     evidence_level = EvidenceLevel.LIVE_PARTIAL
+    supports_menu = True
+    supports_estate = True
+    home_when_last = True
 
     def __init__(self):
         self._resume = None
@@ -155,6 +158,7 @@ class EstateModule:
             task.log_info('城市地产识别诊断：' + text)
 
     def _result(self, cycle: EstateCycleResult, flow: EstateRun) -> ModuleResult:
+        handed_estate = bool(getattr(flow, 'keep_estate', False) and getattr(flow, 'estate', False))
         if cycle.pending:
             status = ModuleStatus.UNCERTAIN
             note = cycle.error or '存在未核验提交，停止领取，不重试。'
@@ -169,7 +173,7 @@ class EstateModule:
                 except TypeError:
                     diagnosis = diag()
             note = cycle.error + ('；' + diagnosis if diagnosis else '')
-        elif not flow.home:
+        elif not (flow.home or (getattr(flow, 'keep_menu', False) and getattr(flow, 'menu', False)) or handed_estate):
             status = ModuleStatus.NOT_RETURNED
             note = '；'.join((*cycle.notes, '未确认返回主界面。'))
         elif cycle.incomplete_evidence:
@@ -187,7 +191,7 @@ class EstateModule:
         else:
             status = ModuleStatus.COMPLETED
             note = '；'.join(cycle.notes) or '已完成并返回主界面。'
-        return ModuleResult(
+        result = ModuleResult(
             module_id=self.module_id,
             title=self.title,
             status=status,
@@ -195,15 +199,24 @@ class EstateModule:
             actions=cycle.actions,
             verified_actions=cycle.verified_actions,
             returned_home=flow.home,
+            returned_menu=getattr(flow, 'menu', False),
             note=note,
         )
+        if handed_estate:
+            result.returned_estate = True
+        return result
 
-    def run(self, task, lease, gateway) -> ModuleResult:
+    def run(self, task, lease, gateway, *, keep_menu=False, keep_estate=False) -> ModuleResult:
         # 只接受同一轮的返回记录；新一轮（新租约或网关）一律丢弃，照常从起始页开始。
         resume, self._resume = getattr(self, '_resume', None), None
         if resume is not None and not (resume.lease is lease and resume.gateway is gateway):
             resume = None
-        flow = EstateRun(monotonic(), stop_uncertain=True, income_status_only=True)
+        estate_kwargs = {}
+        if keep_menu:
+            estate_kwargs['keep_menu'] = True
+        if keep_estate:
+            estate_kwargs['keep_estate'] = True
+        flow = EstateRun(monotonic(), stop_uncertain=True, income_status_only=True, **estate_kwargs)
         driver = None
         errors = estate_error_types()
         try:
@@ -225,7 +238,7 @@ class EstateModule:
                     note=f'未确认稳定主界面或主菜单的城中动向入口（{gap}），未发送输入。',
                 )
             # 起始页只读复核可能读满 8 帧：确认后再建本轮流程，导航时限从这里起算（#92）。
-            flow = EstateRun(monotonic(), stop_uncertain=True, income_status_only=True)
+            flow = EstateRun(monotonic(), stop_uncertain=True, income_status_only=True, **estate_kwargs)
             flow.expected = start
             cycle = run_estate_cycle(
                 task, flow, driver, next_image, gateway=gateway, lease=lease, live=True,

@@ -755,5 +755,90 @@ class ReadingTests(unittest.TestCase):
             self.assertFalse(ui.alike(*(ui._cut(frame, x, 100) for x in pair)))
 
 
+@unittest.skipIf(assist is None, '需要 numpy / cv2')
+class EstateHandoffTests(Fakes):
+    def test_estate_run_keep_estate_skips_exit_only_when_clean(self):
+        from src.estate import View
+        from src.estate_run import ESC, EstateRun
+
+        ready = View(ESTATE, balance=(100, 200), amount=(0, 0), rate=(1, 1), stage=1, cooldown=120,
+                     available=False, milestone=(0, 0), milestone_ready=False)
+        clean = EstateRun(0.0, stop_uncertain=True, income_status_only=True, keep_estate=True)
+        clean.expected = ESTATE
+        self.assertIsNone(clean.tick(ready, 0.1))
+        self.assertIsNone(clean.tick(ready, 0.3))
+        self.assertTrue(clean.estate)
+        self.assertTrue(clean.finished)
+        self.assertFalse(clean.returning)
+
+        incomplete = EstateRun(0.0, stop_uncertain=True, income_status_only=True, keep_estate=True)
+        incomplete.expected = ESTATE
+        incomplete.incomplete_evidence = True
+        self.assertEqual(incomplete._leave(1.0), ESC)
+        self.assertFalse(incomplete.estate)
+        self.assertTrue(incomplete.returning)
+
+    def test_orchestrator_hands_off_estate_to_assist_in_single_visit(self):
+        from src.daily_flow.contracts import EvidenceLevel
+        from src.daily_flow.window_lease import WindowLeaseManager
+        from src.daily_flow.modules.estate import EstateModule
+
+        calls = []
+
+        class FakeEstate(EstateModule):
+            def run(self, task, lease, gateway, *, keep_menu=False, keep_estate=False):
+                calls.append(('estate', keep_menu, keep_estate))
+                res = ModuleResult('estate', ModuleStatus.COMPLETED, '城市地产', EvidenceLevel.LIVE_PARTIAL,
+                                   actions=1, verified_actions=1, returned_home=False, returned_menu=False)
+                res.returned_estate = True
+                return res
+
+        class FakeAssist(assist.EstateAssistModule):
+            def run(self, task, lease, gateway, *, keep_menu=False, start_on_estate=False):
+                calls.append(('assist', keep_menu, start_on_estate))
+                return ModuleResult('estate_assist', ModuleStatus.SKIPPED_NO_WORK, '地产协助', EvidenceLevel.PC_TEST,
+                                    returned_home=False, returned_menu=keep_menu)
+
+        class FakeMail:
+            module_id = 'mail'
+            title = '邮件'
+            config_key = '邮件'
+            order = 20
+            evidence_level = EvidenceLevel.PC_TEST
+            supports_menu = True
+
+            def run(self, task, lease, gateway, *, keep_menu=False):
+                calls.append(('mail', keep_menu, False))
+                return ModuleResult('mail', ModuleStatus.SKIPPED_NO_WORK, '邮件', EvidenceLevel.PC_TEST,
+                                    returned_home=False, returned_menu=True)
+
+        folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        journal = ActionJournal(folder / 'daily-pending.json', folder / 'estate.txt')
+        task = NS(config={'自动执行授权': True, '城市地产': True, '地产协助': True, '邮件': True, '总超时（秒）': 60},
+                  info_set=lambda *_: None)
+        report = DailyOrchestrator(
+            task, [FakeEstate(), FakeAssist(), FakeMail()], ActionGateway(task, journal),
+            lease_manager=WindowLeaseManager(),
+        ).run()
+        self.assertEqual(calls, [('estate', True, True), ('assist', True, True), ('mail', True, False)])
+        self.assertEqual(report.overall_status, 'completed')
+        self.assertTrue(report.returned_menu)
+
+    def test_assist_starts_on_estate_without_navigation_and_falls_back_from_menu(self):
+        for start_page, expected_clicks in (('estate', []), ('menu', ['city', 'estate'])):
+            with self.subTest(start_page=start_page):
+                game = Game('召回', '召回', total=2)
+                game.page = start_page
+                task, native, lease, gateway = self.fakes(game)
+                with self.patched(game):
+                    res = assist.EstateAssistModule().run(
+                        task, lease, gateway, keep_menu=True, start_on_estate=True)
+                self.assertEqual(native.hwnd_window.visible_monitors, [])
+                self.assertEqual(res.status, ModuleStatus.SKIPPED_NO_WORK)
+                self.assertTrue(res.returned_menu)
+                self.assertEqual(game.page, 'menu')
+                self.assertEqual([c for c in game.clicks if c in ('city', 'estate')], expected_clicks)
+
+
 if __name__ == '__main__':
     unittest.main()
