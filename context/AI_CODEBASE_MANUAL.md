@@ -4,13 +4,14 @@
 > **文档定位**：全仓代码地图、关键调用链、不变量红线、本机二开台账与定向测试索引。**不替代** `AGENTS.md`（长期规范）与 `context/decisions.md`（历史决策记录），而是作为 AI 快速定位源码与增量维护的总控手册。
 
 ```yaml
-doc_version: 2.0
-upstream_baseline: ok-sp upstream/main @ 813e9da (v0.0.38+92 commits, ok-script 3.0.26, Python 3.12, Windows x64)
-last_verified_date: 2026-12-26
+doc_version: 2.1
+upstream_baseline: ok-sp upstream/main @ b3a540f (v0.0.39)
+last_verified_date: 2026-12-28
 working_root: D:\ok-sp
 embedded_python: D:\ok-sp\python\python.exe
 external_mcp_server: %USERPROFILE%\.gemini\config\mcp_servers\ok-sp-agent\server.py
-external_skill: %USERPROFILE%\.gemini\config\skills\ok-sp-automation\SKILL.md
+authoritative_skill: D:\ok-sp\.agents\skills\ok-sp-automation\SKILL.md
+global_skill_pointer: %USERPROFILE%\.gemini\config\skills\ok-sp-automation\SKILL.md
 ```
 
 ---
@@ -187,14 +188,15 @@ DailyUnifiedTask.run()
 - **已下线历史代码（入口已禁用）**：`modules/riding*.py`（骑术任务已在 v0.0.34+ 移除入口）。
 
 ### 5.3 `src/agent_bridge/` 与外部 Agent/MCP 生态（本机核心二开）
-- `src/agent_bridge/catalog.py`：6 大任务别名、20+ 历练副本名、倍率别名与配置 schema 校验源。
-- `src/agent_bridge/config_manager.py`：原子读写配置、`dry_run` 消耗估算、配置快照/回滚、只读 pending 与运行态巡检（`inspect_status`）。
-- `src/agent_bridge/plan_task.py`：`AgentPlanTask`（多任务串联执行器、每步前硬检 pending、自动收集每日报告与诊断截图、支持 `restore_configs_after`）。
-- `src/agent_bridge/runner.py`：CLI 与提权运行入口（`status` / `catalog` / `config-get` / `config-set` / `run-plan` / `serve-mcp`），支持 `.cancel` 协作取消哨兵与原生 `LocalMcpServer`（默认端口 `8765`）。
+- `src/agent_bridge/catalog.py`：动态内省全部 10 个 `MANUAL_TASKS`（含 `WeeklyReviewTask` 与 `CoffeeIdleTask.部分领取次数`）、别名/副本/倍率解析；支持 `summary=True`、`task='<name>'`、`include_descriptions=True` 按需返回精简 schema。
+- `src/agent_bridge/config_manager.py`：原子读写配置、`dry_run` 消耗估算、配置快照/回滚、只读 pending 与运行态巡检（`inspect_status`），以及 `read_disk_version` / `read_git_head` 供长驻 MCP 检测代码陈旧。
+- `src/agent_bridge/plan_task.py`：`AgentPlanTask`（多任务串联执行器、每步前按 `blocking_pending_for_tasks` 硬检 pending、自动收集每日报告与诊断截图、退出前保存脱敏终态截图 `final_screenshot`、支持 `restore_configs_after`）。
+- `src/agent_bridge/runner.py`：CLI 与提权运行入口（`status` / `catalog` / `config-get` / `config-set --json -|--json-file` / `run-plan --keep-mcp-alive` / `serve-mcp`），支持 `.cancel` 协作取消哨兵与原生 `LocalMcpServer`（默认端口 `8765`）。
 - `src/agent_bridge/headless_stub.py`：无 Qt 环境下替代 `src.preview.Preview`。
-- **外部宿主文件（不在 `D:\ok-sp` 内，不受 PyAppify 更新影响）**：
+- `tools/run_tests_parallel.py`：多进程并发单测运行器（按模块隔离运行并输出最慢模块排行），供 AI 迭代快速回归。
+- **外部与工作区 Skill 入口**：
   - MCP Server：`%USERPROFILE%\.gemini\config\mcp_servers\ok-sp-agent\server.py`（注册名 `ok-sp`，工具 `oksp_*`）
-  - Skill 手册：`%USERPROFILE%\.gemini\config\skills\ok-sp-automation\SKILL.md`
+  - **权威工作区 Skill（Priority #1）**：`D:\ok-sp\.agents\skills\ok-sp-automation\SKILL.md`（全局 `%USERPROFILE%\.gemini\config\skills\ok-sp-automation\SKILL.md` 仅作重定向存根）
 
 ### 5.4 `tools/` 辅助工具
 - 发布与校验：`build_portable.py`、`verify_release.py`（含 `assets/templates.sha256` 写死哈希）、`pr_recheck.py`。
@@ -216,6 +218,7 @@ DailyUnifiedTask.run()
 | L7 | **旅馆「难度 II」标题 OCR 补读（窃语与秘辛 / 摩登时代登记页）** | 2026-12-27 | `src/daily_flow/modules/hotel_entry.py` (`_tier_title`), `tests/test_hotel_entry.py` | 实机 openvino/NPU OCR 把「难度 II」读成「难度ⅡI」（NFKC 后同为「难度III」），原两个宽裁区补读仍读错，`_registration` 返回 None → 整页「页面未识别」。`selected=='II'` 且宽裁区补读仍非 `难度II` 时，再补读窄裁区 `(1430,136,1524,169)`（实机截图读回 `难度II`）；最终仍须 `two_bars` 笔画校验 + `title_matches` 通过，真实第三条竖线仍拒绝 | `tests.test_hotel_entry`（新增 `test_registration_rechecks_ii_read_as_roman_two`；旅馆 8 组 248 测试全绿） |
 | L8 | **旅馆登记页自动回大厅换层级 + 最高难度自动续打下一档** | 2026-12-27 | `src/daily_flow/modules/{hotel,hotel_progress,hotel_difficulty}.py`, `src/tasks/HotelTask.py`, `src/daily_flow/failure.py`, `src/agent_bridge/catalog.py`, `docs/combat.md`, `tests/{test_hotel_flow,test_stop_outcome,test_agent_bridge}.py` | ① 登记页层级与 `旅馆层级` 不符时（排除续订页与已提交态），实帧先核对右上返回键 `hotel_free._button(frame)=='back'`（未确认时停等、不回落错误层级登记），点击 `返回旅馆大厅` 后重置 `entry_stage<=5` 并清理 stage≥6 的 `entry_sent`，回大厅改选设置层级；房间内与续订页启动仍打画面层级。② 新增布尔项 `自动续打下一难度`（默认 `False`）：仅 `旅馆难度=最高` 且未开 `四层速刷` 时生效；退房回本设置层级登记页读取 `read_slots`（淡入期 `None` 最多补看 2.5s），最高解锁档高于本轮档则记录 `HotelRound.next_tier` 自动加打一轮（不计入 `刷取次数`，结束文案同步 `failure.py`） | `tests.test_hotel_flow`, `tests.test_stop_outcome`, `tests.test_agent_bridge`, `tests.test_failure_messages`（16 组 499 项离线单测全绿） |
 | L9 | **红藤 MC 求解器提速 + 角色 3/6 牌堆追踪 + 多牌连选与自动二倍速** | 2026-12-27 | `src/daily_flow/vine_engine/{mc_solver,mc_adapter}.py`, `src/daily_flow/modules/{vine_plan,vine,vine_recog}.py`, `src/daily_flow/activities.py`, `src/tasks/ActivityTask.py`, `src/agent_bridge/catalog.py`, `tests/{test_vine_mc,test_vine_speedup,test_agent_bridge}.py` | ① `mc_solver.py`：新增 `_straight_matches`/`_jump_matches` 位段缓存剪枝、`has_ordered_card_phase`（加冕+逐张加可信度）纳入快路径 `best_score()` 与 `cap` 早退；8 张弱牌 128 采样 `加冕+首秀` `396.8→6.29ms`（63×）、`跳跃` `114.3→16.27ms`（7×）、9 张 `加冕+首秀` `374.4→10.18ms`（37× 且恢复满 128 采样）。② 移植 `DeckTracker(no_face, deck_mode)` 支持 `standard`/`no_face`（03 劳伦 40 张）/`kuladi`（06 库拉蒂 26M+26F 双份），`MC_POLICY` 对 03/06 启用不再回退经典策略（灰纹牌仍回退）。③ 新增默认开启项 `快速连选多张牌`（首张完整悬停复核、其余经 `guard()`+`click_client` 40ms 间隔连点，提交前仍整手 `selection_matches(batch_clicked=...)` + `own_raised` + 双帧复核；丢点自动补选、异牌立即拦截、失焦保留已点记录）与 `自动开启二倍速`（牌桌无选牌时读左上 `SPEED_BOX=(168,33,240,81)`，两帧+悬停复核确认 `1.0x` 后点 `(206,58)` 一次；已 `2.0x` 则首手即停检零开销） | 全量 43 组 `tests/test_vine*.py`（803 用例 0 失败，3 既有跳过）+ 协调者终验 9 组 243/243 全绿（含 320 手模糊对齐与 8192 掩码全检） |
+| L10 | **AI 自动化调用链全面加固（动态目录/异常透传/作用域统一/精简轮询/终态截图/保活/并发单测/全部消耗速写/日志降噪）** | 2026-12-28 | `src/agent_bridge/{catalog,config_manager,plan_task,runner}.py`, `tools/run_tests_parallel.py`, `tests/test_agent_bridge.py`, 外部 `ok-sp-agent/server.py`, `ok-sp-automation/SKILL.md` | ① `catalog.py` 改为运行期内省全部 10 个 `MANUAL_TASKS`（补齐 `WeeklyReviewTask`、`DailyUnifiedTask` 34 个缺失键、修正 `CoffeeIdleTask.部分领取次数`、补 `auto`/`自动选择` 倍率别名），支持 `summary=True` 与 `task` 单任务查询。② `server.py` 统一改用 `blocking_pending_for_tasks`、`_safe_call` 透传结构化异常、`oksp_poll_run` 默认精简摘要并过滤 `FeatureSet:read_from_json` 噪音（`verbose=True` 保留原始全量）、`oksp_read_logs` 支持 `exclude_noise=True`、`oksp_status` 输出 `mcp_bridge.stale`。③ `config_manager.py` 新增 `DailyUnifiedTask` `all_dungeons` 速写（及 `dungeon`+`rate="自动选择"` 自动联动 `_历练全部消耗清单` + `全部消耗` 60→30 清空体力，且不自动开消费开关），`TrainingTask` 传 `自动选择` 时抛出指向 `all_dungeons` 的明确提示，`全部消耗` 有效计划不再误报 `warnings`；`runner.py` 显式传 `自动历练: False` 时抑制 `历练未启用` 冗余提示。④ `plan_task.py` 退出前自动保存 UID 模糊脱敏终态截图 `final_screenshot`；`runner.py` 支持 `--keep-mcp-alive` 与 `config-set --json -/--json-file`。⑤ 修复 `SKILL.md` 参数名、`TrainingTask` 倍率说明、陈旧 MCP 探测与 `schedule` 轮询提醒；新增 `tools/run_tests_parallel.py` | `tests.test_agent_bridge` + 4 项架构/导入自检全绿 |
 
 ---
 
@@ -260,7 +263,7 @@ $PY = 'D:\ok-sp\python\python.exe'
 11. **`run_command` Job Object 会回收 `ShellExecuteEx` 子进程**：从 `run_command` 直接拉起 `pythonw.exe` 或 `cmd.exe`（即使带 `lpVerb='runas'`）在命令返回时会被回收；脱离宿主启动后台提权任务请使用 `New-ScheduledTaskPrincipal -LogonType Interactive -RunLevel Highest`（临时注册 → 启动 → 立即注销）。另外提权 `cmd` 下建议传脚本绝对路径而非 `-m src.agent_bridge.runner`。
 12. **`check_overlay_close` 同样检查 `legacy_path`**：开启 `局部待核验隔离` 后，除 `has_pending` / `pending_message` 外，`journal.check_overlay_close` 也必须放行 `estate-pending.txt`，否则漫游领礼盒弹出 `已获得` 后会在关闭弹层前抛 `PendingOperationError`（已在 L4 修复）。
 13. **`enable_mcp=True` 计划启动偶发 pydantic 循环导入崩溃**：`ok.core.mcp_server.create_mcp_app` 首次导入 `mcp.server` → `pydantic._internal._validators` 时，若恰逢 `shibokensupport` 的 `_mod_uses_pyside` 触发 `inspect.getsource`，会报 `ImportError: cannot import name 'import_string' ... (most likely due to a circular import)`，进程在 `connecting` 阶段直接退出、运行记录停留在 `connecting`、游戏窗口留在运行状态。属启动时序偶发（2026-12-27 01:33 一次，重试即成功），重试 `oksp_run_plan` 即可，不要手改运行记录。
-14. **常驻 `ok-sp` stdio MCP 进程会缓存启动时的 `catalog.py`**：会话中途给 `src/agent_bridge/catalog.py` 新增配置字段后，已常驻的 `ok-sp-agent/server.py` 进程仍持有旧 `get_catalog()` 校验表，调用 `oksp_configure`/`oksp_run_plan` 传入新字段会报错；需重启 MCP 服务或通过独立进程 `D:\ok-sp\python\python.exe -m src.agent_bridge.runner ...` 校验/生成计划。
+14. **常驻 `ok-sp` stdio MCP 进程会缓存启动时的模块与版本**：会话中途更新仓库或切换提交后，`oksp_status` 现已输出 `mcp_bridge: {loaded_version, disk_version, loaded_head, disk_head, stale}`；若 `stale=true`，需重启 MCP 服务或通过独立进程 `D:\ok-sp\python\python.exe -X utf8 -m src.agent_bridge.runner ...`（支持 `--json -` / `--json-file`）调用。
 
 ---
 
@@ -281,6 +284,12 @@ $PY = 'D:\ok-sp\python\python.exe'
 
 | 日期 | 维护者 | 基线版本 | 变更摘要 |
 | :--- | :--- | :--- | :--- |
+| 2026-12-28 | Antigravity | `upstream/main` (`b3a540f` / `v0.0.39`) + L1/L5/L6~L10 | 合并「城市地产 + 地产协助」单趟开页：`EstateRun`/`EstateModule`/`EstateAssistModule`/`orchestrator` 新增 `supports_estate`/`keep_estate`/`start_on_estate`（独立待核验锁不变，异常回退普通导航），227 项单测全绿；实机 `20261228_102755_b838df` 日常总耗时 `81.2s→60.9s→42.75s`（-47.4%） |
+| 2026-12-28 | Antigravity | `upstream/main` (`b3a540f` / `v0.0.39`) + L1/L5/L6~L10 | 速度与回调优化：`EstateRun`/`EstateModule`/`EstateAssistModule` 支持 `keep_menu` 菜单直交接（`orchestrator` 允许 `SKIPPED_COOLDOWN` 菜单交接）、`estate_assist.look` 先判 `read_estate` 避免主界面/菜单/城中动向每帧多做 2 次 OCR 并增 `协助耗时` 日志、`pc_cycle` 履迹/成就被吞 Esc 复试等待 `16→6` 帧、`runner.py` 新增内核事件驱动 `wait-run` 回调（零轮询）并同步 `SKILL.md` |
+| 2026-12-28 | Antigravity | `upstream/main` (`b3a540f` / `v0.0.39`) + L1/L5/L6~L10 | 建立仓库权威工作区 Skill `D:\ok-sp\.agents\skills\ok-sp-automation\SKILL.md`（沉淀全权把关/待核验记录证据核验与单次告知规则、`all_dungeons` 清体力、最小化恢复、计划任务脱离宿主、强制 `schedule` 轮询与日志降噪），全局副本改为重定向存根 |
+| 2026-12-28 | Antigravity | `upstream/main` (`b3a540f` / `v0.0.39`) + L1/L5/L6~L10 | 实机复测发现并修复声望 40 级突破页缺口：`menu_rewards.read_reputation` 新增识别灰底「前往突破任务」且右侧徽章致 `selected=None` 的状态（不点突破任务，按 `done` 继续核对更低等级）；`test_menu_rewards` 28/28 全绿，实机 `20261228_094248_8c312d` 声望奖励正常跳过、`历练 · 全部消耗 · 英雄的道路` 完成、`侦探行令` 完成 |
+| 2026-12-28 | Antigravity | `upstream/main` (`b3a540f` / `v0.0.39`) + L1/L5/L6~L10 | 实机调用复盘加固 L10：新增 `DailyUnifiedTask` `all_dungeons`（与 `dungeon`+`rate="自动选择"`）速写直通「全部消耗」60→30 自动清体力、`TrainingTask` 明确拒绝 `自动选择` 并提示用法、`oksp_poll_run` 精简模式过滤 `FeatureSet:read_from_json` 刷屏日志、抑制显式 `自动历练: false` 冗余告警，同步更新 `SKILL.md` 轮询/陈旧 MCP 纪律与 `test_agent_bridge.py` |
+| 2026-12-28 | Antigravity | `upstream/main` (`b3a540f` / `v0.0.39`) + L1/L5/L6~L10 | 完成 L10 AI 自动化调用链加固：动态内省全部 10 个 `MANUAL_TASKS`、统一 `oksp_run_plan` 作用域待核验拦截、结构化异常透传、精简 `oksp_catalog`/`oksp_poll_run` 返回、`oksp_status` 陈旧代码检测、脱敏终态截图 `final_screenshot`、`--keep-mcp-alive`、`config-set --json -/--json-file`、修复 `SKILL.md` 参数名，并新增 `tools/run_tests_parallel.py` 并发单测入口 |
 | 2026-12-27 | Antigravity + Claude Code (ds4.1) | `upstream/main` (`813e9da`) + L1/L5/D1~D3/T1/L6~L9 | 完成 L9 红藤全面提速（`mc_solver` 热点剪枝与有序快路径、`DeckTracker` 03 劳伦/06 库拉蒂接入 `MC_POLICY`、`快速连选多张牌` 与 `自动开启二倍速`），离线验证全量 43 组 `test_vine*`（803 用例 0 失败）与 9 组核心回归 243/243 全绿；待实机验收与按需提交 |
 | 2026-12-27 | Antigravity | `upstream/main` (`813e9da`) + L1/L5/D1~D3/T1/L6/L7/L8 | 完成 L8 旅馆「登记页自动回大厅换层级 + 自动续打下一难度」收尾与边界加固：修复 `test_hotel_flow` 3 帧确认用例，补齐实帧返回键校验（未见返回键停等不误登错误层级）、返回大厅后重置 `entry_stage/entry_sent`、`next_unlocked_tier` 仅对设置层级生效与 2.5s 淡入补读，补充 `test_agent_bridge` 目录字段断言；16 组 499 项离线单测全绿，实机只读探针确认客户端当前停在积分兑换页且返回键像素判定稳定；新增陷阱 #14（常驻 MCP 进程缓存 `catalog.py`） |
 | 2026-12-27 | Claude | `upstream/main` (`813e9da`) + L1/L5/D1~D3/T1/L6/L7 | 旅馆三层级推进：窃语与秘辛 难度 I（11:59，12/12）→ 难度 II 启动时「页面未识别」，离线复现为 openvino OCR 把「难度 II」读成「难度ⅡI」→ 新增 L7 `_tier_title` 窄裁区补读，实机 12:21 难度 II 12/12 通关（III+ 仍锁）。经 dev runtime 受护栏点击登记页返回键回大厅，12:35 以 `旅馆层级=摩登时代` 通关难度 I（12/12，积分兑换已领取）；12:46 摩登时代难度 II 12/12 通关（808.9s），III+ 仍锁定。三层级已解锁难度全部清完，全程零体力、无待核验 |
@@ -291,8 +300,3 @@ $PY = 'D:\ok-sp\python\python.exe'
 | 2026-12-26 | Antigravity | `upstream/main` (`813e9da`) + L1/L5 | 在 `upgrade/upstream-main` 分支完成底座升级（保留 `backup/pre-upgrade-20261226`），迁入并适配 `src/agent_bridge/*`（9 任务 + `ActionJournal.for_module`/`blocks_all_inputs` + `windows.game_config`）、无条件 `OK_DISABLE_PYAPPIFY=1`、`--mcp`/`--mcp-port`、`hotel_trace.py` 与 `hotel_replay_bench.py`，落位 370 张上游模板 |
 | 2026-12-26 | Antigravity | `v0.0.35` + L1~L5 | 初始化本地 Git 仓库（`main` 分支）：`main.py` 无条件设置 `OK_DISABLE_PYAPPIFY=1`，`.gitignore` 新增 `/python/`，提交首版基线 |
 | 2026-12-26 | Antigravity | `v0.0.35` + L1~L5 | 目录扁平化：合并 `cache\`，将 `data\apps\ok-sp\working\*` 与 `python\` 整体上提至 `D:\ok-sp\` 并同步更新 `mcp_config.json`、`server.py`、`SKILL.md` 及文档 |
-| 2026-12-26 | Antigravity | `v0.0.35` + L1~L5 | 移除 PyAppify 打包启动器与更新元数据（`ok-sp.exe`/`pyappify-launcher.exe`/`pyappify-package.json`/`app.json`/`update-settings.json`），转为纯源码 + 内嵌 Python 运行（`OK_DISABLE_PYAPPIFY=1`） |
-| 2026-12-26 | Antigravity | `v0.0.35` + L1~L5 | 新增 L5 台账（旅馆飞行记录器 `hotel_trace.py`、`NavState`/`StrafeController`、67 帧 CV 基准、HUD 抗穿透遮挡 + `triple_tier_bar`、`DoorTrack` 默认属性、`CLOSE_PORTAL→TRACK_LABEL` 回退边、首领门 `_gold_door_below`、`TurnController` 增益下限与封顶），难度 III `5/12→12/12` 实机全通（`succeeded`） |
-| 2026-12-26 | Antigravity | `v0.0.35` + L1/L2/L3/L4 | 解耦 `runner.py`/`plan_task.py` 常量导入并登记 `NEEDS_PLATFORM` 使 `test_platform_imports` 转绿；补 `archive-pending` CLI 单测；清理临时调试文件与僵尸运行记录；`server.py` `_tail_file` 自动兼容 UTF-16LE 日志 |
-| 2026-12-25 | Antigravity | `v0.0.35` + L1/L2/L3/L4 | 新增 L4 台账（地产核验 `amount` 跳动修复、`局部待核验隔离`、`check_overlay_close` 放行、`archive-pending --confirmed`、`uncertain` 归类修正），补充陷阱 #11/#12 |
-| 2026-12-25 | Antigravity | `v0.0.35` + L1/L2/L3 | 初版建档：全仓 100+ 模块 AST 盘点、四条主链与安全护栏、L1~L3 本机二开台账、定向测试矩阵、已知陷阱与长期维护协议 |
