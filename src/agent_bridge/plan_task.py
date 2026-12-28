@@ -5,6 +5,7 @@ from datetime import datetime
 import json
 import os
 from pathlib import Path
+import tempfile
 import time
 import traceback
 from typing import Any
@@ -51,9 +52,116 @@ def _json_safe(obj: Any) -> Any:
 
 def _write_json_atomic(path: Path, payload: dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(path.suffix + '.tmp')
-    tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding='utf-8')
-    tmp.replace(path)
+    data = json.dumps(payload, ensure_ascii=False, indent=2).encode('utf-8')
+    fd, tmp_name = tempfile.mkstemp(prefix=f'.{path.stem}_', suffix='.tmp', dir=str(path.parent))
+    tmp = Path(tmp_name)
+    try:
+        with os.fdopen(fd, 'wb') as stream:
+            stream.write(data)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
+_ACTIVE_RUN_STATES = frozenset({'running', 'queued', 'connecting', 'launching'})
+_DIAGNOSTIC_RUN_STATES = frozenset({'failed', 'blocked_pending', 'partial'})
+_RUN_SUFFIXES = ('.events.jsonl', '.console.log', '.backup.json', '.final.png', '.cancel', '.json')
+
+
+def _run_stem(name: str) -> str | None:
+    for suffix in _RUN_SUFFIXES:
+        if name.endswith(suffix):
+            return name[:-len(suffix)]
+    return None
+
+
+def prune_agent_runs(
+    runs_dir: Path,
+    *,
+    keep_runs: int = 30,
+    keep_final_pngs: int = 10,
+    keep_diagnostic: int = 20,
+    protect: str | None = None,
+) -> list[Path]:
+    """Bounded retention for agent run artifacts inside runs_dir (never touches configs/)."""
+    runs_dir = Path(runs_dir)
+    if not runs_dir.is_dir():
+        return []
+    groups: dict[str, list[Path]] = {}
+    pngs: list[tuple[float, str, Path]] = []
+    for entry in runs_dir.iterdir():
+        if not entry.is_file() or entry.name.endswith('.tmp'):
+            continue
+        stem = _run_stem(entry.name)
+        if not stem:
+            continue
+        groups.setdefault(stem, []).append(entry)
+        if entry.name.endswith('.final.png'):
+            try:
+                pngs.append((entry.stat().st_mtime, stem, entry))
+            except OSError:
+                continue
+
+    removed: list[Path] = []
+    # 1. Cap .final.png files first (they dominate disk usage at ~3 MB each)
+    pngs.sort(key=lambda item: (item[0], item[1]), reverse=True)
+    kept_pngs = 0
+    for _mtime, stem, path in pngs:
+        if stem == protect or kept_pngs < max(0, keep_final_pngs):
+            kept_pngs += 1
+            continue
+        try:
+            path.unlink(missing_ok=True)
+            removed.append(path)
+        except OSError:
+            pass
+
+    # 2. Cap run records while preserving active runs and recent diagnostic runs
+    ranked: list[tuple[float, str, list[Path]]] = []
+    for stem, files in groups.items():
+        mtimes = []
+        for fp in files:
+            try:
+                mtimes.append(fp.stat().st_mtime)
+            except OSError:
+                continue
+        ranked.append((max(mtimes, default=0.0), stem, files))
+    ranked.sort(key=lambda item: (item[0], item[1]), reverse=True)
+
+    kept_normal = 0
+    kept_diag = 0
+    for _mtime, stem, files in ranked:
+        if stem == protect:
+            kept_normal += 1
+            continue
+        if kept_normal < max(0, keep_runs):
+            kept_normal += 1
+            continue
+        state = ''
+        meta_path = runs_dir / f'{stem}.json'
+        if meta_path.is_file():
+            try:
+                state = str(json.loads(meta_path.read_text(encoding='utf-8')).get('state') or '')
+            except (OSError, ValueError):
+                state = 'failed'  # keep unreadable metadata conservatively
+        if state in _ACTIVE_RUN_STATES:
+            continue
+        if state in _DIAGNOSTIC_RUN_STATES and kept_diag < max(0, keep_diagnostic):
+            kept_diag += 1
+            continue
+        for fp in files:
+            try:
+                fp.unlink(missing_ok=True)
+                removed.append(fp)
+            except OSError:
+                pass
+    return removed
 
 
 def _append_event(events_path: Path, event: dict[str, Any]) -> None:
@@ -479,4 +587,8 @@ class AgentPlanTask(BaseTask):
                 'summary': record['summary'],
                 **({'final_screenshot': final_png} if final_png else {}),
             })
+            try:
+                prune_agent_runs(run_file.parent, protect=run_file.stem)
+            except OSError:
+                pass
             self.info_set('计划结果', record['summary'])

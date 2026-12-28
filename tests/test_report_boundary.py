@@ -49,3 +49,40 @@ for name in ('orchestrator', 'daily_order', 'modules', 'actions'):
         self.assertFalse(shows('detective', '已领取'))
         self.assertTrue(shows('detective', '纪事' + pass_xp.WEEKLY_FULL))
         self.assertFalse(shows('mail', pass_xp.WEEKLY_FULL))
+
+    def test_save_fsyncs_and_prunes_daily_reports_in_tempdir(self):
+        import os
+        import tempfile
+        from unittest.mock import patch
+        from src.daily_flow.daily_resume import CheckpointStore, DailyCheckpoint, ResumeItem
+
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp) / 'reports'
+            folder.mkdir()
+            base_ts = 1_700_000_000.0
+            for i in range(5):
+                rep = report.DailyReport(
+                    run_id=f'r{i}',
+                    started_at=f'2026-12-2{i}T10:00:00+08:00',
+                    overall_status='failed' if i == 0 else 'completed',
+                )
+                saved = rep.save(folder, keep=10)
+                os.utime(saved, (base_ts + i * 10, base_ts + i * 10))
+            with patch('os.fsync') as mock_fsync:
+                newest = report.DailyReport(run_id='newest', started_at='2026-12-28T10:00:00+08:00').save(folder, keep=2)
+                self.assertEqual(mock_fsync.call_count, 1)
+            remaining = {p.name for p in folder.glob('*.json')}
+            self.assertIn(newest.name, remaining)
+            self.assertTrue(any(name.endswith('-r0.json') for name in remaining))  # failed diagnostic kept
+            self.assertTrue(any(name.endswith('-r4.json') for name in remaining))  # recent kept
+            self.assertFalse(any(name.endswith('-r1.json') for name in remaining))  # old completed pruned
+
+            # CheckpointStore.save also fsyncs before os.replace
+            store = CheckpointStore(Path(tmp) / 'daily-resume.json')
+            cp = DailyCheckpoint(
+                run_id='c1', saved_at='2026-12-28T10:00:00+08:00', cycle_key='k', account_digest='a',
+                config_digest='d', order=('mail',), items=(ResumeItem('mail', '邮件', 'not_started'),),
+            )
+            with patch('os.fsync') as mock_fsync:
+                store.save(cp)
+                self.assertEqual(mock_fsync.call_count, 1)

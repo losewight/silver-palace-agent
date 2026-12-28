@@ -3,11 +3,14 @@
 每个任务照它自己的设置、检查和停手条件跑，和单独点「运行」一样。这里只管三件事：先后、上一个做完退回大世界、
 还能不能往下做。按住 F10、动了键鼠、窗口没有恢复、有结果不明的操作，或者没能退回大世界，后面的都不再做。
 某一个自己没做成（例如没认出页面），只要能退回大世界，就接着做下一个。"""
+import logging
+
 from src.daily_flow import daily_order
 from src.daily_flow.actions import acquire_window_lease
 from src.daily_flow.contracts import EvidenceLevel, ModuleResult, ModuleStatus
 from src.daily_flow.failure import Kind, redact
 from src.daily_flow.journal import ActionJournal
+from src.daily_flow.journal_parse import DAILY
 from src.daily_flow.window_retry import INTERRUPTIONS
 
 TASKS = {'咖啡工坊': 'CoffeeTask', '速清空闲行程': 'CoffeeIdleTask', '红藤秘弈': 'VineTask',
@@ -33,7 +36,8 @@ def task_of(daily, key):
 
 def go_home(daily, leave=True):
     from src.daily_flow.modules.go_home import HomeRun
-    journal = ActionJournal()
+    candidate = getattr(daily, 'checkpoint_journal', None)
+    journal = candidate if isinstance(candidate, ActionJournal) and candidate.kind == DAILY else ActionJournal()
     with acquire_window_lease() as lease:
         native = daily.executor.interaction.foreground_input()
         try:
@@ -72,6 +76,7 @@ def run_one(daily, key, *, task=None):
             raise       # 用户停了一键日常，或助手正在退出
         if task.outcome is None:
             return result(key, ModuleStatus.FAILED, f'出错：{type(error).__name__}'), False
+        logging.getLogger('ok').warning('追加任务 %s 抛出异常（%s），沿用已记录结果', key, type(error).__name__)
     finally:
         task.within = None
     ended = task.outcome
@@ -96,6 +101,7 @@ def run(daily, report, keys, *, on_progress=None):
         if callable(cb):
             cb(report, stage, exc)
     first, halt, quiet = report.overall_status, STOPPED if stopped(report) else '', True
+    found = None
     for key in keys:
         daily.check_runtime()
         if not halt:
@@ -127,9 +133,10 @@ def run(daily, report, keys, *, on_progress=None):
         except RuntimeError as error:
             halt = f'做完后没有回到大世界：{error}'
             report.returned_home = report.returned_menu = False
-            found.note += f'；{halt}'       # 它自己的结果留着
-            if found.status in (ModuleStatus.COMPLETED, ModuleStatus.SKIPPED_NO_WORK):
-                found.status = ModuleStatus.PARTIAL
+            if found is not None:
+                found.note += f'；{halt}'       # 它自己的结果留着
+                if found.status in (ModuleStatus.COMPLETED, ModuleStatus.SKIPPED_NO_WORK):
+                    found.status = ModuleStatus.PARTIAL
     mine = {module.status for module in report.modules if module.module_id in daily_order.EXTRAS}
     if first == 'no_work':      # 日常一项没勾，只跑这几个
         report.notes[:] = [note for note in report.notes if note != '没有启用任何模块，未执行。']

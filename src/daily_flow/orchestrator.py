@@ -1,5 +1,6 @@
 """一键日常总调度。只编排已有能力，不实现第二套截图、OCR、输入或任务队列。"""
 from dataclasses import replace
+import logging
 from math import isfinite
 from time import monotonic
 from typing import Any, Iterable
@@ -147,6 +148,16 @@ class DailyOrchestrator:
     @staticmethod
     def _evidence(module: DailyModule) -> EvidenceLevel:
         return getattr(module, 'evidence_level', EvidenceLevel.BLOCKED)
+
+    def _warn(self, message: str) -> None:
+        log_warning = getattr(self.task, 'log_warning', None)
+        if callable(log_warning):
+            try:
+                log_warning(message, screenshot=False)
+                return
+            except Exception:
+                pass
+        logging.getLogger('ok').warning('%s', message)
 
     @staticmethod
     def _result(module: DailyModule, status: ModuleStatus, note: str = '',
@@ -361,6 +372,7 @@ class DailyOrchestrator:
                     except Exception as error:
                         if self.propagate_exceptions and isinstance(error, self.propagate_exceptions):
                             raise
+                        self._warn(f'「{module.title}」待核验复核异常（{type(error).__name__}），停止后续自动输入。')
                         stopped = True
                 if root.has_pending() or records() != locks:
                     message = root.pending_message() or '待核验记录与本次回执不匹配，保留原记录。'
@@ -482,6 +494,7 @@ class DailyOrchestrator:
                     except Exception as error:
                         if self.propagate_exceptions and isinstance(error, self.propagate_exceptions):
                             raise
+                        self._warn(f'「{module.title}」日常恢复异常（{type(error).__name__}），放弃恢复续跑。')
                         resume = None
                     if (not self.actions.journal.has_pending() and not self.actions.expired()
                             and INTERRUPTIONS.hard_stop is None and records() == locks

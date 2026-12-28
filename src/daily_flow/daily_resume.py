@@ -362,6 +362,8 @@ class CheckpointStore:
             try:
                 with os.fdopen(fd, 'wb') as stream:
                     stream.write(payload)
+                    stream.flush()
+                    os.fsync(stream.fileno())
                 os.replace(tmp_path, self.path)
             except BaseException:
                 try:

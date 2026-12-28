@@ -560,6 +560,35 @@ class AgentPlanTaskTests(unittest.TestCase):
         self.assertEqual(calls, [('TrainingTask', False)])
         self.assertNotIn('MUTATED', second['schema']['fields']['领取倍率']['options'])
 
+    def test_prune_agent_runs_bounds_history_and_pngs_and_keeps_diagnostics(self):
+        from src.agent_bridge.plan_task import prune_agent_runs
+
+        runs_dir = self.root / 'reports' / 'agent' / 'runs'
+        runs_dir.mkdir(parents=True)
+        cfg_sentinel = self.root / 'configs' / 'daily-pending.json'
+        cfg_sentinel.write_text('{"keep":true}', encoding='utf-8')
+        base_ts = 1_700_000_000.0
+        for i in range(6):
+            rid = f'run_{i:02d}'
+            state = 'failed' if i == 0 else 'running' if i == 1 else 'succeeded'
+            meta = runs_dir / f'{rid}.json'
+            log = runs_dir / f'{rid}.console.log'
+            png = runs_dir / f'{rid}.final.png'
+            meta.write_text(json.dumps({'run_id': rid, 'state': state}), encoding='utf-8')
+            log.write_text('log', encoding='utf-8')
+            png.write_bytes(b'png')
+            for fp in (meta, log, png):
+                os.utime(fp, (base_ts + i * 10, base_ts + i * 10))
+        removed = prune_agent_runs(runs_dir, keep_runs=2, keep_final_pngs=2, keep_diagnostic=1, protect='run_04')
+        self.assertTrue(removed)
+        self.assertTrue(cfg_sentinel.exists())
+        self.assertTrue((runs_dir / 'run_00.json').exists())   # failed diagnostic preserved
+        self.assertTrue((runs_dir / 'run_01.json').exists())   # active running preserved
+        self.assertTrue((runs_dir / 'run_04.json').exists())   # protected current run
+        self.assertTrue((runs_dir / 'run_05.json').exists())   # newest run
+        self.assertFalse((runs_dir / 'run_02.json').exists())  # old succeeded pruned
+        self.assertEqual(len(list(runs_dir.glob('*.final.png'))), 2)
+
     def test_wait_for_run_event_callback(self):
         from src.agent_bridge.runner import wait_for_run
 

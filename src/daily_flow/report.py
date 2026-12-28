@@ -2,9 +2,11 @@
 from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime
 import json
+import os
 from pathlib import Path
 import re
 import secrets
+import tempfile
 
 from src.daily_flow.menu import TODO_LOCKED
 from src.daily import DONE, UNKNOWN, Item, Observation
@@ -529,13 +531,83 @@ class DailyReport:
             module['title'] = _clean(module['title'])
         return data
 
-    def save(self, directory: Path | str | None = None) -> Path:
+    def save(self, directory: Path | str | None = None, *, keep: int = 60) -> Path:
         folder = Path(directory or 'reports/daily')
         folder.mkdir(parents=True, exist_ok=True)
         safe_id = re.sub(r'[^0-9A-Za-z_.-]+', '_', self.run_id) or 'run'
         date = self.started_at[:10]
         target = folder / f'{date}-{safe_id}.json'
-        tmp = target.with_suffix(target.suffix + '.tmp')
-        tmp.write_text(json.dumps(self.saved_dict(), ensure_ascii=False, indent=2), encoding='utf8')
-        tmp.replace(target)
+        payload = json.dumps(self.saved_dict(), ensure_ascii=False, indent=2).encode('utf8')
+        fd, tmp_name = tempfile.mkstemp(prefix='.daily_', suffix='.tmp', dir=str(folder))
+        tmp = Path(tmp_name)
+        try:
+            with os.fdopen(fd, 'wb') as stream:
+                stream.write(payload)
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.replace(tmp, target)
+        except BaseException:
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
+        if keep is not None and keep >= 0:
+            try:
+                prune_daily_reports(folder, keep=keep, protect=target)
+            except OSError:
+                pass
         return target
+
+
+_DAILY_REPORT_NAME = re.compile(r'^\d{4}-\d{2}-\d{2}-[0-9A-Za-z_.-]+\.json$')
+_DIAGNOSTIC_DAILY_STATUS = frozenset({'failed', 'uncertain', 'not_returned', 'unconfirmed', 'timed_out'})
+
+
+def prune_daily_reports(
+    folder: Path | str,
+    *,
+    keep: int = 60,
+    keep_diagnostic: int = 20,
+    protect: Path | None = None,
+) -> list[Path]:
+    """Bounded retention for daily report JSON files (preserves recent diagnostic reports)."""
+    folder = Path(folder)
+    if not folder.is_dir():
+        return []
+    protect_resolved = protect.resolve() if protect is not None else None
+    entries: list[tuple[float, str, Path]] = []
+    for path in folder.iterdir():
+        if not path.is_file() or not _DAILY_REPORT_NAME.fullmatch(path.name):
+            continue
+        try:
+            entries.append((path.stat().st_mtime, path.name, path))
+        except OSError:
+            continue
+    entries.sort(key=lambda item: (item[0], item[1]), reverse=True)
+    removed: list[Path] = []
+    kept_normal = 0
+    kept_diag = 0
+    for _mtime, _name, path in entries:
+        if protect_resolved is not None and path.resolve() == protect_resolved:
+            kept_normal += 1
+            continue
+        if kept_normal < max(0, keep):
+            kept_normal += 1
+            continue
+        keep_as_diag = False
+        if kept_diag < max(0, keep_diagnostic):
+            try:
+                doc = json.loads(path.read_text(encoding='utf8'))
+                keep_as_diag = bool(doc.get('pending')) or doc.get('overall_status') in _DIAGNOSTIC_DAILY_STATUS
+            except (OSError, ValueError):
+                keep_as_diag = True
+        if keep_as_diag:
+            kept_diag += 1
+            continue
+        try:
+            path.unlink(missing_ok=True)
+            removed.append(path)
+        except OSError:
+            pass
+    return removed
