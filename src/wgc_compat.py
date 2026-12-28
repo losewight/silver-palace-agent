@@ -1,9 +1,30 @@
 """兼容 OK 3.0.26 将 WGC 可用性误绑到无边框功能版本的判断。"""
+import ctypes
 import sys
+import threading
+
+_probe_cache = {}
+_probe_lock = threading.Lock()
+_RPC_E_CHANGED_MODE = -2147417850  # 0x80010106 (signed HRESULT)
+
+
+def _ensure_winrt():
+    """在当前调用线程确保 WinRT 已初始化，兼容 S_OK/S_FALSE/RPC_E_CHANGED_MODE。"""
+    if sys.platform != 'win32':
+        return
+    combase = getattr(ctypes.windll, 'combase', None)
+    if combase is None:
+        return
+    combase.RoInitialize.argtypes = (ctypes.c_int,)
+    combase.RoInitialize.restype = ctypes.c_int32
+    hr = combase.RoInitialize(0)  # RO_INIT_SINGLETHREADED
+    if hr not in (0, 1, _RPC_E_CHANGED_MODE):
+        raise ctypes.WinError(hr)
 
 
 def _probe():
     # 沿用 OK 的原生激活接口探测，按调用线程初始化 WinRT。
+    _ensure_winrt()
     from ok.rotypes.roapi import GetActivationFactory
     from ok.rotypes.Windows.Graphics.Capture import IGraphicsCaptureItemInterop
     GetActivationFactory('Windows.Graphics.Capture.GraphicsCaptureItem').astype(
@@ -23,14 +44,24 @@ def install():
         return
 
     def available():
+        probe_fn = _probe
+        key = (threading.get_ident(), id(probe_fn))
+        with _probe_lock:
+            cached = _probe_cache.get(key)
+            if cached is not None and cached[0] is probe_fn:
+                return cached[1]
         try:
-            supported = _probe()
+            supported = bool(probe_fn())
             win32_window.logger.info(
-                f'WGC Win10 compatibility probe: build={build}, available={bool(supported)}')
-            return bool(supported)
+                f'WGC Win10 compatibility probe: build={build}, available={supported}')
         except Exception as error:
             win32_window.logger.error('WGC Win10 compatibility probe failed', exception=error)
-            return False
+            supported = False
+        with _probe_lock:
+            if len(_probe_cache) > 64:
+                _probe_cache.clear()
+            _probe_cache[key] = (probe_fn, supported)
+        return supported
 
     available._oksp_win10_wgc = True
     # window 的懒加载以及已经导入的别名都须一致，否则初始化会再次移除 WGC。

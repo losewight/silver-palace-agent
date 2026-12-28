@@ -229,7 +229,7 @@ class FramePumpTests(base.unittest.TestCase):
     def test_takes_nothing_while_blur_is_off(self):
         self.enabled = False
         self.assertEqual([self.pump.should_trigger() for _ in range(50)], [False] * 50)
-        self.assertLessEqual(self.wait(), .02)  # 开启后很快看到
+        self.assertLessEqual(self.wait(), pump_module.POLL)  # 开启后很快看到
         self.enabled = True
         self.assertTrue(self.pump.should_trigger())
         self.assertEqual(self.pump.trigger_interval, 0)

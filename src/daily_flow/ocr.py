@@ -12,7 +12,12 @@ def uid(frame, task):
     import cv2
     x0, y0, x1, y1 = UID_AREA
     crop = cv2.resize(frame[y0:y1, x0:x1, :3], None, fx=2, fy=2, interpolation=cv2.INTER_CUBIC)
-    lines = sorted(task.executor.ocr_lib('default').ocr(crop)[0] or (), key=lambda line: line[0][0][0])
+    try:
+        raw = task.executor.ocr_lib('default').ocr(crop)
+    except TypeError:
+        # onnxocr 在 dt_boxes is None 时内部 zip(None, None) 会抛 TypeError
+        return None
+    lines = sorted((raw[0] if raw else None) or (), key=lambda line: line[0][0][0])
     text = ''.join(text for _, (text, sure) in lines if sure >= .8)
     found = re.fullmatch(r'UID\D?(\d{6,24})', re.sub(r'\s', '', text))
     return found[1] if found else None
@@ -32,17 +37,25 @@ def blank_hint(text, expected):
 
 
 def read(frame, task, area, *, scale=1, tilt=0, threshold=.8):
-    """一小块里的文字：[(去空白的文字, 中心点)]。tilt 为字往右上斜多少度，转平后再读，中心点也是转平后的。"""
+    """一小块里的文字：[(去空白的文字, 中心点)]。tilt 为字往右上斜多少度，转平后再读，中心点也是转平后的。
+
+    兼容既有契约（见 test_ocr_regions）：传入 tilt 时从原图取未缩放区域旋转，中心点按原规则除以 scale。"""
     import cv2
     x0, y0, x1, y1 = area
-    crop = frame[y0:y1, x0:x1, :3]
-    if scale != 1:
-        crop = cv2.resize(crop, None, fx=scale, fy=scale, interpolation=cv2.INTER_CUBIC)
     if tilt:
-        rim = 40  # 多取一圈再转，四角不会缺
-        crop = frame[y0-rim:y1+rim, x0-rim:x1+rim, :3]
+        rim = 40  # 多取一圈再转，四角不会缺；贴边时钳制并用边缘像素补齐
+        h, w = frame.shape[:2]
+        pad_t, pad_b = min(rim, max(0, y0)), min(rim, max(0, h - y1))
+        pad_l, pad_r = min(rim, max(0, x0)), min(rim, max(0, w - x1))
+        crop = frame[y0 - pad_t:y1 + pad_b, x0 - pad_l:x1 + pad_r, :3]
+        if (pad_t, pad_b, pad_l, pad_r) != (rim, rim, rim, rim):
+            crop = cv2.copyMakeBorder(crop, rim - pad_t, rim - pad_b, rim - pad_l, rim - pad_r, cv2.BORDER_REPLICATE)
         size = crop.shape[1::-1]
         crop = cv2.warpAffine(crop, cv2.getRotationMatrix2D((size[0]/2, size[1]/2), -tilt, 1), size)[rim:-rim, rim:-rim]
+    else:
+        crop = frame[y0:y1, x0:x1, :3]
+        if scale != 1:
+            crop = cv2.resize(crop, None, fx=scale, fy=scale, interpolation=cv2.INTER_CUBIC)
     boxes = task.ocr(frame=crop, threshold=threshold, log=False, screenshot=False)
     return [(re.sub(r'\s', '', b.name), (round(x0 + (b.x + b.width/2)/scale), round(y0 + (b.y + b.height/2)/scale)))
             for b in boxes or ()]
