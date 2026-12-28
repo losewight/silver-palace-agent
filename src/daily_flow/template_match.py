@@ -1,5 +1,11 @@
 """可独立调用的 OK FeatureSet 单目标匹配。"""
+from collections import OrderedDict
 from dataclasses import dataclass
+import threading
+
+_PREPARED_MAX = 256
+_prepared = OrderedDict()
+_prepared_lock = threading.Lock()
 
 
 @dataclass(frozen=True)
@@ -7,10 +13,35 @@ class Feature:
     name: str
     region: tuple[float, float, float, float]  # x0,y0,x1,y1
 
+
 def valid_point(point):
     return (isinstance(point, tuple) and len(point) == 2
             and all(type(v) is int for v in point)
             and 0 <= point[0] < 1920 and 0 <= point[1] < 1080)
+
+
+def _prepare_template(name, raw, scale, below):
+    if scale == 1.0 and not below:
+        return raw, 0
+    cut = round(below * scale) if below else 0
+    key = (name, scale, cut)
+    with _prepared_lock:
+        hit = _prepared.get(key)
+        if hit is not None and hit[0] is raw:
+            _prepared.move_to_end(key)
+            return hit[1], cut
+    import cv2
+    template = raw
+    if scale != 1.0:
+        template = cv2.resize(template, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA)
+    if cut:
+        template = template[cut:]
+    with _prepared_lock:
+        _prepared[key] = (raw, template)
+        _prepared.move_to_end(key)
+        while len(_prepared) > _PREPARED_MAX:
+            _prepared.popitem(last=False)
+    return template, cut
 
 
 def unique_hit(frame, features, spec, threshold=.92, *, gray=False, scale=1.0, below=0):
@@ -22,20 +53,19 @@ def unique_hit(frame, features, spec, threshold=.92, *, gray=False, scale=1.0, b
     x, y, r, b = spec.region
     h, w = frame.shape[:2]
     import cv2
-    template = features.feature_dict[spec.name].mat
+    from src.template_scale import suppress_draw
+    raw = features.feature_dict[spec.name].mat
     options = {'use_gray_scale': True} if gray else {}
-    if scale != 1.0:
-        template = cv2.resize(template, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA)
+    template, below = _prepare_template(spec.name, raw, scale, below)
+    if scale != 1.0 or below:
         options['template'] = template
-    if below:
-        below = round(below*scale)
-        options['template'] = template = template[below:]
     if (template.shape[0] > (b-y)*h or template.shape[1] > (r-x)*w
             or max(v[0] for v in cv2.meanStdDev(template)[1]) < 5):
         raise RuntimeError('无效视觉模板')
     # Existing matcher receives normalized region; reject clipped/ambiguous results.
-    hits = features.find_feature(frame, spec.name, threshold=threshold,
-                                 x=x, y=y, to_x=r, to_y=b, limit=2, **options) or ()
+    with suppress_draw():
+        hits = features.find_feature(frame, spec.name, threshold=threshold,
+                                     x=x, y=y, to_x=r, to_y=b, limit=2, **options) or ()
     if len(hits) > 1:
         raise RuntimeError('视觉目标存在多个匹配')
     if not hits:
