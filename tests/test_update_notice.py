@@ -352,3 +352,48 @@ class UpdateNoticeTests(unittest.TestCase):
         self.assertTrue(any('OK_DISABLE_PYAPPIFY' in line for line in logged.output))
         self.api.get_version_list.assert_not_called()
         self.assertFalse(window.findChildren(Toast))
+
+    def test_online_serializes_concurrent_opener_updates(self):
+        original = urllib.request.build_opener()
+        urllib.request.install_opener(original)
+        entered_first = threading.Event()
+        release_first = threading.Event()
+        overlap = []
+
+        def slow_first():
+            entered_first.set()
+            release_first.wait(5)
+            return 'first'
+
+        def fast_second():
+            if not release_first.is_set():
+                overlap.append('overlapped')
+            return 'second'
+
+        results = {}
+        t1 = threading.Thread(target=lambda: results.__setitem__(1, update_notice._online(slow_first)))
+        t2 = threading.Thread(target=lambda: results.__setitem__(2, update_notice._online(fast_second)))
+        t1.start()
+        self.assertTrue(entered_first.wait(5))
+        t2.start()
+        time.sleep(0.08)
+        release_first.set()
+        t1.join(5)
+        t2.join(5)
+        self.assertEqual(overlap, [])
+        self.assertEqual(results, {1: 'first', 2: 'second'})
+        self.assertIs(urllib.request._opener, original)
+
+    def test_install_skips_when_private_hook_signature_incompatible(self):
+        window = QWidget()
+        self.addCleanup(window.deleteLater)
+        card = UpdateCard('v0.0.9', self.api, parent=window, exit_event=threading.Event())
+        window.about_tab = SimpleNamespace(update_card=card, mirrorchyan_card=None,
+                                           check_for_updates=card.check_for_updates)
+        window._show_new_version_toast = lambda version: None
+        card._run_in_background = lambda: None  # 不兼容签名
+        original_hook = window._startup_update_check = object()
+        with self.assertLogs('ok', 'WARNING') as logged:
+            update_notice.install(window)
+        self.assertTrue(any('签名不兼容' in line for line in logged.output))
+        self.assertIs(window._startup_update_check, original_hook)

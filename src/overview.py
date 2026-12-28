@@ -1,7 +1,8 @@
 """在线窗口和离线检查共用的只读 Qt 总览，以及待核验记录的查看和逐笔归档窗口。"""
 from html import escape
+import threading
 
-from PySide6.QtCore import QObject, QRectF, QSize, Qt, QTimer
+from PySide6.QtCore import QEventLoop, QObject, QRectF, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import QPainter, QPen
 from shiboken6 import isValid
 from PySide6.QtWidgets import (QApplication, QDialog, QFrame, QHBoxLayout, QLabel, QListWidget, QListWidgetItem,
@@ -142,6 +143,7 @@ class PendingWatch(QObject):
     提示、页面或详情窗口里列过的记录不再提示。详情窗口不会自己刷新，期间新来的记录等它关掉再提示。
     咖啡和红藤商店记录不阻止一键日常，任务也不会报错，所以要靠这里给出入口。
     """
+    _checked = Signal(object, str)
 
     def __init__(self, parent=None, journal=None, lease_manager=None, interval_ms=15000):
         super().__init__(parent)
@@ -149,10 +151,17 @@ class PendingWatch(QObject):
         self.lease_manager = lease_manager
         self.notice = None
         self.page = None  # 主界面常驻入口页；每次检查都刷新
+        self._checking = False
+        self._stopped = False
+        self._checked.connect(self._on_checked, Qt.ConnectionType.QueuedConnection)
+        self.destroyed.connect(self._stop_watch)
         self.timer = QTimer(self)
-        self.timer.timeout.connect(self.check)
+        self.timer.timeout.connect(self.check_async)
         self.timer.start(interval_ms)
-        QTimer.singleShot(0, self.check)
+        QTimer.singleShot(0, self.check_async)
+
+    def _stop_watch(self, *_args):
+        self._stopped = True
 
     def lease_busy(self) -> bool:
         from src.daily_flow.window_lease import default_lease_manager
@@ -160,10 +169,7 @@ class PendingWatch(QObject):
         # 只读查看，不去取租约，避免恰好与任务启动争抢。
         return manager.held
 
-    def check(self):
-        if self.lease_busy():
-            return None
-        records, error = _status(self.journal)  # 只读
+    def _apply_status(self, records, error):
         if self.page is not None and isValid(self.page):
             self.page.refresh(records, error)
         if not error:  # 恢复读取后，下次再读不出要重新提示
@@ -174,6 +180,40 @@ class PendingWatch(QObject):
         if _keys(records, error) <= _seen:
             return None
         return self.show_notice(records, error)
+
+    def _on_checked(self, records, error):
+        self._checking = False
+        if self._stopped or not isValid(self) or self.lease_busy():
+            return None
+        return self._apply_status(records, error)
+
+    def check_async(self):
+        """后台线程只读扫描待核验记录，经排队信号回主线程刷新，避免定时卡顿。"""
+        if self._stopped or self._checking or self.lease_busy():
+            return
+        self._checking = True
+        journal = self.journal
+
+        def worker():
+            try:
+                records, error = _status(journal)
+            except Exception as exc:  # 兜底：保证 _checking 一定复位
+                records, error = [], read_error_text(exc)
+            try:
+                if not self._stopped and isValid(self):
+                    self._checked.emit(records, error)
+                else:
+                    self._checking = False
+            except RuntimeError:
+                self._checking = False
+
+        threading.Thread(target=worker, name='PendingWatchPoll', daemon=True).start()
+
+    def check(self):
+        if self.lease_busy():
+            return None
+        records, error = _status(self.journal)  # 只读
+        return self._apply_status(records, error)
 
     def close_notice(self):
         if self.notice is not None and isValid(self.notice):
@@ -299,6 +339,10 @@ class ConfirmBox(PopupWindow):
         cancel.setFocus()
 
 
+class _ArchiveSignal(QObject):
+    done = Signal(object, object)
+
+
 class PendingRecordsDialog(QDialog):
     """只读列出待核验记录；玩家选中一笔并再次确认后才归档该笔。关闭或取消不改变任何文件。"""
 
@@ -309,6 +353,7 @@ class PendingRecordsDialog(QDialog):
         self.records = []
         self.read_error = ''
         self.confirm_box = None
+        self._archiving = False
         self.setWindowTitle('待核验记录')
         self.resize(720, 520)
         self.setMinimumSize(560, 480)  # 再小会截掉详情里的核对方法
@@ -358,6 +403,8 @@ class PendingRecordsDialog(QDialog):
     def refresh(self):
         """重读记录。只保留内容未变的原选择；它已不在（例如刚归档）或首次打开时不选任何一笔，
         不自动落到下一笔上（PR #153 复核）。读取失败时不显示任何可归档项，也不说成「没有记录」。"""
+        if self._archiving:
+            return
         previous = self.selected()
         self.records, self.read_error = _status(self.journal)
         _seen.update(_keys(self.records, self.read_error))
@@ -418,7 +465,7 @@ class PendingRecordsDialog(QDialog):
 
     def show_detail(self, _row=None):
         record = self.selected()
-        self.archive_button.setEnabled(record is not None and record.archivable)
+        self.archive_button.setEnabled(not self._archiving and record is not None and record.archivable)
         set_style_property(self.detail, 'tone', 'danger' if self.read_error else None)
         if record is None:  # 详情只写选中的那一笔；没选中时不留别的记录的详情
             self.detail.setText(self.read_error or ('请在上面选择一笔记录查看详情。先在游戏内核对，再决定是否归档。'
@@ -445,8 +492,40 @@ class PendingRecordsDialog(QDialog):
                 QTimer.singleShot(0, show_queued_prompt)
         return isValid(self) and answer == QDialog.DialogCode.Accepted
 
+    def _run_archive_async(self, record):
+        """在后台线程执行含 fsync 与重试的归档操作；局部事件循环保持 Qt 界面响应且禁用重入。"""
+        signal_bus = _ArchiveSignal()
+        loop = QEventLoop()
+        outcome = [None, None]
+
+        def on_done(res, err):
+            outcome[0], outcome[1] = res, err
+            loop.quit()
+
+        signal_bus.done.connect(on_done, Qt.ConnectionType.QueuedConnection)
+        journal, lease_manager = self.journal, self.lease_manager
+
+        def worker():
+            res = err = None
+            try:
+                res = archive_pending_record(record, confirmed=True, journal=journal,
+                                             lease_manager=lease_manager)
+            except BaseException as exc:
+                err = exc
+            finally:
+                signal_bus.done.emit(res, err)
+
+        threading.Thread(target=worker, name='PendingArchive', daemon=True).start()
+        try:
+            loop.exec()
+        finally:
+            signal_bus.deleteLater()
+        return outcome[0], outcome[1]
+
     def archive_selected(self) -> bool:
         """归档所选那一笔，成功返回 True。取消、拒绝或失败返回 False，记录保持原样。"""
+        if self._archiving:
+            return False
         record = self.selected()
         if record is None or not record.archivable:
             return False
@@ -457,14 +536,25 @@ class PendingRecordsDialog(QDialog):
             self.status.setText('已取消，记录保持原样。')
             self.status.show()
             return False
-        result = None
-        try:
-            result = archive_pending_record(record, confirmed=True, journal=self.journal,
-                                            lease_manager=self.lease_manager)
-        except PendingArchiveError as error:
-            message = '未归档：' + str(error)
-        except OSError as error:  # 兜底：归档函数已把文件错误转为 PendingArchiveError，这里只防界面崩溃
-            message = f'未归档：出现文件错误（{type(error).__name__}），保护以原位记录和保护标记为准；请刷新后核对。'
+        self._archiving = True
+        self.archive_button.setEnabled(False)
+        self.refresh_button.setEnabled(False)
+        self.list.setEnabled(False)
+        self.status.setText('正在归档，请稍候…')
+        self.status.show()
+        result, error = self._run_archive_async(record)
+        if not isValid(self):
+            return result is not None
+        self._archiving = False
+        self.refresh_button.setEnabled(True)
+        self.list.setEnabled(True)
+        if error is not None:
+            if isinstance(error, PendingArchiveError):
+                message = '未归档：' + str(error)
+            elif isinstance(error, OSError):  # 兜底：归档函数已把文件错误转为 PendingArchiveError，这里只防界面崩溃
+                message = f'未归档：出现文件错误（{type(error).__name__}），保护以原位记录和保护标记为准；请刷新后核对。'
+            else:
+                raise error
         else:
             message = (f'已归档 {result.file_name}，原记录保存为 {ARCHIVE_DIR_NAME}/{result.archived_name}。'
                        '这不代表到账。')
@@ -801,7 +891,7 @@ class Overview(QTextEdit):
         self._show(self._result)
         bar.setValue(position)
 
-    def _head(self, result):
+    def _head(self, result, *, snapshot=None):
         """统一首行、展开和复制链接（#149）。没有首行的结果（只读查看等）不加。"""
         if not getattr(result, 'headline', ''):
             return []
@@ -810,22 +900,32 @@ class Overview(QTextEdit):
                  f'<a href="{COPY_LINK}">{"已复制" if self._copied else "复制诊断"}</a></p>']
         if result.first and not self._expanded:
             lines.insert(1, f'<p>首次原因：{escape(result.first)}</p>')
-        if result.pending and pending_count(self.pending_journal) == 0:
-            lines.insert(1, f'<p>{NO_RECORD_NOW}</p>')
+        if result.pending:
+            records, error = _status(self.pending_journal) if snapshot is None else snapshot
+            if not error and not records:
+                lines.insert(1, f'<p>{NO_RECORD_NOW}</p>')
         if self._expanded:
             lines.append('<p>' + escape(result.detail).replace('\n', '<br>') + '</p>')
         return lines
 
-    def _resume_preview_html(self) -> str:
+    def _resume_preview_html(self, *, snapshot=None) -> str:
         """结果页只读断点恢复预览（#376）：无断点文件时不显示，存在时只读展示且绝不自动开跑。"""
         from src.daily_flow.daily_resume import CheckpointStore, DEFAULT_CHECKPOINT_PATH
+        from src.daily_flow.journal import ActionJournal
         from src.daily_resume_dialog import format_resume_html, inspect_resume, journal_for
 
         store = self.resume_store or CheckpointStore(DEFAULT_CHECKPOINT_PATH)
         if not store.exists():
             return ''
         journal = self.pending_journal if self.pending_journal is not None else journal_for(store.path)
-        model = inspect_resume(store, journal=journal)
+        if snapshot is not None and (self.pending_journal is not None or journal.path == ActionJournal().path):
+            records, error = snapshot
+            if error:
+                model = inspect_resume(store, journal=None, live_pending_records=None)
+            else:
+                model = inspect_resume(store, journal=journal, live_pending_records=records)
+        else:
+            model = inspect_resume(store, journal=journal)
         html = format_resume_html(model)
         return '<hr>' + html if html else ''
 
@@ -833,9 +933,9 @@ class Overview(QTextEdit):
         return (f'<p><a href="{PENDING_LINK}">{PENDING_ENTRY}</a>　'
                 '<small>先在游戏内核对结果；归档只移走记录，不代表到账。</small></p>')
 
-    def _record_link(self, name):
+    def _record_link(self, name, *, snapshot=None):
         """首行所指那一笔记录的直达链接；已不在列表里时不给。"""
-        records, _ = _status(self.pending_journal)
+        records, _ = _status(self.pending_journal) if snapshot is None else snapshot
         for record in records:
             if record.file_name == name:
                 self._linked_records[name] = record
@@ -866,21 +966,25 @@ class Overview(QTextEdit):
 
     def _show(self, result):
         self._linked_records.clear()
+        if not (isinstance(result, ResultView) and result.page != '一键日常') and result.page == UNKNOWN:
+            self.setPlainText(result.report())
+            return
+        snapshot = _status(self.pending_journal)
+        records, error = snapshot
+        has_any_pending = bool(error) or bool(records)
         if isinstance(result, ResultView) and result.page != '一键日常':  # 独立活动（#149）
-            lines = [f'<h3>{escape(result.page)}</h3>', *self._head(result), *self._record_link(result.record)]
-            if pending_count(self.pending_journal) != 0:
+            lines = [f'<h3>{escape(result.page)}</h3>', *self._head(result, snapshot=snapshot),
+                     *self._record_link(result.record, snapshot=snapshot)]
+            if has_any_pending:
                 lines.append('<hr>' + self._pending_entry())
             self.setHtml(''.join(lines))
-            return
-        if result.page == UNKNOWN:
-            self.setPlainText(result.report())
             return
         if result.page == '一键日常':
             labels = {'completed': '已核验', 'skipped_no_work': '无可领奖励', 'skipped_pending': '已跳过',
                       'skipped_cooldown': '冷却中', 'partial': '部分完成', 'unconfirmed': '未确认',
                       'not_implemented': '缺少适配', 'not_authorized': '未启用', 'pending': '未执行',
                       'uncertain': '待核账', 'not_returned': '未返回', 'failed': '已停止'}
-            lines = ['<h3>一键日常</h3>', *self._head(result), escape(result.note), '<hr>']
+            lines = ['<h3>一键日常</h3>', *self._head(result, snapshot=snapshot), escape(result.note), '<hr>']
             hints = dict(getattr(result, 'hints', ()))
             waiting = {}  # 未开始且原因相同的项目合并成一行
             blocked = any(row.group == '记录' and row.value == 'uncertain' for row in result.items)
@@ -908,7 +1012,7 @@ class Overview(QTextEdit):
                              + (f'<br>{escape(hints[row.name])}' if row.name in hints else '') + '</p>')
             if not_started:
                 lines.append(f'<p><b>未开始（{len(not_started)} 项）</b><br>' + '、'.join(not_started) + '</p>')
-            resume_html = self._resume_preview_html()
+            resume_html = self._resume_preview_html(snapshot=snapshot)
             if resume_html:
                 lines.append(resume_html)
             if isinstance(result, ResultView):
@@ -916,7 +1020,6 @@ class Overview(QTextEdit):
             else:
                 names = [classify_block(row.evidence).file_name for row in result.items if row.group == '记录']
             if blocked or any(names):
-                records, error = _status(self.pending_journal)
                 if error:
                     lines.append(f'<p>{escape(error)}</p>')
                 for record in records:
@@ -925,8 +1028,7 @@ class Overview(QTextEdit):
                     self._linked_records[record.file_name] = record
                     lines.append(f'<p><a href="{PENDING_LINK}#{escape(record.file_name)}">'
                                  f'{escape(record.short_reason)}</a><br><small>影响：{escape(record.scope)}</small></p>')
-            has_pending = (any(row.value == 'uncertain' for row in result.items)
-                           or pending_count(self.pending_journal) != 0)
+            has_pending = (any(row.value == 'uncertain' for row in result.items) or has_any_pending)
             advice_html = self._footprint_advice_html(result, pending=blocked or has_pending)
             if advice_html:
                 lines.append(advice_html)
@@ -956,7 +1058,7 @@ class Overview(QTextEdit):
         if result.source == '地产专查':
             footer = '左右两栏用 / 分隔，? 表示缺少读数。已领取仅表示画面核验通过。'
         lines.append('</table><small>' + footer + '</small>')
-        advice_html = self._footprint_advice_html(result, pending=pending_count(self.pending_journal) != 0)
+        advice_html = self._footprint_advice_html(result, pending=has_any_pending)
         if advice_html:
             lines.append(advice_html)
         self.setHtml(''.join(lines))

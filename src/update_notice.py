@@ -1,10 +1,13 @@
 """沿用「关于」的后台检查，启动提示只带玩家去看更新内容。更新连不上时说明原因和怎么办。"""
+from inspect import Parameter, signature
 import logging
 import re
+import threading
 from types import SimpleNamespace
 
 
 log = logging.getLogger('ok')
+_OPENER_LOCK = threading.RLock()
 RELEASES = 'https://github.com/Xicheng-Z/ok-sp/releases/latest'
 CERTIFICATE_FAILED = '更新网站的证书没有通过验证'
 NOT_CONNECTED = '没有连上更新网站'
@@ -55,24 +58,25 @@ def _online(operation):
     """
     import urllib.request
 
-    previous = urllib.request._opener
-    try:
-        urllib.request.install_opener(None)
+    with _OPENER_LOCK:
+        previous = urllib.request._opener
         try:
+            urllib.request.install_opener(None)
+            try:
+                return operation()
+            except Exception as exc:
+                if _reason(exc) != CERTIFICATE_FAILED:
+                    raise
+                log.warning('%s，%s', CERTIFICATE_FAILED, exc)
+            urllib.request.install_opener(_bundled_roots())
             return operation()
         except Exception as exc:
-            if _reason(exc) != CERTIFICATE_FAILED:
+            reason = _reason(exc)
+            if reason is None:
                 raise
-            log.warning('%s，%s', CERTIFICATE_FAILED, exc)
-        urllib.request.install_opener(_bundled_roots())
-        return operation()
-    except Exception as exc:
-        reason = _reason(exc)
-        if reason is None:
-            raise
-        raise RuntimeError(reason) from exc
-    finally:
-        urllib.request.install_opener(previous)
+            raise RuntimeError(reason) from exc
+        finally:
+            urllib.request.install_opener(previous)
 
 
 def _check(about):
@@ -115,6 +119,52 @@ def _check(about):
         card.pyappify_module = api
 
 
+def _compatible_hooks(window, about, card):
+    """核对框架私有方法与信号签名，接口变更时安全跳过而非半途打补丁。"""
+    required_signals = ('check_started', '_versions_loaded', '_update_finished', 'new_version_available')
+    for name in required_signals:
+        sig = getattr(card, name, None)
+        if not (callable(getattr(sig, 'connect', None)) and callable(getattr(sig, 'disconnect', None))):
+            log.warning('更新提醒跳过安装：UpdateCard 缺少信号 %s', name)
+            return False
+    required_callables = (
+        (card, '_set_notes'),
+        (card, '_set_status'),
+        (card, '_run_in_background'),
+        (card, 'update_to_selected_version'),
+        (about, 'check_for_updates'),
+        (window, '_show_new_version_toast'),
+    )
+    for owner, name in required_callables:
+        if not callable(getattr(owner, name, None)):
+            log.warning('更新提醒跳过安装：缺少方法 %s.%s', type(owner).__name__, name)
+            return False
+    for name in ('_busy', 'pyappify_module', 'status_label', 'current_version', 'update_button'):
+        if not hasattr(card, name):
+            log.warning('更新提醒跳过安装：UpdateCard 缺少属性 %s', name)
+            return False
+    if not callable(getattr(card.pyappify_module, 'get_version_list', None)):
+        log.warning('更新提醒跳过安装：pyappify_module 缺少 get_version_list')
+        return False
+    if not callable(getattr(card.pyappify_module, 'is_package_install', None)):
+        log.warning('更新提醒跳过安装：pyappify_module 缺少 is_package_install')
+        return False
+    if not callable(getattr(getattr(card.update_button, 'clicked', None), 'disconnect', None)):
+        log.warning('更新提醒跳过安装：update_button.clicked 不支持 disconnect')
+        return False
+    try:
+        params = list(signature(card._run_in_background).parameters.values())
+    except (TypeError, ValueError):
+        log.warning('更新提醒跳过安装：无法核对 _run_in_background 签名')
+        return False
+    positional = [p for p in params if p.kind in (Parameter.POSITIONAL_ONLY, Parameter.POSITIONAL_OR_KEYWORD)]
+    has_varargs = any(p.kind is Parameter.VAR_POSITIONAL for p in params)
+    if not positional and not has_varargs:
+        log.warning('更新提醒跳过安装：_run_in_background 签名不兼容')
+        return False
+    return True
+
+
 def install(window):
     from PySide6.QtCore import QTimer, Qt
     from ok.ui.qt.kit import show_toast
@@ -123,6 +173,8 @@ def install(window):
     if about is None or about.update_card is None:  # 管家禁用更新时，OK 已记录原因
         return
     card = about.update_card
+    if not _compatible_hooks(window, about, card):
+        return
     checked = False
 
     def check_once():

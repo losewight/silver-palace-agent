@@ -2934,7 +2934,12 @@ class RecoveryOffscreenTests(Fixture):
     def watch(self):
         watch = self.overview().PendingWatch(None, self.journal, self.leases, interval_ms=3_600_000)
         self.addCleanup(watch.deleteLater)
-        self.app.processEvents()  # 启动时的第一次检查，这时还没有记录
+        deadline = time.monotonic() + 2.0
+        self.app.processEvents()
+        while watch._checking and time.monotonic() < deadline:
+            time.sleep(0.005)
+            self.app.processEvents()
+        self.app.processEvents()  # 启动时的第一次检查（后台线程完成后回主线程应用）
         return watch
 
     def new_estate_record(self):
@@ -3034,6 +3039,78 @@ class RecoveryOffscreenTests(Fixture):
             app.setWindowState(Qt.WindowState.WindowMinimized)  # Windows 把最小化的窗口移到屏幕外很远
             self.new_estate_record()
             assert_near(watch.check().geometry().center(), screen.center())
+
+    def test_overview_show_snapshots_pending_once_and_async_watch_and_archive(self):
+        import threading
+        from PySide6.QtCore import QTimer
+        from src.daily_flow.contracts import ModuleResult, ModuleStatus
+        from src.daily_flow.daily_resume import CheckpointStore, DailyCheckpoint, ResumeItem
+        from src.daily_flow.report import DailyReport
+        overview = self.overview()
+        self.write_scoped()
+        store = CheckpointStore(self.dir / 'daily-resume.json')
+        store.save(DailyCheckpoint(
+            run_id='r1', saved_at='2026-12-28T10:00:00+08:00', cycle_key='c1', account_digest='a1',
+            config_digest='d1', order=('mail',), items=(ResumeItem('mail', '邮件', 'not_started'),),
+        ))
+        report = DailyReport.create()
+        report.modules.append(ModuleResult('mail', ModuleStatus.COMPLETED, '邮件'))
+        view = overview.Overview()
+        self.addCleanup(view.deleteLater)
+        view.pending_journal = self.journal
+        view.resume_store = store
+        real_status = overview._status
+        calls = []
+        with patch.object(overview, '_status', side_effect=lambda j=None: (calls.append(j), real_status(j))[1]):
+            view.show_observation(report.finish('completed').to_observation())
+        self.assertEqual(len(calls), 1)
+        self.assertIn(overview.PENDING_ENTRY, view.toPlainText())
+        self.assertIn('断点恢复预览', view.toPlainText())
+
+        # PendingWatch.check_async runs disk scan off the main thread
+        threads = []
+        def spy_status(j=None):
+            threads.append(threading.current_thread())
+            return real_status(j)
+        with patch.object(overview, '_status', side_effect=spy_status):
+            watch = self.watch()
+        self.assertTrue(threads)
+        self.assertNotIn(threading.main_thread(), threads)
+        self.assertIsNotNone(watch.notice)
+
+        # PendingRecordsDialog.archive_selected runs archive_pending_record off main thread and prevents reentry
+        dialog = self.open_manager()
+        self.addCleanup(dialog.close)
+        dialog.list.setCurrentRow(0)
+        archive_threads = []
+        reentry = []
+        release = threading.Event()
+        entered = threading.Event()
+        real_archive = overview.archive_pending_record
+
+        def check_main_thread_reentry():
+            if not entered.is_set():
+                QTimer.singleShot(10, check_main_thread_reentry)
+                return
+            reentry.append((dialog.archive_button.isEnabled(), dialog.refresh_button.isEnabled(),
+                            dialog.list.isEnabled(), dialog.archive_selected()))
+            release.set()
+
+        def spy_archive(*args, **kwargs):
+            archive_threads.append(threading.current_thread())
+            entered.set()
+            release.wait(2.0)
+            return real_archive(*args, **kwargs)
+
+        seen = self.answer_next_box(ARCHIVE)
+        QTimer.singleShot(10, check_main_thread_reentry)
+        with patch.object(overview, 'archive_pending_record', side_effect=spy_archive):
+            self.assertTrue(dialog.archive_selected())
+        self.assertTrue(seen.get('box'))
+        self.assertEqual(len(archive_threads), 1)
+        self.assertIsNot(archive_threads[0], threading.main_thread())
+        self.assertEqual(reentry, [(False, False, False, False)])
+        self.assertFalse(dialog._archiving)
 
     def test_popups_keep_every_line_at_the_smallest_size_with_one_main_button(self):
         from PySide6.QtWidgets import QLabel, QPushButton
