@@ -1,10 +1,54 @@
 """旅馆特殊页与免费纪念品选择，识别补给商店、宝箱和退房提示。"""
+from contextlib import contextmanager
+from contextvars import ContextVar
 import re
 
 from src.daily_flow.modules.hotel_door import objective, whole
 from src.daily_flow.key_vision import button_key, f_prompt
 from src.daily_flow.ocr import read_region_words as _read
 from src.daily_flow.ocr import blank_hint
+
+_OCR_MEMO: ContextVar[tuple[object, dict] | None] = ContextVar('hotel_frame_ocr_memo', default=None)
+
+
+@contextmanager
+def frame_ocr_memo(frame):
+    """仅限当前单个 frame 对象存活期内的只读 OCR 缓存，绝不跨帧。"""
+    memo: dict = {}
+    token = _OCR_MEMO.set((frame, memo))
+    try:
+        yield memo
+    finally:
+        _OCR_MEMO.reset(token)
+
+
+def set_frame_ocr_memo(frame):
+    """替换当前执行上下文绑定帧的只读 OCR 缓存，丢弃上一帧引用。"""
+    memo: dict = {}
+    _OCR_MEMO.set((frame, memo))
+    return memo
+
+
+def clear_frame_ocr_memo():
+    _OCR_MEMO.set(None)
+
+
+def get_frame_ocr_memo(frame):
+    """返回绑定到同一 frame 对象（is）的缓存字典；帧不匹配时返回 None。"""
+    bound = _OCR_MEMO.get()
+    if bound is None or bound[0] is not frame:
+        return None
+    return bound[1]
+
+
+def _cached_read(frame, task, x, y, r, b):
+    memo = get_frame_ocr_memo(frame)
+    if memo is None:
+        return _read(frame, task, x, y, r, b)
+    key = ('region', x, y, r, b)
+    if key not in memo:
+        memo[key] = _read(frame, task, x, y, r, b)
+    return memo[key]
 
 MODAL_TITLE = (466, 262, 626, 326)
 _MODAL_WORDS = re.compile('[\u4e00-\u9fff]{2}')  # 选牌时这里是第一张牌的图案，「火欧珀」的三角形会被认成 A
@@ -36,16 +80,16 @@ def stop_reason(frame, task) -> str | None:
     if not callable(getattr(task, 'ocr', None)):
         return None
 
-    modal = _read(frame, task, *MODAL_TITLE)
+    modal = _cached_read(frame, task, *MODAL_TITLE)
     modal_text = ''.join(modal)
     if reason := MODALS.get(modal_text):
         return reason
-    if ''.join(_read(frame, task, *BATTLE_TITLE)) == '战斗失败':
+    if ''.join(_cached_read(frame, task, *BATTLE_TITLE)) == '战斗失败':
         return '旅馆战斗失败，未终止结算或重新挑战'
-    if ''.join(_read(frame, task, *SUMMARY_TITLE)) == '住宿中止':
+    if ''.join(_cached_read(frame, task, *SUMMARY_TITLE)) == '住宿中止':
         return ABORTED
-    title = _read(frame, task, *ROOM_TITLE)
-    if ''.join(title) in ('商店', '补给商店') and ''.join(_read(frame, task, *SHOP_BUY)) in ('购买','F购买'):
+    title = _cached_read(frame, task, *ROOM_TITLE)
+    if ''.join(title) in ('商店', '补给商店') and ''.join(_cached_read(frame, task, *SHOP_BUY)) in ('购买','F购买'):
         if modal:
             return '商店有弹窗，未购买或退出'
         return SHOP_PAGE
@@ -157,11 +201,11 @@ def catalyst_reforge_action(frame, task):
     """识别「催化剂重塑」确认页，核实免费空费用栏与金色 F 确认按钮后按 F。"""
     if getattr(frame, 'shape', ())[:2] != (1080, 1920):
         return None
-    if ''.join(_read(frame, task, *ROOM_TITLE)) != '催化剂重塑':
+    if ''.join(_cached_read(frame, task, *ROOM_TITLE)) != '催化剂重塑':
         return None
-    if ''.join(_read(frame, task, 1345, 29, 1479, 87)) != '查看催化剂':
+    if ''.join(_cached_read(frame, task, 1345, 29, 1479, 87)) != '查看催化剂':
         return None
-    if _read(frame, task, *CHOICE_COST):
+    if _cached_read(frame, task, *CHOICE_COST):
         return None
     return CATALYST_REFORGE if gold_confirm(frame, task) else None
 
@@ -177,23 +221,23 @@ def blank_overlay_action(frame, task):
     """通用空白点击关闭展示页（升级/进化 Bonus、事件奖励、连弹道具提示等）。"""
     if getattr(frame, 'shape', ())[:2] != (1080, 1920):
         return None
-    if any(_read(frame, task, *box) for box in (CHOICE_COST, CHOICE_LABEL)):
+    if any(_cached_read(frame, task, *box) for box in (CHOICE_COST, CHOICE_LABEL)):
         return None
-    if ''.join(_read(frame, task, *SUMMARY_TITLE)) in ('退房离店', '住宿中止', '战斗失败'):
+    if ''.join(_cached_read(frame, task, *SUMMARY_TITLE)) in ('退房离店', '住宿中止', '战斗失败'):
         return None
-    bottom = ''.join(_read(frame, task, 560, 840, 1360, 1060))
+    bottom = ''.join(_cached_read(frame, task, 560, 840, 1360, 1060))
     if any(word in bottom for word in ('购买', '确认', '消耗', '领取', '放弃', '退出', '挑战', '兑换')):
         return None
     if not _dismiss_hint(bottom):
         return None
-    banner = ''.join(_read(frame, task, 820, 255, 1100, 335)).lower()
+    banner = ''.join(_cached_read(frame, task, 820, 255, 1100, 335)).lower()
     if 'bonus' in banner:
         # 催化剂升级/进化页是全屏半透明暗底，背景可能透出上一页的标题残影；
         # 已确认无费用、无确认按钮、非结算页且底部明确写出「点击空白处关闭」时直接放行。
         return BONUS_CONTINUE
-    if ''.join(_read(frame, task, *ROOM_TITLE)) in ('纪念品选择', '礼宾卡选择', '催化剂选择', '商店', '补给商店'):
+    if ''.join(_cached_read(frame, task, *ROOM_TITLE)) in ('纪念品选择', '礼宾卡选择', '催化剂选择', '商店', '补给商店'):
         return None
-    modal = ''.join(_read(frame, task, *MODAL_TITLE))
+    modal = ''.join(_cached_read(frame, task, *MODAL_TITLE))
     if modal and any(word in modal for word in ('购买', '确认', '消耗', '提示', '退出', '放弃', '挑战', '兑换')):
         return None
     return BLANK_CONTINUE
@@ -249,21 +293,21 @@ def event_continue(frame, task, *, hud_visible=False):
     """仅由电话事件免费选牌确认后的短窗口调用，点击下方空白一次。"""
     if getattr(frame, 'shape', ())[:2] != (1080,1920):
         return None
-    if any(_read(frame,task,*box) for box in (MODAL_TITLE, CHOICE_COST, CHOICE_LABEL)):
+    if any(_cached_read(frame,task,*box) for box in (MODAL_TITLE, CHOICE_COST, CHOICE_LABEL)):
         return None
-    if ''.join(_read(frame,task,*ROOM_TITLE)) in ('纪念品选择','礼宾卡选择','催化剂选择','商店','补给商店'):
+    if ''.join(_cached_read(frame,task,*ROOM_TITLE)) in ('纪念品选择','礼宾卡选择','催化剂选择','商店','补给商店'):
         return None
-    if ''.join(_read(frame,task,*SUMMARY_TITLE)) in ('退房离店','住宿中止','战斗失败'):
+    if ''.join(_cached_read(frame,task,*SUMMARY_TITLE)) in ('退房离店','住宿中止','战斗失败'):
         return None
-    bottom = ''.join(_read(frame,task,560,840,1360,1060))
+    bottom = ''.join(_cached_read(frame,task,560,840,1360,1060))
     if any(word in bottom for word in ('购买','确认','消耗','领取','放弃','退出','挑战','兑换')):
         return None
     if _dismiss_hint(bottom):
         return EVENT_CONTINUE
     # 部分展示不写继续提示。只在 HUD 隐去、中央有内容且落点为空时补点。
-    if hud_visible or _read(frame,task,72,287,365,328):
+    if hud_visible or _cached_read(frame,task,72,287,365,328):
         return None
-    title = ''.join(_read(frame,task,825,199,1100,275))
+    title = ''.join(_cached_read(frame,task,825,199,1100,275))
     if title not in ('已获得','获得增益','获得礼宾卡','获得催化剂','获得纪念品','获得效果'):
         return None
     # 留出鼠标悬停时的光标位置，落点左右不能有文字或按钮。

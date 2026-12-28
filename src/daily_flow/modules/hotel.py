@@ -51,6 +51,8 @@ REGISTER_STUCK_FRAMES = 2
 REGISTER_FALLBACK_POINT = (1558, 988)
 PAGE_SECONDS = 1.5  # 去旅馆的路上停在别的页面这么久，就按 Esc 退一层；刚切页时字还没出来，不能马上退
 MAX_PAGES = 8  # 最多退几层
+MAX_POPUP_CLICKS = 12  # 同一弹窗连续点击上限，避免绕过 30 秒超时
+MAX_DIALOGUE_CLICKS = 40  # 同一对白连续推进上限，避免绕过 30 秒超时
 MARK_SECONDS = 2.  # 进门后房号先出来，录像里过了 0.75 秒才显示门标和餐桌上的字；多留些余量，最多等这么久
 HAND_NOTE = ('请手动走进下一扇门', '进门后松手就接着打（最多等 3 分钟）')
 GO_ON_NOTE = '自动接着打了，键盘鼠标先别动'
@@ -141,6 +143,13 @@ class BossObjective:
 
 
 def run_hotel(task, native, lease, journal, receipt=None):
+    try:
+        return _run_hotel(task, native, lease, journal, receipt)
+    finally:
+        hotel_special.clear_frame_ocr_memo()
+
+
+def _run_hotel(task, native, lease, journal, receipt=None):
     gate = FrameGate()
     features = task.executor.feature_set
     boss = BossObjective(task)
@@ -163,6 +172,7 @@ def run_hotel(task, native, lease, journal, receipt=None):
     def sample(check=guard):
         check()
         frame = keep(gate.accept(task.next_frame(), task.executor, client_size=native.size))
+        hotel_special.set_frame_ocr_memo(frame)
         if (task.executor.method.hwnd_window is not native.hwnd_window
                 or native.hwnd_window.hwnd != native.target):
             raise RuntimeError('旅馆任务窗口发生变化')
@@ -198,6 +208,7 @@ def run_hotel(task, native, lease, journal, receipt=None):
     door_wait = DoorWait(run)
     retries = {}
     last_sent = {}
+    repeat_counts = {}
     register_stuck_frames = 0
     register_fallback_blocked = False
     missing_mode = False
@@ -506,6 +517,10 @@ def run_hotel(task, native, lease, journal, receipt=None):
     def sent(label):
         run.sent.add(label)
         last_sent[label] = monotonic()
+        if label in POPUPS or label.startswith('事件对白·推进'):
+            repeat_counts[label] = repeat_counts.get(label, 0) + 1
+        else:
+            repeat_counts.clear()
         task.info_set('旅馆操作', label)
 
     def win(room):
@@ -922,6 +937,7 @@ def run_hotel(task, native, lease, journal, receipt=None):
             if not run.sent:
                 retries.clear()
                 last_sent.clear()
+            repeat_counts.clear()
             changed = monotonic()
             if raw:
                 at_level(hotel_door.room_level(frame, task))
@@ -1215,10 +1231,14 @@ def run_hotel(task, native, lease, journal, receipt=None):
             # 页面也会一层套一层，退几层另有上限。
             track_once = False
             repeated = False
+            if label.startswith('事件对白·推进') and repeat_counts.get(label, 0) >= MAX_DIALOGUE_CLICKS:
+                return stop(f'连续点击「{label}」{MAX_DIALOGUE_CLICKS} 次仍未结束对白，已停止输入。')
         elif label in POPUPS:
             # 连续弹出一堆升级/进化/重塑/奖励提示时允许重复确认或点空白关闭，仅保留 0.8s 冷却避免连点穿层。
             track_once = False
             repeated = False
+            if repeat_counts.get(label, 0) >= MAX_POPUP_CLICKS:
+                return stop(f'连续点击「{label}」{MAX_POPUP_CLICKS} 次仍未进入下一步，已停止输入。')
             if monotonic() - last_sent.get(label, 0.) < .8:
                 previous = None
                 task.sleep(.12)
@@ -1615,6 +1635,10 @@ def run_hotel(task, native, lease, journal, receipt=None):
                             retries.pop(old_label, None)
                             last_sent.pop(old_label, None)
                     entry_stage = label_stage
+        if label in POPUPS or label.startswith('事件对白·推进'):
+            repeat_counts[label] = repeat_counts.get(label, 0) + 1
+        else:
+            repeat_counts.clear()
         task.info_set('旅馆操作', label)
         if not move:
             last_sent[label] = monotonic()

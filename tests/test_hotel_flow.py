@@ -1885,3 +1885,17 @@ class HotelFlowTests(unittest.TestCase):
             msg, actions = self.simulate([scene('door',(2,12),'I'), scene('battle'), scene('reforge'), scene('paid')])
         self.assertEqual(actions, ['w','combat','f'])
         self.assertIn('非免费', msg)
+
+    def test_stuck_popup_stops_at_max_popup_clicks(self):
+        special = hotel.hotel_special
+        with patch.object(special, 'blank_overlay_action', return_value=special.BLANK_CONTINUE):
+            msg, actions = self.simulate([scene('gained')] * 120)
+        self.assertEqual(actions.count('hotel_' + special.BLANK_CONTINUE[0]), hotel.MAX_POPUP_CLICKS)
+        self.assertIn(f'连续点击「{special.BLANK_CONTINUE[0]}」{hotel.MAX_POPUP_CLICKS} 次', msg)
+
+    def test_stuck_dialogue_stops_at_max_dialogue_clicks(self):
+        talk = ('事件对白·推进(某位侦探)', (960, 1004))
+        with patch.object(hotel.hotel_special, 'phone_dialogue', return_value=talk):
+            msg, actions = self.simulate([scene('talk')] * 200)
+        self.assertEqual(actions.count('hotel_' + talk[0]), hotel.MAX_DIALOGUE_CLICKS)
+        self.assertIn(f'连续点击「{talk[0]}」{hotel.MAX_DIALOGUE_CLICKS} 次', msg)

@@ -32,6 +32,11 @@ class Item:
 
 def _words(frame, task, box, zoom=1):
     """(文字, 中心 x, 中心 y)。zoom 为放大倍数，小字才需要。"""
+    from src.daily_flow.modules import hotel_special
+    memo = hotel_special.get_frame_ocr_memo(frame)
+    key = ('shop_words', box, zoom)
+    if memo is not None and key in memo:
+        return memo[key]
     import cv2
     x, y, r, b = box
     crop = frame[y:b, x:r, :3]
@@ -42,6 +47,8 @@ def _words(frame, task, box, zoom=1):
         text = ''.join(normalize('NFKC', w.name).split())
         if text:
             out.append((text, x+(w.x+w.width/2)/zoom, y+(w.y+w.height/2)/zoom))
+    if memo is not None:
+        memo[key] = out
     return out
 
 
@@ -126,14 +133,18 @@ def visit(task, look, click, note, *, kinds=KINDS, sleep=None, clock=monotonic):
 
     look() 给一张新画面；click(名称, 坐标或按键, 核对) 动手前会再看一张新画面，核对(画面) 为假就不点并返回 False。
     货架显示已售罄才算买到。购买点下去以后只等结果，不再点第二次；等不到就不再买东西。"""
-    from src.daily_flow.modules.hotel_special import blank_overlay_action, catalyst_reforge_action
+    from src.daily_flow.modules.hotel_special import blank_overlay_action, catalyst_reforge_action, frame_ocr_memo
     sleep = sleep or task.sleep
     until = clock()+VISIT_SECONDS
+
+    def eval_frame(check, frame):
+        with frame_ocr_memo(frame):
+            return check(frame)
 
     def wait(check, seconds):
         end = min(until, clock()+seconds)
         while True:
-            found = check(look())
+            found = eval_frame(check, look())
             if found or clock() >= end:
                 return found
             sleep(.1)
@@ -147,25 +158,39 @@ def visit(task, look, click, note, *, kinds=KINDS, sleep=None, clock=monotonic):
                 return found
         return None
 
+    def wait_gone(still, seconds, limit):
+        """点击关闭或确认弹窗后按新帧确认已消失，避免多余固定等待。"""
+        end_wait = min(limit, clock()+seconds)
+        while clock() < end_wait:
+            sleep(.1)
+            now = look()
+            if not eval_frame(still, now):
+                return now
+        return None
+
     def settle(name):
         """买完先弹获得页，催化剂还可能接着弹升级和重塑。都按掉，等货架上这件盖上「已售罄」。"""
-        end, back = min(until, clock()+30.), None
+        end, back, pending = min(until, clock()+30.), None, None
         while clock() < end:
-            frame = look()
-            if is_open(frame, task):
-                back = clock() if back is None else back
-                if any(i.name == name and i.sold for i in shelves(frame, task)):
-                    return True
-                if clock()-back > 4.:
-                    break
-            elif blank_overlay_action(frame, task):
-                back = None
-                click('关闭', CLOSE_POINT, lambda now: bool(blank_overlay_action(now, task)))
-                sleep(.5)
-            elif catalyst_reforge_action(frame, task):
-                back = None
-                click('确认催化剂重塑', 'f', lambda now: bool(catalyst_reforge_action(now, task)))
-                sleep(1.)
+            frame = pending if pending is not None else look()
+            pending = None
+            with frame_ocr_memo(frame):
+                if is_open(frame, task):
+                    back = clock() if back is None else back
+                    if any(i.name == name and i.sold for i in shelves(frame, task)):
+                        return True
+                    if clock()-back > 4.:
+                        break
+                elif blank_overlay_action(frame, task):
+                    back = None
+                    click('关闭', CLOSE_POINT, lambda now: bool(blank_overlay_action(now, task)))
+                    pending = wait_gone(lambda now: bool(blank_overlay_action(now, task)), .5, end)
+                    continue
+                elif catalyst_reforge_action(frame, task):
+                    back = None
+                    click('确认催化剂重塑', 'f', lambda now: bool(catalyst_reforge_action(now, task)))
+                    pending = wait_gone(lambda now: bool(catalyst_reforge_action(now, task)), 1., end)
+                    continue
             sleep(.1)
         return False
 
@@ -189,7 +214,7 @@ def visit(task, look, click, note, *, kinds=KINDS, sleep=None, clock=monotonic):
             return bought, '剩下的买不起或不需要'
         tried.add(choice.name)
         shown = lambda frame: is_open(frame, task) and selected(frame, task, choice)
-        if not shown(look()) and not press('商品', choice.at, lambda frame: is_open(frame, task), shown, 1.5):
+        if not eval_frame(shown, look()) and not press('商品', choice.at, lambda frame: is_open(frame, task), shown, 1.5):
             continue   # 右侧没有换成这件，或显示买不起
 
         def paid(frame):

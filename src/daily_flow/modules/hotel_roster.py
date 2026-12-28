@@ -30,7 +30,7 @@ from src.daily_flow.char_recog import (
     TeamState,
     select_lineup,
 )
-from src.daily_flow.modules import hotel_lineup
+from src.daily_flow.modules import hotel_lineup, hotel_special
 from src.daily_flow.ocr import read_region_words as _read
 from src.resolution import normalize_frame
 
@@ -131,8 +131,15 @@ def parse_style_pref(raw: str | Iterable[str] | None) -> tuple[str, ...]:
     return tuple(str(p).strip() for p in raw if str(p).strip() and str(p).strip() != '自动')
 
 
-def _text(frame: np.ndarray, task, box: tuple[int, int, int, int]) -> str:
-    return ''.join(_read(frame, task, *box))
+def _text(frame: np.ndarray, task, box: tuple[int, int, int, int], *, memo_frame=None) -> str:
+    target = frame if memo_frame is None else memo_frame
+    memo = hotel_special.get_frame_ocr_memo(target)
+    if memo is None:
+        return ''.join(_read(frame, task, *box))
+    key = ('region', *box)
+    if key not in memo:
+        memo[key] = _read(frame, task, *box)
+    return ''.join(memo[key])
 
 
 def _norm_frame(frame) -> np.ndarray | None:
@@ -140,7 +147,7 @@ def _norm_frame(frame) -> np.ndarray | None:
     if len(shape) != 3 or shape[2] < 3 or not hasattr(frame, '__array_interface__'):
         return None
     if shape[:2] == (1080, 1920):
-        return frame[:, :, :3]
+        return frame if shape[2] == 3 else frame[:, :, :3]
     try:
         return normalize_frame(frame)[:, :, :3]
     except Exception:
@@ -152,13 +159,14 @@ def is_roster_page(frame, task) -> bool:
     img = _norm_frame(frame)
     if img is None or task is None or not callable(getattr(task, 'ocr', None)):
         return False
-    header = _text(img, task, ROSTER_HEADER_BOX)
+    memo_frame = frame if getattr(frame, 'shape', ())[:2] == (1080, 1920) else img
+    header = _text(img, task, ROSTER_HEADER_BOX, memo_frame=memo_frame)
     if '选择角色' not in header:
         return False
-    lead_label = _text(img, task, LEAD_LABEL_BOX)
+    lead_label = _text(img, task, LEAD_LABEL_BOX, memo_frame=memo_frame)
     if '主控' in lead_label:
         return True
-    hint = _text(img, task, BOTTOM_HINT_BOX)
+    hint = _text(img, task, BOTTOM_HINT_BOX, memo_frame=memo_frame)
     return '主控角色' in hint or '协战角色' in hint
 
 

@@ -166,5 +166,57 @@ class ShopTests(unittest.TestCase):
         self.assertEqual(self.visit(counter, kinds=('礼宾卡', '纪念品'))[0], ['玻璃人偶'])
 
 
+class ShopMemoAndSettleTests(unittest.TestCase):
+    def test_words_memo_is_strictly_same_frame(self):
+        import numpy as np
+        from src.daily_flow.modules import hotel_special
+
+        frame1 = np.full((1080, 1920, 3), 200, dtype=np.uint8)
+        frame2 = np.full((1080, 1920, 3), 200, dtype=np.uint8)
+        calls = []
+
+        class MockTask:
+            def ocr(self, frame=None, **kw):
+                calls.append(getattr(frame, 'shape', None))
+                return []
+
+        task = MockTask()
+        with hotel_special.frame_ocr_memo(frame1):
+            shop.is_open(frame1, task)
+            shop.is_open(frame1, task)
+            shop.panel(frame1, task)
+            same = len(calls)
+            shop.is_open(frame2, task)
+            other = len(calls) - same
+        self.assertEqual(same, 4)
+        self.assertEqual(other, 1)
+
+    def test_settle_exits_overlay_wait_early_when_overlay_vanishes(self):
+        counter = Counter(320, after=('reforge',))
+        slept = []
+        real_tick = counter.tick
+
+        def track_sleep(seconds):
+            slept.append(seconds)
+            real_tick(seconds)
+
+        task = NS(config={hotel_policy.MODE: '输出优先'}, _hotel_team=None)
+        with (patch.object(shop, '_words', side_effect=lambda f, t, b, zoom=1: [
+                  (w, u, v) for w, u, v in f.words() if b[0] <= u < b[2] and b[1] <= v < b[3]]),
+              patch.object(shop, 'is_open', side_effect=lambda f, t: f.page == 'shop'),
+              patch.object(shop, '_lit', side_effect=lambda f: f.goods[f.shown][2] <= f.coins),
+              patch('src.daily_flow.modules.hotel_special.blank_overlay_action',
+                    side_effect=lambda f, t: f.page in ('gained', 'bonus')),
+              patch('src.daily_flow.modules.hotel_special.catalyst_reforge_action',
+                    side_effect=lambda f, t: f.page == 'reforge')):
+            bought, _, _ = (
+                *shop.visit(task, lambda: (real_tick(.3), counter)[1], counter.click, lambda _: None,
+                            sleep=track_sleep, clock=lambda: counter.now),
+                None,
+            )
+        self.assertEqual(bought, ['猛火油', '弱点识破'])
+        self.assertTrue(all(s <= .11 for s in slept), slept)
+
+
 if __name__ == '__main__':
     unittest.main()

@@ -309,3 +309,40 @@ class FreeSouvenirTests(TestCase):
             self.assertIsNone(special.abort_summary_exit(self.frame, self.task))
         with patch.dict(self.labels, {(1050, 952, 1220, 1026): ('确认',)}):
             self.assertIsNone(special.abort_summary_exit(self.frame, self.task))
+
+    def test_frame_ocr_memo_reuses_same_frame_and_isolates_distinct_frames(self):
+        calls = []
+
+        def fake_read(_f, _t, *r):
+            calls.append(r)
+            return ('点击空白处关闭',) if r == (560, 840, 1360, 1060) else ()
+
+        frame1 = np.zeros((1080, 1920, 3), dtype=np.uint8)
+        frame2 = np.zeros((1080, 1920, 3), dtype=np.uint8)
+        with patch.object(special, '_read', side_effect=fake_read):
+            special.stop_reason(frame1, self.task)
+            special.catalyst_reforge_action(frame1, self.task)
+            special.blank_overlay_action(frame1, self.task)
+            special.event_continue(frame1, self.task)
+            without_memo = len(calls)
+
+            calls.clear()
+            with special.frame_ocr_memo(frame1):
+                special.stop_reason(frame1, self.task)
+                special.catalyst_reforge_action(frame1, self.task)
+                special.blank_overlay_action(frame1, self.task)
+                special.event_continue(frame1, self.task)
+                with_memo = len(calls)
+                calls.clear()
+                special.stop_reason(frame2, self.task)
+                other_frame = len(calls)
+
+            # 退出上下文后立即解除绑定，不再命中旧缓存。
+            calls.clear()
+            special.stop_reason(frame1, self.task)
+            after_exit = len(calls)
+
+        self.assertEqual(without_memo, 18)
+        self.assertEqual(with_memo, 8)
+        self.assertEqual(other_frame, 4)
+        self.assertEqual(after_exit, 4)
