@@ -221,13 +221,13 @@ def run_pc(module, current, task, gateway, counts, stable, send, check, *, keep_
     def goto(view, key, pages):
         # 履迹/成就进场动画期间的 Esc 可能被吞掉：仅在确认仍停留在原页、无待核验且未中断时最多补按 1 次。
         if key == ESC and view.page in ('reward_reputation', 'reward_achievement'):
-            return goto_tab(view, key, pages)
+            return goto_tab(view, key, pages, retry_frames=6, allow_unknown_flicker=True)
         send(view, key)
         return stable(lambda v: v.page in pages, budget=52)
 
-    def goto_tab(view, key, pages):
-        # 纪事无弹窗领奖后立刻切页签可能被动画吞掉点击：仅在连续 16 帧确认仍停留在原页
-        # （未出现目标页或未知页）、无待核验且未失焦接管时最多补点 1 次；其他情况沿用 52 帧等待。
+    def goto_tab(view, key, pages, *, retry_frames=16, allow_unknown_flicker=False):
+        # 纪事无弹窗领奖后立刻切页签可能被动画吞掉点击：默认连续 16 帧确认仍停留在原页；
+        # 履迹/成就退出 Esc 传 retry_frames=6（约 1.8~2.0s）并容忍偶发单帧 reward_unknown 抖动（仅重置连帧计数）。
         send(view, key)
         for attempt in range(2):
             same, other, retry = 0, False, False
@@ -239,12 +239,14 @@ def run_pc(module, current, task, gateway, counts, stable, send, check, *, keep_
                     return True
                 if v.page == view.page and v.target(key) is not None:
                     same += 1
-                    if (attempt == 0 and not other and same >= 16
+                    if (attempt == 0 and not other and same >= retry_frames
                             and not gateway.journal.has_pending()
                             and INTERRUPTIONS.blocked is None
                             and INTERRUPTIONS.hard_stop is None):
                         retry = True
                         return True
+                elif allow_unknown_flicker and v.page == 'reward_unknown':
+                    same = 0
                 else:
                     other, retry = True, False
                 return False

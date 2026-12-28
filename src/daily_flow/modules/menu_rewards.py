@@ -105,24 +105,32 @@ def read_reputation(frame, task, hit):
     level = _level(frame[177:249, 103:206], task)
     selected = _level(frame[552:655, 1734:1864], task)
     words = _words(frame[960:1020, 1380:1700], task)
-    if not level or not selected or len(words) != 1:
+    if not level or len(words) != 1:
         return Snapshot()
     word = words[0]
     if not (.38 <= word.x <= .62 and .2 <= word.y <= .8):
         return Snapshot()
     label = word.text
     targets = []
-    if label == '未达到该等级' and selected > level:
-        return page(REPUTATION, payload=('locked', level, selected))
-    if selected > level:
-        return Snapshot()
-    if label == '已领取' and button_state(frame, 1540, 990) == 'grey':
+    if label == '前往突破任务' and button_state(frame, 1540, 990) == 'grey' and selected in (None, level):
+        # 突破等级（如声望 40 级）：右侧选中槽显示突破徽章而非数字，绝不点击突破任务；
+        # 按已处理态继续向下核对未勾选的更低等级。
+        selected = level
         state = 'done'
-    elif label in ('领取', '一键领取') and button_state(frame, 1540, 990) == 'ready':
-        state = 'ready'
-        targets.append(Target('rep_claim', (1540, 990)))
     else:
-        return Snapshot()
+        if not selected:
+            return Snapshot()
+        if label == '未达到该等级' and selected > level:
+            return page(REPUTATION, payload=('locked', level, selected))
+        if selected > level:
+            return Snapshot()
+        if label == '已领取' and button_state(frame, 1540, 990) == 'grey':
+            state = 'done'
+        elif label in ('领取', '一键领取') and button_state(frame, 1540, 990) == 'ready':
+            state = 'ready'
+            targets.append(Target('rep_claim', (1540, 990)))
+        else:
+            return Snapshot()
 
     # 较低的等级从选中行下方开始。只选最近的一行，切换后按新画面重新读。
     next_level = None

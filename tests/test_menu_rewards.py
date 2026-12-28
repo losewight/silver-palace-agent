@@ -117,6 +117,34 @@ class MenuRun(unittest.TestCase):
         self.assertTrue(rep.returned_menu)
         self.assertEqual(rep.status, ModuleStatus.SKIPPED_NO_WORK)
 
+    def test_swallowed_esc_on_reputation_survives_single_unknown_flicker(self):
+        # 实机 2026-12-28：补按等待中出现 1 帧 reward_unknown 抖动后回到履迹页，重置连帧计数后仍须补按 1 次。
+        done = level()
+        frames = iter([done, done, Snapshot(), done, done, done, done, done, done, done, done])
+        self.sent = []
+        journal = self.root.for_module('reputation')
+        task = SimpleNamespace(info_set=lambda *_: None, sleep=lambda _: None)
+        current = WORLD
+
+        def read():
+            if self.sent == [ESC, 'rep_entry', ESC]:
+                return next(frames, done)
+            return current
+
+        def send(key, targets):
+            nonlocal current
+            self.sent.append(key)
+            current = {ESC: FIRST if current is WORLD else WORLD, 'rep_entry': done}[key]
+            if self.sent == [ESC, 'rep_entry', ESC, ESC]:
+                current = FIRST
+
+        with WindowLeaseManager().acquire() as lease:
+            rep = ReputationModule(Profile(execution_scope=PC)).execute(
+                task, lease, ActionGateway(task, journal), SimpleNamespace(send=send), read, keep_menu=True)
+        self.assertEqual(self.sent, [ESC, 'rep_entry', ESC, ESC])
+        self.assertTrue(rep.returned_menu)
+        self.assertEqual(rep.status, ModuleStatus.SKIPPED_NO_WORK)
+
     def test_one_and_three_levels_and_limit(self):
         for count in (1, 3, 11):
             with self.subTest(count=count):
@@ -346,6 +374,21 @@ class MenuVision(unittest.TestCase):
         # 实机 2026-12-28：非 1080p 缩放会让「当前声望等级」模板落到 0.78，精准 OCR 可在标题已确认时补位。
         self.words[50, 171] = [box('当前声望等级', 85, 25)]
         self.assertEqual(self.read().payload, ('ready', 38, 38, None))
+
+    def test_reputation_breakthrough_page_skips_without_clicking_breakthrough(self):
+        # 实机 2026-12-28：声望 40 级突破界面右侧选中槽为徽章（selected=None），右下角为灰底「前往突破任务」。
+        self.marks.update(rep_title=True, rep_current=True)
+        self.words[72, 103] = [box('40', 50, 30)]
+        self.words[103, 130] = []
+        self.words[60, 320] = [box('前往突破任务', 160, 30)]
+        self.frame[960:1020, 1380:1700] = 40
+        view = self.read()
+        self.assertEqual(view.page, REPUTATION)
+        self.assertEqual(view.payload, ('done', 40, 40, None))
+        self.assertIsNone(view.target('rep_claim'))
+        # 亮底未知态仍拒识
+        self.frame[960:1020, 1380:1700] = 230
+        self.assertEqual(self.read(), Snapshot())
 
     def test_no_dim_paid_or_ambiguous_reputation_target(self):
         for labels in (('已领取',), ('未达到该等级',), ('领取', '50'), ('领取', '商城'), ('破幕领取',), ('领取', '领取')):
