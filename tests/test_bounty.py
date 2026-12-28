@@ -844,6 +844,29 @@ class ExitPolicyTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, '完成后退出'):
                 run.guard()
 
+    def test_act_accumulates_reading_retries_across_inner_waits(self):
+        window = NS(hwnd=5)
+        native = NS(check=Mock(), _check_binding=Mock(), size=(1920, 1080), hwnd_window=window, target=5)
+        now = [0.]
+        task = NS(executor=NS(method=NS(hwnd_window=window)), info_set=Mock(),
+                  sleep=lambda s: now.__setitem__(0, now[0] + s), next_frame=Mock())
+        with (patch.object(bounty, 'check_key_runtime'),
+              patch.object(bounty, 'monotonic', side_effect=lambda: now[0])):
+            run = bounty.BountyRun(task, native, NS(assert_valid=Mock()), NS(), None)
+            state = {'calls': 0}
+
+            def frame():
+                state['calls'] += 1
+                # 跨多次 inner wait() 间歇触发失焦，累计到 4 次必须抛出 RetryExhausted。
+                if state['calls'] in (1, 3, 5, 7):
+                    raise WindowTemporarilyBlocked('所选窗口不在前台，已停止输入。')
+                return object()
+
+            run.frame = frame
+            with self.assertRaisesRegex(RetryExhausted, '已复核 3 次：所选窗口不在前台'):
+                run.act(lambda: None, lambda _f: True, lambda _f: False, '超时', seconds=12.)
+            self.assertEqual(run.reading.count, 3)
+
 
 if __name__ == '__main__':
     unittest.main()

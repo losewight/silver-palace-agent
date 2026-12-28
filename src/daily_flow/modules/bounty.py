@@ -110,10 +110,11 @@ class BountyRun:
         self.acting.clear()
         return True
 
-    def wait(self, check, seconds, missing=None):
+    def wait(self, check, seconds, missing=None, *, _clear=True):
         """连续两帧结果相同才算数，读得再慢也至少看两帧。超时返回 None；给了 missing 就抛出。
         中途等窗口恢复的次数合起来算，窗口反复失焦也不会一直等下去。"""
-        self.reading.clear()
+        if _clear:
+            self.reading.clear()
         end, previous, seen = monotonic() + seconds, None, 0
         while seen < 2 or monotonic() < end:
             waits = self.reading.count
@@ -132,13 +133,14 @@ class BountyRun:
     def act(self, action, still, check, missing, *, seconds=12.):
         """做一次动作并等结果 check。刚切页时游戏会吞掉点击：过一会儿原来的画面 still 还在就再做一次，
         已经不在就只等，免得点到下一页上。"""
+        self.reading.clear()
         self.send(action)
         end, again = monotonic() + seconds, 3
         while monotonic() < end:
-            value = self.wait(check, RETRY)
+            value = self.wait(check, RETRY, _clear=False)
             if value:
                 return value
-            if self.wait(still, .5) and not self.send(action) and again:
+            if self.wait(still, .5, _clear=False) and not self.send(action) and again:
                 end, again = monotonic() + seconds, again - 1   # 这次没点出去，重新计时，最多 3 次
         raise RuntimeError(missing)
 
