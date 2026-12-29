@@ -23,9 +23,11 @@ CLI 任务:    main.py -t <Task|LegacyNum> [--headless] [--mcp]
              -> ensure_task_admin()（非管理员则 UAC 提权并等待退出码）
              -> launcher.connect_task() -> TaskExecutor._prepare_task_for_run -> focus_game() -> enter_game()
 
-Agent 编排:  MCP(oksp_run_plan) -> runner.build_plan_file() -> 提权启动 runner.py run-plan --plan <json>
-             -> 预检 pending -> 注册 AgentPlanTask -> connect_task() -> create_app(headless + mcp:8765)
-             -> 逐步骤: 检 pending -> 同步配置 -> _enabled=True -> 子 BaseTask -> 报告/终态图 -> finally 还原
+Agent 编排:  .\oksp.ps1 run/plan (默认 --wait --auto-launch --restore-configs)
+             -> 预检 pending/进程/max_energy -> build_plan_file()
+             -> 临时提权交互式计划任务拉起 pythonw.exe runner.py run-plan --plan <json>
+             -> 游戏未开时隔离 LauncherTask 子进程拉起 -> 注册 AgentPlanTask -> 子 BaseTask
+             -> 报告/终态图 -> finally 还原 -> wait_for_run 内核事件回传紧凑终态 JSON
 ```
 
 ### B. 动作提交与四大安全护栏链
@@ -91,13 +93,15 @@ DailyUnifiedTask.run()
 - **探索定位（只读实验）**：`modules/exploration/{geo,locate,pack,replay}.py`。
 - （已移除的骑术玩法入口在 `src/daily_flow/modules/` 下已无 `riding*.py` 文件；旧计划仍被拒绝。）
 
-### 3.4 `src/agent_bridge/` 与外部生态
-- `catalog.py`：动态内省全部 **11** 个 `MANUAL_TASKS`（别名/副本/倍率解析，支持 `summary` / `task` / `include_descriptions`）。
-- `config_manager.py`：原子读写、`dry_run` 估算、快照回滚、`inspect_status`、磁盘版本/HEAD 陈旧探测、`all_dungeons` 速写。
+### 3.4 `src/agent_bridge/` 与入口脚本（CLI-First）
+- `oksp.ps1`：根目录薄启动器（临时切 UTF-8 `$OutputEncoding` 支持 PS 5.1 管道中文，`runner.py` 透传退出码）。
+- `catalog.py`：动态内省全部 **11** 个 `MANUAL_TASKS`，含 `TRAINING_DROPS` 掉落映射与新短键说明。
+- `config_manager.py`：原子读写、`dry_run` 估算、快照回滚、`inspect_status(brief=True)`、`only_modules`/`skip_modules` 与历练短键（`rounds` 自动算预算、`budget`/`spend_energy`/`use_goal`/`potions`/`reserve`/`timeout`）。
+- `dev_client.py`：纯可移植原生 `LocalMcpServer` HTTP 客户端、`1280px WebP` 默认截图压缩、`extract_run_log_tail` 内联日志、`run_code(capture_after=...)` 与优雅停止 `stop_running`。
 - `plan_task.py`：`AgentPlanTask`（多任务串联、每步 `blocking_pending_for_tasks` 硬检、脱敏 `final_screenshot`、`restore_configs_after`）。
-- `runner.py`：CLI 子命令 `status` / `catalog` / `config-get` / `config-set`（`--json -` / `--json-file`）/ `run-plan`（`--keep-mcp-alive`）/ `serve-mcp` / `archive-pending`（`--confirmed`）/ `wait-run`（Windows 内核事件等待）。
+- `runner.py`：统一权威 CLI（`status [--full]` / `catalog` / `run` / `plan` / `logs [--since/--run-id/--max-chars]` / `stop` / `dev start|probe|screenshot|reload|tasks` / `launch-game` / `config-get` / `config-set` / `run-plan` / `serve-mcp` / `archive-pending` / `wait-run`），内置交互式提权脱离 Job Object 与 `--auto-launch`。
 - `headless_stub.py`：无 Qt 环境下替代 `src.preview.Preview`。
-- 外部 MCP：`%USERPROFILE%\.gemini\config\mcp_servers\ok-sp-agent\server.py`；唯一权威文档：`D:\ok-sp\.agents\skills\ok-sp-automation\SKILL.md`。
+- 唯一权威文档：`D:\ok-sp\.agents\skills\ok-sp-automation\SKILL.md`（原外部 MCP `ok-sp-agent/server.py` 已归档至 Git 标签 `backup/pre-cli-first-20261229`）。
 
 ### 3.5 `tools/` 辅助工具
 `run_tests_parallel.py`（并发单测）、`build_portable.py`、`verify_release.py`（校验 `assets/templates.sha256`）、`pr_recheck.py`、`hotel_replay_bench.py`、`offline_replay.py`、`combat_replay.py`、`explore_replay.py`、`training_signals.py`、`check_local_input.py`、`mail_synthetic_window.py`、`signin_synthetic_window.py`、`linux_tests/`。

@@ -3,12 +3,12 @@
 > **目标读者**：接手排障、运行或二开的 AI Agent。本文件控制在 **≤12 KB（单次 `read_file` 可完整读完）**，只留路由、代码安全锚点、测试矩阵与活跃陷阱；**所有使用与维护规则的唯一权威源是 [`.agents/skills/ok-sp-automation/SKILL.md`](../.agents/skills/ok-sp-automation/SKILL.md)**，历史决策见 [decisions.md](decisions.md)。
 
 ```yaml
-doc_version: 3.1
+doc_version: 3.2
 upstream_baseline: ok-sp upstream/main @ 3491e58 (v0.0.41+)
-last_verified_date: 2026-12-28
+last_verified_date: 2026-12-29
 working_root: D:\ok-sp
 embedded_python: D:\ok-sp\python\python.exe
-external_mcp_server: %USERPROFILE%\.gemini\config\mcp_servers\ok-sp-agent\server.py
+cli_entry: D:\ok-sp\oksp.ps1 (src.agent_bridge.runner)
 authoritative_skill: D:\ok-sp\.agents\skills\ok-sp-automation\SKILL.md
 ```
 
@@ -42,7 +42,7 @@ authoritative_skill: D:\ok-sp\.agents\skills\ok-sp-automation\SKILL.md
 | 咖啡/速清 & 红藤（MC / E_s） | `src/tasks/ActivityTask.py`, `src/daily_flow/modules/{coffee*,vine*}.py`, `src/daily_flow/vine_engine/` | `test_coffee.py`, `test_vine.py`, `test_vine_strategy.py`, `test_vine_mc.py`, `test_vine_speedup.py` |
 | 旅馆（选人/选卡/寻门/退房） | `src/tasks/HotelTask.py`, `src/daily_flow/modules/hotel*.py`, `src/daily_flow/{char_catalog,char_recog}.py` | `test_hotel_entry.py`, `test_hotel_door.py`, `test_hotel_flow.py`, `test_hotel_roster_and_strategy.py` |
 | 悬赏 / 狼人 / 自动采集 / 抽卡专页 | `src/tasks/{BountyTask,StreetHuntTask,GatherTask,GachaTask}.py` | `test_bounty.py`, `test_gather.py`, `test_architecture_entries.py` |
-| Agent 编排、MCP 桥接、配置 API | `src/agent_bridge/{catalog,config_manager,plan_task,runner,headless_stub}.py` | `test_agent_bridge.py` |
+| Agent 编排、CLI-First、实时调试、配置 API | `oksp.ps1`, `src/agent_bridge/{catalog,config_manager,dev_client,plan_task,runner,headless_stub}.py` | `test_agent_bridge.py` |
 | 探索小地图定位（只读实验） | `src/daily_flow/modules/exploration/{geo,locate,pack,replay}.py` | `test_explore_locate.py`, `test_explore_map.py` |
 | 模板缩放、OCR、失败摘要、UI | `src/{template_scale,overview}.py`, `src/daily_flow/{ocr,template_match,failure,stop_outcome,report}.py` | `test_template_scales.py`, `test_failure_messages.py`, `test_stop_outcome.py` |
 
@@ -106,8 +106,8 @@ $PY = 'D:\ok-sp\python\python.exe'
 7. **PP-OCRv6 宽裁区易误读罗马数字/短词**：如旅馆 `难度II` 误读 `难度III`，需窄裁区补读 + 几何笔画交叉验证。
 8. **模板变更同步两处校验**：新增/替换 `assets/templates/*.png` 后同步 `assets/templates.sha256` 与 `tools/verify_release.py`，再跑 `tests.test_distribution`。
 9. **`test_platform_imports` 约束**：`src/agent_bridge/runner.py` 保持纯可移植；`plan_task.py` 继承 `ok.BaseTask` 已登记 `NEEDS_PLATFORM`。
-10. **`run_command` Job Object 回收 `ShellExecuteEx` 子进程**：CLI 回退拉起后台 `pythonw.exe` 请按 Skill 的 [cli-fallback.md](../.agents/skills/ok-sp-automation/references/cli-fallback.md) 用临时提权交互式计划任务；`cmd` 下传脚本绝对路径。
+10. **脱离宿主提权与自动拉起**：`runner.py run`/`plan` 内置临时交互式最高权限计划任务脱离 `run_command` Job Object，并默认 `--auto-launch`（游戏未开时经隔离 `LauncherTask` 子进程拉起）；`oksp.ps1` 会临时切换 `$OutputEncoding` 为 UTF-8 防 PS 5.1 管道中文乱码。
 11. **`check_overlay_close` 也检查 `legacy_path`**：局部待核验隔离须同时在 `has_pending`、`pending_message`、`check_overlay_close` 放行 `estate-pending.txt`。
-12. **`enable_mcp=True` 偶发 pydantic 循环导入**：`create_mcp_app` 启动时序偶发（进程停在 `connecting`），直接重试 `oksp_run_plan`，勿手改运行记录。
-13. **常驻 MCP 进程缓存启动时模块与 schema**：中途改代码或切提交后检查 `oksp_status().mcp_bridge.stale`；为 `true` 时重启 MCP 或走 CLI `runner.py`。
+12. **`enable_mcp=True` 偶发 pydantic 循环导入**：`create_mcp_app` 启动时序偶发（进程停在 `connecting`），直接重试 `.\oksp.ps1 run`/`plan`，勿手改运行记录。
+13. **外部 `ok-sp` MCP 已退役归档（CLI-First）**：原 `ok-sp-agent/server.py` 与配置项已 Git 备份（`backup/pre-cli-first-20261229`），统一使用 `.\oksp.ps1` 杜绝 stale 缓存与忘挂 waiter。
 14. **勿用系统 `py -3`（3.14）跑架构自检**：`tests.test_architecture` 在 Python 3.14 会报 `catalog.py:0 ['__conditional_annotations__']` 伪错，统一用 `D:\ok-sp\python\python.exe`（3.12.10）。

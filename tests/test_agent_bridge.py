@@ -753,13 +753,13 @@ class AgentPlanTaskTests(unittest.TestCase):
         import sys
         repo_root = Path(__file__).resolve().parents[1]
         code = (
-            'import json, sys, src.agent_bridge; '
-            'print(json.dumps({"cv2": "cv2" in sys.modules, "numpy": "numpy" in sys.modules}))'
+            'import json, sys, src.agent_bridge, src.agent_bridge.dev_client; '
+            'print(json.dumps({"cv2": "cv2" in sys.modules, "numpy": "numpy" in sys.modules, "PIL": "PIL" in sys.modules}))'
         )
         proc = subprocess.run([sys.executable, '-B', '-c', code], cwd=str(repo_root),
                               capture_output=True, text=True, check=True, timeout=30)
         loaded = json.loads(proc.stdout.strip().splitlines()[-1])
-        self.assertEqual(loaded, {'cv2': False, 'numpy': False})
+        self.assertEqual(loaded, {'cv2': False, 'numpy': False, 'PIL': False})
 
     def test_process_scan_reads_cmdline_only_for_python_and_launcher(self):
         from unittest.mock import patch
@@ -1081,148 +1081,341 @@ class AgentPlanTaskTests(unittest.TestCase):
         self.assertEqual(restored[0]['client_width'], 1536)
 
 
-class AgentMcpServerWrapperTests(unittest.TestCase):
-    def _load_server(self):
-        server_path = Path(r'%USERPROFILE%\.gemini\config\mcp_servers\ok-sp-agent\server.py')
-        if not server_path.is_file():
-            self.skipTest('ok-sp-agent server.py not present')
-        spec = importlib.util.spec_from_file_location('oksp_agent_server_wrapper_test', str(server_path))
-        mod = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(mod)
-        return mod
+class CliFirstBridgeTests(unittest.TestCase):
+    """Tests for CLI-first shorthands, brief status, logs filtering, dev_client, auto_launch, and atomic run/plan."""
 
-    def test_error_passthrough_and_compact_catalog_and_poll(self):
-        mod = self._load_server()
-        # 1. Invalid field returns structured error JSON instead of raising
-        err = mod.oksp_configure('DailyUnifiedTask', {'不存在字段': True}, dry_run=True)
-        self.assertFalse(err['ok'])
-        self.assertEqual(err['error_type'], 'ValueError')
-        self.assertIn('不存在字段', err['error'])
+    def test_catalog_training_drops_and_new_shorthands(self):
+        from src.agent_bridge.catalog import TRAINING_DROPS, get_catalog
 
-        # 2. Compact catalog overview & single-task lookup
-        overview = mod.oksp_catalog()
-        self.assertIn('hint', overview)
-        self.assertIn('WeeklyReviewTask', overview['tasks'])
+        overview = get_catalog(summary=True)
+        self.assertIn('training_drops', overview)
+        self.assertEqual(overview['training_drops']['英雄的道路'], TRAINING_DROPS['英雄的道路'])
+        self.assertIn('经验书', overview['training_drops']['实战锻炼'])
         self.assertLess(len(json.dumps(overview, ensure_ascii=False)), 6000)
-        single = mod.oksp_catalog(task='DailyUnifiedTask')
-        self.assertEqual(single['task'], 'DailyUnifiedTask')
-        self.assertIn('声望奖励', single['schema']['fields'])
 
-        # 3. oksp_poll_run compact vs verbose
+        daily = get_catalog(task='DailyUnifiedTask')
+        self.assertIn('only_modules', daily['schema']['shorthand_keys'])
+        self.assertIn('skip_modules', daily['schema']['shorthand_keys'])
+        self.assertIn('training_drops', daily)
+
+        training = get_catalog(task='TrainingTask')
+        for key in ('rounds', 'budget', 'spend_energy', 'use_goal', 'potions', 'reserve', 'timeout'):
+            self.assertIn(key, training['schema']['shorthand_keys'])
+
+    def test_daily_only_and_skip_modules_and_training_short_keys(self):
+        from src.agent_bridge.config_manager import normalize_updates, resolve_daily_module
+
+        self.assertEqual(resolve_daily_module('roam'), '城中漫游/足迹')
+        self.assertEqual(resolve_daily_module('assist'), '地产协助')
+        with self.assertRaises(ValueError):
+            resolve_daily_module('nonexistent_module')
+
+        # only_modules turns everything else off
+        only_cfg = normalize_updates('DailyUnifiedTask', {}, {'only_modules': ['roam'], 'timeout': 180})
+        self.assertTrue(only_cfg['城中漫游/足迹'])
+        self.assertFalse(only_cfg['城市地产'])
+        self.assertFalse(only_cfg['地产协助'])
+        self.assertFalse(only_cfg['邮件'])
+        self.assertFalse(only_cfg['自动历练'])
+        self.assertEqual(only_cfg['总超时（秒）'], 180)
+
+        # only_modules + all_dungeons preserves 自动历练=True
+        combo = normalize_updates(
+            'DailyUnifiedTask',
+            {},
+            {'only_modules': 'roam', 'all_dungeons': ['英雄的道路'], 'spend_energy': True},
+        )
+        self.assertTrue(combo['城中漫游/足迹'])
+        self.assertTrue(combo['自动历练'])
+        self.assertTrue(combo['允许消耗精力领奖'])
+        self.assertFalse(combo['城市地产'])
+
+        # skip_modules only flips specified switches off
+        skip_cfg = normalize_updates(
+            'DailyUnifiedTask',
+            {'城市地产': True, '地产协助': True, '邮件': True},
+            {'skip_modules': 'estate,assist'},
+        )
+        self.assertFalse(skip_cfg['城市地产'])
+        self.assertFalse(skip_cfg['地产协助'])
+        self.assertTrue(skip_cfg['邮件'])
+
+        # Mutual exclusion & conflict checks
+        with self.assertRaises(ValueError):
+            normalize_updates('DailyUnifiedTask', {}, {'only_modules': ['roam'], 'skip_modules': ['mail']})
+        with self.assertRaises(ValueError):
+            normalize_updates('DailyUnifiedTask', {}, {'only_modules': []})
+        with self.assertRaises(ValueError):
+            normalize_updates('DailyUnifiedTask', {}, {'spend_energy': True, '允许消耗精力领奖': False})
+
+        # TrainingTask short keys & auto-budget
+        t2 = normalize_updates(
+            'TrainingTask',
+            {},
+            {
+                'dungeon': '英雄的道路',
+                'rate': '2x',
+                'rounds': 4,
+                'spend_energy': True,
+                'use_goal': False,
+                'potions': 0,
+                'reserve': 0,
+                'timeout': 900,
+            },
+        )
+        self.assertEqual(t2['历练目标'], '手法积累')
+        self.assertEqual(t2['手法积累'], '英雄的道路')
+        self.assertEqual(t2['领取倍率'], '双倍（60精力）')
+        self.assertEqual(t2['连续挑战上限（场）'], 4)
+        self.assertEqual(t2['本轮精力预算（0仅单场）'], 240)
+        self.assertTrue(t2['允许消耗精力领奖'])
+        self.assertFalse(t2['按培养目标选副本'])
+        self.assertEqual(t2['体力药上限（每次运行，0不用）'], 0)
+        self.assertEqual(t2['预留精力（0不预留）'], 0)
+        self.assertEqual(t2['总超时（秒）'], 900)
+
+        t1 = normalize_updates('TrainingTask', {}, {'dungeon': '动机分析', 'rate': '1x', 'rounds': 3})
+        self.assertEqual(t1['本轮精力预算（0仅单场）'], 90)
+
+        t_override = normalize_updates('TrainingTask', {}, {'dungeon': '动机分析', 'rate': '2x', 'rounds': 4, 'budget': 180})
+        self.assertEqual(t_override['本轮精力预算（0仅单场）'], 180)
+
+    def test_inspect_status_brief_vs_full(self):
+        from unittest.mock import patch
+        from src.agent_bridge.config_manager import inspect_status
+
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             runs_dir = root / 'reports' / 'agent' / 'runs'
+            daily_dir = root / 'reports' / 'daily'
+            err_dir = root / 'screenshots' / 'error'
             runs_dir.mkdir(parents=True)
-            rid = '20261228_000000_aaaaaa'
-            big_rec = {
-                'run_id': rid,
-                'state': 'failed',
-                'pid': 999999,
-                'current_step': 1,
-                'summary': '测试失败',
-                'final_screenshot': str(runs_dir / f'{rid}.final.png'),
-                'steps': [{
-                    'index': 1,
-                    'task': 'DailyUnifiedTask',
-                    'status': 'failed',
-                    'duration_sec': 3.5,
-                    'headline': 'h' * 500,
-                    'error': 'e' * 500,
-                    'info': {'junk': 'x' * 10000},
-                    'daily_reports': [{'path': 'p.json', 'report': {'overall_status': 'partial', 'modules': [{'module_id': 'estate', 'status': 'ok'}]}}],
-                    'pending_after': {'has_pending': True, 'records': [{'file': 'daily-pending.json'}]},
-                }],
-            }
-            (runs_dir / f'{rid}.json').write_text(json.dumps(big_rec, ensure_ascii=False), encoding='utf-8')
-            logs_dir = root / 'logs'
-            logs_dir.mkdir(parents=True)
-            log_lines = [
-                '2026-12-28 09:21:35,000 INFO TaskExecutor TrainingTask:info_set 历练导航 进入待办事项',
-                *[f'2026-12-28 09:21:36,{i:03d} INFO TaskExecutor FeatureSet:read_from_json D:\\ok-sp\\assets D:\\ok-sp\\assets\\features.json' for i in range(30)],
-                '2026-12-28 09:22:39,420 INFO TaskExecutor TrainingTask:info_set 历练精力 战斗期间自然恢复 1 点，按 100 核对',
-            ]
-            (logs_dir / 'ok-script.log').write_text('\n'.join(log_lines), encoding='utf-8')
-            old_root = mod.OK_SP_ROOT
-            mod.OK_SP_ROOT = root
-            try:
-                compact = mod.oksp_poll_run(run_id=rid)
-                self.assertEqual(compact['state'], 'failed')
-                self.assertIn('final_screenshot', compact)
-                self.assertEqual(compact['steps'][0]['daily_overall_status'], 'partial')
-                self.assertTrue(compact['steps'][0]['pending_after'])
-                self.assertTrue(any('进入待办事项' in ln for ln in compact['ok_script_log_tail']))
-                self.assertFalse(any('FeatureSet:read_from_json' in ln for ln in compact['ok_script_log_tail']))
-                self.assertLess(len(json.dumps(compact, ensure_ascii=False)), 4000)
+            daily_dir.mkdir(parents=True)
+            err_dir.mkdir(parents=True)
+            for i in range(4):
+                p = runs_dir / f'20261229_10000{i}_aaaaaa.json'
+                p.write_text(json.dumps({'run_id': p.stem, 'state': 'succeeded', 'steps': []}), encoding='utf-8')
+                os.utime(p, (1000 + i, 1000 + i))
+            (daily_dir / '2026-12-29-11111111.json').write_text(json.dumps({'run_id': '11111111'}), encoding='utf-8')
+            (err_dir / 'err.png').write_bytes(b'png')
 
-                full = mod.oksp_poll_run(run_id=rid, verbose=True)
-                self.assertIn('record', full)
-                self.assertEqual(full['record']['steps'][0]['info']['junk'], 'x' * 10000)
-                self.assertTrue(any('FeatureSet:read_from_json' in ln for ln in full['ok_script_log_tail']))
-            finally:
-                mod.OK_SP_ROOT = old_root
+            with patch('src.agent_bridge.config_manager._inspect_windows_and_processes', return_value={
+                'game_running': False, 'game_processes': [], 'game_windows': [],
+                'launcher_running': False, 'launcher_processes': [], 'oksp_processes': [],
+            }), patch('src.agent_bridge.config_manager.discover_local_mcp_servers', return_value=[]):
+                brief = inspect_status(root, brief=True)
+                self.assertTrue(brief['brief'])
+                self.assertEqual(len(brief['latest_agent_runs']), 1)
+                self.assertEqual(brief['latest_agent_runs'][0]['run_id'], '20261229_100003_aaaaaa')
+                self.assertNotIn('latest_daily_reports', brief)
+                self.assertNotIn('latest_error_screenshots', brief)
 
-    def test_run_plan_uses_scoped_pending_check(self):
-        from unittest.mock import patch
-        mod = self._load_server()
+                full = inspect_status(root, brief=False)
+                self.assertNotIn('brief', full)
+                self.assertEqual(len(full['latest_agent_runs']), 4)
+                self.assertEqual(len(full['latest_daily_reports']), 1)
+                self.assertEqual(len(full['latest_error_screenshots']), 1)
+
+    def test_logs_since_run_id_grep_and_max_chars(self):
+        from src.agent_bridge.runner import read_logs
+
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            cfg_dir = root / 'configs'
-            cfg_dir.mkdir()
-            (cfg_dir / 'daily-pending-achievement.json').write_text(
-                json.dumps({
-                    'token': 'achievement:achievement-2:12345',
-                    'module_id': 'achievement',
-                    'action_id': 'achievement-2',
-                    'target_key': 'achievement_entry',
-                    'expected_page': 'menu_second',
-                    'expected_effect': '等待界面回执',
-                    'created_at': '2026-12-28T08:00:00+08:00',
-                    'uncertain': '',
-                }),
-                encoding='utf-8',
-            )
-            old_root = mod.OK_SP_ROOT
-            mod.OK_SP_ROOT = root
-            try:
-                with patch.object(mod, 'list_oksp_processes', return_value=[]), \
-                     patch.object(mod, '_launch_elevated_runner', return_value={'pid': 12345, 'executable': 'py', 'args': []}) as mock_launch:
-                    res = mod.oksp_run_plan(steps=[{'task': 'DailyUnifiedTask', 'overrides': {'声望奖励': True}}], keep_mcp_alive=True)
-                    self.assertTrue(res['started'], res)
-                    self.assertEqual(res['scoped_ignored_pending'], 1)
-                    self.assertTrue(res['keep_mcp_alive'])
-                    self.assertIn('--keep-mcp-alive', mock_launch.call_args[0][0])
+            logs_dir = root / 'logs'
+            runs_dir = root / 'reports' / 'agent' / 'runs'
+            logs_dir.mkdir(parents=True)
+            runs_dir.mkdir(parents=True)
+            lines = [
+                '2026-12-29 16:10:00,000 INFO TaskExecutor start old',
+                *[f'2026-12-29 16:11:{i:02d},000 INFO TaskExecutor FeatureSet:read_from_json spam' for i in range(10)],
+                '2026-12-29 16:20:05,000 INFO TaskExecutor target_event step one ' + ('a' * 120),
+                '2026-12-29 16:21:10,000 INFO TaskExecutor target_event step two ' + ('b' * 120),
+                '2026-12-29 16:22:15,000 INFO TaskExecutor final_event done',
+            ]
+            (logs_dir / 'ok-script.log').write_text('\n'.join(lines), encoding='utf-8')
+            (runs_dir / 'r123.json').write_text(json.dumps({'started_at': '2026-12-29T16:20:00+08:00'}), encoding='utf-8')
 
-                    # Hard daily-pending.json must still block!
-                    (cfg_dir / 'daily-pending.json').write_text(json.dumps({'token': 'daily:1'}), encoding='utf-8')
-                    res2 = mod.oksp_run_plan(steps=[{'task': 'DailyUnifiedTask'}])
-                    self.assertFalse(res2['started'])
-                    self.assertEqual(res2['reason'], 'pending_records_present')
-            finally:
-                mod.OK_SP_ROOT = old_root
+            res = read_logs(root, run_id='r123', max_chars=250)
+            self.assertEqual(res['since'], '2026-12-29 16:20:00')
+            self.assertTrue(res['truncated'])
+            self.assertLessEqual(len('\n'.join(res['lines'])), 250)
+            self.assertTrue(any('final_event done' in ln for ln in res['lines']))
+            self.assertFalse(any('start old' in ln for ln in res['lines']))
+            self.assertFalse(any('FeatureSet:read_from_json' in ln for ln in res['lines']))
 
-    def test_status_reports_stale_flag(self):
+            res_grep = read_logs(root, since='16:20:00', pattern='target_event')
+            self.assertEqual(len(res_grep['lines']), 2)
+
+    def test_dev_client_screenshot_log_tail_run_code_and_stop(self):
+        import io
         from unittest.mock import patch
-        mod = self._load_server()
-        with patch.object(mod, 'inspect_status', return_value={'ok_sp_version': mod.LOADED_VERSION}), \
-             patch.object(mod, 'read_disk_version', return_value='v9.9.9'), \
-             patch.object(mod, 'read_git_head', return_value='deadbeef0000'):
-            st = mod.oksp_status()
-            self.assertTrue(st['mcp_bridge']['stale'])
-            self.assertEqual(st['mcp_bridge']['disk_version'], 'v9.9.9')
+        from PIL import Image
+        from src.agent_bridge import dev_client
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # 1. postprocess_screenshot defaults to 1280/webp, supports region/unchanged/png
+            buf = io.BytesIO()
+            Image.new('RGB', (1920, 1080), (20, 120, 220)).save(buf, format='PNG')
+            raw = buf.getvalue()
+            src_png = root / 'frame.png'
+            src_png.write_bytes(raw)
+
+            webp = dev_client.postprocess_screenshot(raw, src_png)
+            self.assertEqual(webp['format'], 'webp')
+            self.assertEqual(webp['width'], 1280)
+            self.assertEqual(webp['height'], 720)
+            self.assertTrue(Path(webp['path']).is_file())
+
+            same = dev_client.postprocess_screenshot(raw, src_png, if_changed_since=webp['sha256'])
+            self.assertTrue(same['unchanged'])
+
+            crop = dev_client.postprocess_screenshot(raw, src_png, region=[100, 100, 200, 100], max_width=0, fmt='png')
+            self.assertEqual((crop['width'], crop['height'], crop['format']), (200, 100, 'png'))
+
+            png_fast = dev_client.postprocess_screenshot(raw, src_png, max_width=0, fmt='png')
+            self.assertEqual(png_fast['format'], 'png')
+            self.assertEqual(png_fast['path'], str(src_png))
+
+            # 2. extract_run_log_tail filters boilerplate & caps chars
+            run_log = root / 'run.log'
+            run_log.write_text('\n'.join([
+                '16:28:22.285 INFO DeviceManager:update_pc_device pc_device: {}',
+                '16:28:22.290 INFO DefaultOCRInit starting',
+                '16:28:22.300 INFO probe hit=1',
+                '16:28:22.301 INFO probe hit=1',
+                '16:28:22.400 INFO probe final=' + ('z' * 400),
+            ]), encoding='utf-8')
+            tail = dev_client.extract_run_log_tail(run_log, max_chars=250)
+            self.assertNotIn('DeviceManager:update_pc_device', tail)
+            self.assertNotIn('DefaultOCRInit', tail)
+            self.assertLessEqual(len(tail), 250)
+            self.assertIn('zzzz', tail)
+
+            # 3. run_code inlines log_tail and optional capture_after
+            def fake_call(rt, tool, args=None, **kw):
+                if tool == 'run_code':
+                    return {'run_id': 'rc1', 'state': 'running'}, {'url': 'http://127.0.0.1:8765/mcp', 'pid': 111}
+                if tool == 'get_run_status':
+                    return {'run_id': 'rc1', 'state': 'succeeded', 'result': "'ok'", 'log_path': str(run_log)}, {'url': 'http://127.0.0.1:8765/mcp', 'pid': 111}
+                if tool == 'screenshot':
+                    return {'path': str(src_png)}, {'url': 'http://127.0.0.1:8765/mcp', 'pid': 111}
+                raise AssertionError(tool)
+
+            with patch.object(dev_client, 'call_native_tool', side_effect=fake_call):
+                out = dev_client.run_code(root, 'print(1); "ok"', capture_after=True, max_log_chars=250)
+            self.assertEqual(out['run']['state'], 'succeeded')
+            self.assertIn('log_tail', out)
+            self.assertEqual(out['screenshot']['format'], 'webp')
+
+            # 4. stop_running writes .cancel sentinel and calls exit_process
+            runs_dir = root / 'reports' / 'agent' / 'runs'
+            runs_dir.mkdir(parents=True)
+            rf = runs_dir / 'active_1.json'
+            rf.write_text(json.dumps({'run_id': 'active_1', 'state': 'running'}), encoding='utf-8')
+            exit_calls = []
+
+            class FakeHttp:
+                def __init__(self, url, token, timeout=8.0):
+                    pass
+
+                def call_tool(self, name, args=None):
+                    exit_calls.append((name, args))
+                    return {'state': 'exiting'}
+
+            with patch.object(dev_client, 'discover_local_mcp_servers', return_value=[{'url': 'http://127.0.0.1:8765/mcp', 'token': 'tok', 'pid': 222}]), \
+                 patch.object(dev_client, 'NativeMcpHttpClient', FakeHttp):
+                stopped = dev_client.stop_running(root, reason='test stop')
+            self.assertTrue(stopped['stopped'])
+            self.assertTrue(rf.with_suffix('.cancel').is_file())
+            self.assertEqual(exit_calls[0][0], 'exit_process')
+
+    def test_runner_flat_cli_max_energy_atomic_wait_and_auto_launch(self):
+        import io
+        from contextlib import redirect_stdout
+        from unittest.mock import patch
+        from src.agent_bridge import runner
+
+        # 1. Flat CLI --dry-run and --max-energy guard
+        buf = io.StringIO()
+        with patch.object(runner, 'list_oksp_processes', return_value=[]), \
+             redirect_stdout(buf):
+            rc = runner.main([
+                'run', 'training',
+                '--dungeon', '英雄的道路',
+                '--rate', '2x',
+                '--rounds', '4',
+                '--spend-energy',
+                '--dry-run',
+            ])
+        self.assertEqual(rc, 0)
+        dry = json.loads(buf.getvalue())
+        self.assertTrue(dry['dry_run'])
+        self.assertEqual(dry['total_max_energy'], 240)
+        self.assertEqual(dry['steps'][0]['diff']['本轮精力预算（0仅单场）']['after'], 240)
+
+        # --max-energy 120 blocks launch cleanly without calling launch_elevated_runner
+        buf = io.StringIO()
+        with patch.object(runner, 'list_oksp_processes', return_value=[]), \
+             patch.object(runner, 'launch_elevated_runner') as mock_launch, \
+             redirect_stdout(buf):
+            rc = runner.main([
+                'run', 'training',
+                '--dungeon', '英雄的道路',
+                '--rate', '2x',
+                '--rounds', '4',
+                '--spend-energy',
+                '--max-energy', '120',
+            ])
+        self.assertEqual(rc, 2)
+        self.assertFalse(mock_launch.called)
+        blocked = json.loads(buf.getvalue())
+        self.assertEqual(blocked['reason'], 'safety_cap_or_warning')
+
+        # 2. run --wait calls launch_elevated_runner + wait_for_run atomically
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            buf = io.StringIO()
+            with patch.object(runner, 'WORKING_DIR', root), \
+                 patch.object(runner, 'list_oksp_processes', return_value=[]), \
+                 patch.object(runner, 'launch_elevated_runner', return_value={'launched': True, 'task_name': 'OKSP_T'}) as mock_launch, \
+                 patch.object(runner, 'wait_for_run', return_value=(0, {'run_id': 'rid_ok', 'state': 'succeeded'})) as mock_wait, \
+                 redirect_stdout(buf):
+                rc = runner.main(['run', 'daily', '--only', 'roam', '--timeout', '180'])
+            self.assertEqual(rc, 0)
+            self.assertTrue(mock_launch.called)
+            self.assertTrue(mock_wait.called)
+            res = json.loads(buf.getvalue())
+            self.assertTrue(res['started'])
+            self.assertTrue(res['waited'])
+            self.assertEqual(res['state'], 'succeeded')
+
+        # 3. _maybe_auto_launch_game invokes isolated launch-game subprocess when window missing
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / 'configs').mkdir()
+            (root / 'configs' / 'official_launcher.txt').write_text('E:\\launcher.exe', encoding='utf-8')
+            run_file = root / 'run.json'
+            run_file.write_text(json.dumps({'run_id': 'al1', 'state': 'connecting'}), encoding='utf-8')
+            cancel_file = root / 'run.cancel'
+
+            win_states = [
+                {'game_windows': []},
+                {'game_windows': [{'hwnd': 1, 'pid': 2, 'client_width': 1920, 'client_height': 1080}]},
+            ]
+            with patch.object(runner, '_inspect_windows_and_processes', side_effect=win_states), \
+                 patch('subprocess.run', return_value=SimpleNamespace(returncode=0, stdout='', stderr='')) as mock_sub:
+                ok, err = runner._maybe_auto_launch_game(root, run_file, auto_launch=True, launch_timeout=120, cancel_file=cancel_file)
+            self.assertTrue(ok)
+            self.assertIsNone(err)
+            self.assertIn('launch-game', mock_sub.call_args[0][0])
 
 
 class NativeMcpHttpClientIntegrationTests(unittest.TestCase):
-    """Regression for P1 Bug 8: test _NativeMcpHttpClient against real ok-script create_mcp_app + uvicorn."""
+    """Test src.agent_bridge.dev_client.NativeMcpHttpClient against real ok-script create_mcp_app + uvicorn."""
 
     def test_real_streamable_http_handshake_and_tool_calls(self):
-        server_path = Path(r'%USERPROFILE%\.gemini\config\mcp_servers\ok-sp-agent\server.py')
-        if not server_path.is_file():
-            self.skipTest('ok-sp-agent server.py not present')
-
-        spec = importlib.util.spec_from_file_location('oksp_agent_server_test', str(server_path))
-        mod = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(mod)
-
+        from src.agent_bridge.dev_client import NativeMcpHttpClient
         from ok.core.mcp_server import create_mcp_app
         import uvicorn
 
@@ -1249,7 +1442,7 @@ class NativeMcpHttpClientIntegrationTests(unittest.TestCase):
                 time.sleep(0.05)
             self.assertTrue(uv.started, 'uvicorn failed to start')
 
-            client = mod._NativeMcpHttpClient(f'http://127.0.0.1:{port}/mcp', token, timeout=10.0)
+            client = NativeMcpHttpClient(f'http://127.0.0.1:{port}/mcp', token, timeout=10.0)
             tasks = client.call_tool('list_tasks')
             self.assertIsInstance(tasks, list)
             self.assertEqual(tasks[0]['name'], '一键日常')

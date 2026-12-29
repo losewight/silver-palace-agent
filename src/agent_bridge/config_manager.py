@@ -177,6 +177,111 @@ def get_task_config(
     return result
 
 
+DAILY_MODULE_TOGGLES: tuple[str, ...] = (
+    '城市地产',
+    '地产协助',
+    '邮件',
+    '声望奖励',
+    '成就奖励',
+    '城中漫游/足迹',
+    '侦探行令',
+    '每日送礼',
+    '自动历练',
+    '自动重案回顾',
+    '咖啡工坊',
+    '速清空闲行程',
+    '红藤秘弈',
+    '自动刷狼人',
+    '希尔伯特旅馆',
+    '自动悬赏',
+)
+
+DAILY_MODULE_ALIASES: dict[str, str] = {
+    'estate': '城市地产',
+    '城市地产': '城市地产',
+    '地产': '城市地产',
+    'assist': '地产协助',
+    'estate_assist': '地产协助',
+    '地产协助': '地产协助',
+    '协助': '地产协助',
+    'mail': '邮件',
+    '邮件': '邮件',
+    'reputation': '声望奖励',
+    '声望': '声望奖励',
+    '声望奖励': '声望奖励',
+    'achievement': '成就奖励',
+    '成就': '成就奖励',
+    '成就奖励': '成就奖励',
+    'roam': '城中漫游/足迹',
+    '漫游': '城中漫游/足迹',
+    '足迹': '城中漫游/足迹',
+    '城中漫游/足迹': '城中漫游/足迹',
+    'detective': '侦探行令',
+    '行令': '侦探行令',
+    '侦探行令': '侦探行令',
+    'gift': '每日送礼',
+    '送礼': '每日送礼',
+    '每日送礼': '每日送礼',
+    'training': '自动历练',
+    '历练': '自动历练',
+    '自动历练': '自动历练',
+    'weekly': '自动重案回顾',
+    '重案回顾': '自动重案回顾',
+    '自动重案回顾': '自动重案回顾',
+    'coffee': '咖啡工坊',
+    '咖啡': '咖啡工坊',
+    '咖啡工坊': '咖啡工坊',
+    'coffee_idle': '速清空闲行程',
+    'coffeeidle': '速清空闲行程',
+    '速清': '速清空闲行程',
+    '速清空闲行程': '速清空闲行程',
+    'vine': '红藤秘弈',
+    '红藤': '红藤秘弈',
+    '红藤秘弈': '红藤秘弈',
+    'street': '自动刷狼人',
+    'streethunt': '自动刷狼人',
+    '狼人': '自动刷狼人',
+    '自动刷狼人': '自动刷狼人',
+    'hotel': '希尔伯特旅馆',
+    '旅馆': '希尔伯特旅馆',
+    '希尔伯特旅馆': '希尔伯特旅馆',
+    'bounty': '自动悬赏',
+    '悬赏': '自动悬赏',
+    '自动悬赏': '自动悬赏',
+}
+
+_SCALAR_SHORTHAND_MAP: tuple[tuple[str, str], ...] = (
+    ('spend_energy', '允许消耗精力领奖'),
+    ('use_goal', '按培养目标选副本'),
+    ('potions', '体力药上限（每次运行，0不用）'),
+    ('reserve', '预留精力（0不预留）'),
+    ('budget', '本轮精力预算（0仅单场）'),
+    ('timeout', '总超时（秒）'),
+)
+
+
+def resolve_daily_module(name: str) -> str:
+    """Resolve an English/Chinese DailyUnifiedTask module alias to its exact config key."""
+    if not isinstance(name, str) or not name.strip():
+        raise ValueError('日常模块名不能为空')
+    raw = name.strip()
+    resolved = DAILY_MODULE_ALIASES.get(raw.casefold()) or DAILY_MODULE_ALIASES.get(raw)
+    if resolved is None:
+        valid = ', '.join(sorted(k for k in DAILY_MODULE_ALIASES if k.isascii()))
+        raise ValueError(f'未知日常模块：{name!r}。可选别名：{valid}（或对应中文开关名）')
+    return resolved
+
+
+def _parse_module_list(raw: Any, field_name: str) -> list[str]:
+    if isinstance(raw, str):
+        items = [part.strip() for part in raw.split(',') if part.strip()]
+    elif isinstance(raw, list) and all(isinstance(x, str) for x in raw):
+        items = [x.strip() for x in raw if x.strip()]
+    else:
+        raise ValueError(f'{field_name} 必须是字符串列表或逗号分隔字符串')
+    return [resolve_daily_module(item) for item in items]
+
+
 def normalize_updates(canonical: str, current: dict[str, Any], updates: dict[str, Any]) -> dict[str, Any]:
     """Validate and expand ergonomic shorthands into exact ok-sp config fields."""
     if not isinstance(updates, dict):
@@ -193,11 +298,58 @@ def normalize_updates(canonical: str, current: dict[str, Any], updates: dict[str
 
     expanded = dict(updates)
 
+    # Shorthand: only_modules / skip_modules (DailyUnifiedTask only)
+    has_only = 'only_modules' in expanded
+    has_skip = 'skip_modules' in expanded
+    if has_only and has_skip:
+        raise ValueError('only_modules 与 skip_modules 不能同时使用')
+    if has_only or has_skip:
+        if canonical != 'DailyUnifiedTask':
+            bad_key = 'only_modules' if has_only else 'skip_modules'
+            raise ValueError(f'{canonical} 不支持 {bad_key} 参数（仅 DailyUnifiedTask 支持）')
+        if has_only:
+            targets = _parse_module_list(expanded.pop('only_modules'), 'only_modules')
+            if not targets:
+                raise ValueError('only_modules 不能为空')
+            for mod_key in DAILY_MODULE_TOGGLES:
+                if mod_key in fields and mod_key not in updates:
+                    expanded[mod_key] = False
+            for mod_key in targets:
+                if mod_key in fields:
+                    expanded[mod_key] = True
+            # Preserve 自动历练=True when caller also requests all_dungeons or dungeon
+            raw_all_peek = updates.get('all_dungeons')
+            raw_dun_peek = updates.get('dungeon')
+            wants_training = (
+                raw_all_peek not in (None, [], False)
+                or (
+                    raw_dun_peek is not None
+                    and str(raw_dun_peek).strip() not in ('', '关闭', '不刷', 'off')
+                )
+            )
+            if wants_training and updates.get(training_options.AUTO) is not False:
+                expanded[training_options.AUTO] = True
+        else:
+            targets = _parse_module_list(expanded.pop('skip_modules'), 'skip_modules')
+            for mod_key in targets:
+                if mod_key in fields:
+                    expanded[mod_key] = False
+
     # Shorthand: rate -> 领取倍率
     if 'rate' in expanded:
         if canonical not in ('DailyUnifiedTask', 'TrainingTask'):
             raise ValueError(f'{canonical} 不支持 rate 参数')
         expanded[training_run.RATE] = resolve_rate(expanded.pop('rate'))
+
+    # Shorthand: scalar ergonomic keys -> exact Chinese config keys
+    for short_key, zh_key in _SCALAR_SHORTHAND_MAP:
+        if short_key in expanded:
+            if zh_key not in fields:
+                raise ValueError(f'{canonical} 不支持 {short_key} 参数')
+            short_val = expanded.pop(short_key)
+            if zh_key in expanded and expanded[zh_key] != short_val:
+                raise ValueError(f'{short_key} 与 {zh_key} 同时传入且取值冲突')
+            expanded[zh_key] = short_val
 
     # Shorthand: all_dungeons -> DailyUnifiedTask 全部消耗清单（自动 60 优先、尾数 30）
     if 'all_dungeons' in expanded:
@@ -288,6 +440,23 @@ def normalize_updates(canonical: str, current: dict[str, Any], updates: dict[str
                 '如需按剩余精力自动先双倍(60)后单倍(30)清完体力，请使用 DailyUnifiedTask 并传 '
                 'all_dungeons=["副本名"]、历练精力消耗="全部消耗"、rate="自动选择"、允许消耗精力领奖=true。'
             )
+
+    # Shorthand: rounds -> 连续挑战上限（场） (+ auto-budget when budget omitted)
+    if 'rounds' in expanded:
+        if canonical != 'TrainingTask':
+            raise ValueError(f'{canonical} 不支持 rounds 参数（仅 TrainingTask 支持固定场数）')
+        rounds_val = expanded.pop('rounds')
+        if type(rounds_val) is not int or not 1 <= rounds_val <= 8:
+            raise ValueError(f'rounds 必须是 1~8 的整数，收到：{rounds_val!r}')
+        rounds_key = '连续挑战上限（场）'
+        if rounds_key in expanded and expanded[rounds_key] != rounds_val:
+            raise ValueError(f'rounds 与 {rounds_key} 同时传入且取值冲突')
+        expanded[rounds_key] = rounds_val
+        budget_key = '本轮精力预算（0仅单场）'
+        if 'budget' not in updates and budget_key not in updates:
+            eff_rate = expanded.get(training_run.RATE, merged.get(training_run.RATE))
+            cost = 60 if eff_rate == '双倍（60精力）' else 30
+            expanded[budget_key] = min(480, rounds_val * cost)
 
     # Validate each field against schema
     for key, value in expanded.items():
@@ -773,8 +942,12 @@ def restore_minimized_game_windows(*, wait_seconds: float = 2.0) -> list[dict[st
     return restored
 
 
-def inspect_status(root: Path) -> dict[str, Any]:
-    """Comprehensive read-only snapshot of game, ok-sp runtime, pending locks, reports, and screenshots."""
+def inspect_status(root: Path, *, brief: bool = False) -> dict[str, Any]:
+    """Comprehensive read-only snapshot of game, ok-sp runtime, pending locks, reports, and screenshots.
+
+    When brief=True, omits historical daily reports and error screenshot lists and returns only the
+    single most recent agent run to keep CLI/LLM payloads compact (< 800 bytes typically).
+    """
     root = Path(root)
     proc_info = _inspect_windows_and_processes()
     pending = inspect_pending(root)
@@ -791,6 +964,37 @@ def inspect_status(root: Path) -> dict[str, Any]:
             })
     except Exception:
         pass
+
+    # Latest agent runs (exclude *.backup.json snapshots)
+    runs_dir = root / 'reports' / 'agent' / 'runs'
+    run_limit = 1 if brief else 5
+    latest_agent_runs: list[dict[str, Any]] = []
+    for p in _latest_dir_entries(runs_dir, suffix='.json', exclude_suffix='.backup.json', limit=run_limit):
+        try:
+            data = json.loads(p.read_text(encoding='utf-8'))
+            latest_agent_runs.append({
+                'run_id': data.get('run_id'),
+                'state': data.get('state'),
+                'started_at': data.get('started_at'),
+                'finished_at': data.get('finished_at'),
+                'current_step': data.get('current_step'),
+                'total_steps': len(data.get('steps', [])),
+                'summary': data.get('summary'),
+                'file': str(p),
+            })
+        except Exception:
+            latest_agent_runs.append({'file': str(p)})
+
+    if brief:
+        return {
+            'ok_sp_version': VERSION,
+            'working_dir': str(root),
+            'brief': True,
+            **proc_info,
+            'native_mcp_servers': live_mcp,
+            'pending': pending,
+            'latest_agent_runs': latest_agent_runs,
+        }
 
     # Latest daily reports (os.scandir reuses cached mtime on Windows)
     daily_dir = root / 'reports' / 'daily'
@@ -811,25 +1015,6 @@ def inspect_status(root: Path) -> dict[str, Any]:
         except Exception:
             latest_daily.append({'file': str(p)})
 
-    # Latest agent runs (exclude *.backup.json snapshots)
-    runs_dir = root / 'reports' / 'agent' / 'runs'
-    latest_agent_runs: list[dict[str, Any]] = []
-    for p in _latest_dir_entries(runs_dir, suffix='.json', exclude_suffix='.backup.json', limit=5):
-        try:
-            data = json.loads(p.read_text(encoding='utf-8'))
-            latest_agent_runs.append({
-                'run_id': data.get('run_id'),
-                'state': data.get('state'),
-                'started_at': data.get('started_at'),
-                'finished_at': data.get('finished_at'),
-                'current_step': data.get('current_step'),
-                'total_steps': len(data.get('steps', [])),
-                'summary': data.get('summary'),
-                'file': str(p),
-            })
-        except Exception:
-            latest_agent_runs.append({'file': str(p)})
-
     # Latest error screenshots
     err_dir = root / 'screenshots' / 'error'
     latest_errors = [
@@ -848,7 +1033,7 @@ def inspect_status(root: Path) -> dict[str, Any]:
     }
 
 
-_ACTIVE_RUN_STATES = frozenset({'running', 'queued', 'connecting', 'launching'})
+_ACTIVE_RUN_STATES = frozenset({'running', 'queued', 'connecting', 'launching', 'launching_game'})
 _DIAGNOSTIC_RUN_STATES = frozenset({'failed', 'blocked_pending', 'partial'})
 _RUN_SUFFIXES = ('.events.jsonl', '.console.log', '.backup.json', '.final.png', '.cancel', '.json')
 

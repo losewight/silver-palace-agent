@@ -21,11 +21,14 @@ if str(WORKING_DIR) not in sys.path:
 
 from src.agent_bridge.catalog import get_catalog, resolve_task_name
 from src.agent_bridge.config_manager import (
+    _inspect_windows_and_processes,
     apply_task_config,
     blocking_pending_for_tasks,
+    discover_local_mcp_servers,
     get_task_config,
     inspect_pending,
     inspect_status,
+    list_oksp_processes,
     restore_minimized_game_windows,
 )
 PLAN_ENV = 'OK_SP_AGENT_PLAN'
@@ -212,6 +215,212 @@ def build_plan_file(
     }
 
 
+def launch_elevated_runner(
+    args: list[str],
+    *,
+    working_dir: Path = WORKING_DIR,
+    gui: bool = False,
+    timeout: float = 20.0,
+) -> dict[str, Any]:
+    """Launch runner.py elevated inside the active interactive desktop session via one-shot Scheduled Task.
+
+    Escapes terminal Job Objects so --no-wait and dev start survive after the calling shell exits.
+    """
+    import secrets as _secrets
+    import subprocess
+    import tempfile
+
+    wd = Path(working_dir).resolve()
+    py_exe = wd / 'python' / ('pythonw.exe' if not gui else 'pythonw.exe')
+    if not py_exe.is_file():
+        py_exe = Path(sys.executable).resolve()
+    script_path = wd / 'src' / 'agent_bridge' / 'runner.py'
+    arg_line = subprocess.list2cmdline([str(script_path), *args])
+
+    if os.name != 'nt':
+        proc = subprocess.Popen([str(py_exe), str(script_path), *args], cwd=str(wd))
+        return {'launched': True, 'pid': proc.pid, 'executable': str(py_exe), 'args': list(args)}
+
+    tag = _secrets.token_hex(4)
+    task_name = f'OKSP_Agent_{tag}'
+    tmp_dir = Path(tempfile.gettempdir())
+    trampoline = tmp_dir / f'oksp_tramp_{tag}.ps1'
+    driver = tmp_dir / f'oksp_drv_{tag}.ps1'
+    reg_log = tmp_dir / f'oksp_reg_{tag}.log'
+    reg_done = tmp_dir / f'oksp_reg_{tag}.done'
+
+    def _ps_sq(val: str) -> str:
+        return "'" + val.replace("'", "''") + "'"
+
+    tramp_code = (
+        "$ErrorActionPreference = 'Stop'\n"
+        "try {\n"
+        "    $realUser = (Get-CimInstance Win32_ComputerSystem).UserName\n"
+        "    if (-not $realUser) { $realUser = $env:USERNAME }\n"
+        f"    $action = New-ScheduledTaskAction -Execute {_ps_sq(str(py_exe))} "
+        f"-Argument {_ps_sq(arg_line)} -WorkingDirectory {_ps_sq(str(wd))}\n"
+        "    $principal = New-ScheduledTaskPrincipal -UserId $realUser -LogonType Interactive -RunLevel Highest\n"
+        f"    Register-ScheduledTask -TaskName {_ps_sq(task_name)} -Action $action -Principal $principal -Force | Out-Null\n"
+        f"    Start-ScheduledTask -TaskName {_ps_sq(task_name)}\n"
+        "    Start-Sleep -Seconds 1\n"
+        f"    Unregister-ScheduledTask -TaskName {_ps_sq(task_name)} -Confirm:$false -ErrorAction SilentlyContinue\n"
+        f"    'STARTED={task_name}' | Out-File -FilePath {_ps_sq(str(reg_log))} -Encoding utf8\n"
+        "} catch {\n"
+        f"    ('ERROR=' + $_.Exception.Message) | Out-File -FilePath {_ps_sq(str(reg_log))} -Encoding utf8\n"
+        "} finally {\n"
+        f"    'done' | Out-File -FilePath {_ps_sq(str(reg_done))} -Encoding utf8\n"
+        "}\n"
+    )
+    timeout_ms = int(max(3.0, float(timeout)) * 1000)
+    driver_code = (
+        "$ErrorActionPreference = 'Stop'\n"
+        f"$tramp = {_ps_sq(str(trampoline))}\n"
+        f"$done = {_ps_sq(str(reg_done))}\n"
+        f"$log = {_ps_sq(str(reg_log))}\n"
+        "$isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)\n"
+        "if ($isAdmin) {\n"
+        "    & powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File $tramp\n"
+        "} else {\n"
+        "    Start-Process powershell.exe -Verb RunAs -WindowStyle Hidden -ArgumentList \"-NoProfile -ExecutionPolicy Bypass -File `\"$tramp`\"\" | Out-Null\n"
+        "}\n"
+        "if (-not (Test-Path $done)) {\n"
+        f"    $fsw = New-Object System.IO.FileSystemWatcher {_ps_sq(str(tmp_dir))}, {_ps_sq(reg_done.name)}\n"
+        "    $fsw.NotifyFilter = [System.IO.NotifyFilters]::FileName -bor [System.IO.NotifyFilters]::LastWrite\n"
+        "    $fsw.EnableRaisingEvents = $true\n"
+        "    try {\n"
+        "        $sw = [System.Diagnostics.Stopwatch]::StartNew()\n"
+        f"        while (-not (Test-Path $done) -and $sw.ElapsedMilliseconds -lt {timeout_ms}) {{\n"
+        f"            $rem = [int][Math]::Max(200, {timeout_ms} - $sw.ElapsedMilliseconds)\n"
+        "            [void]$fsw.WaitForChanged([System.IO.WatcherChangeTypes]::Created -bor [System.IO.WatcherChangeTypes]::Changed, [Math]::Min($rem, 5000))\n"
+        "        }\n"
+        "    } finally {\n"
+        "        $fsw.Dispose()\n"
+        "    }\n"
+        "}\n"
+        "if (-not (Test-Path $log)) { throw 'Timed out registering interactive scheduled task' }\n"
+        "$txt = Get-Content -Path $log -Raw -Encoding UTF8\n"
+        "Write-Output $txt.Trim()\n"
+    )
+    try:
+        trampoline.write_text(tramp_code, encoding='utf-8-sig')
+        driver.write_text(driver_code, encoding='utf-8-sig')
+        proc = subprocess.run(
+            ['powershell.exe', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', str(driver)],
+            cwd=str(wd),
+            capture_output=True,
+            text=True,
+            encoding='utf-8',
+            errors='replace',
+            timeout=max(10.0, float(timeout) + 10.0),
+        )
+        out = (proc.stdout or '').strip()
+        if proc.returncode != 0 or 'STARTED=' not in out:
+            detail = out or (proc.stderr or '').strip()
+            raise RuntimeError(f'拉起提权交互式计划任务失败：{detail[:400]}')
+        return {
+            'launched': True,
+            'task_name': task_name,
+            'executable': str(py_exe),
+            'args': list(args),
+        }
+    finally:
+        for fp in (trampoline, driver, reg_log, reg_done):
+            try:
+                fp.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
+def launch_game_in_process(*, timeout: int = 240) -> int:
+    """Launch Silver Palace headless via ok-sp's native LauncherTask (isolated process)."""
+    os.chdir(WORKING_DIR)
+    if Path(sys.executable).name.casefold() == 'pythonw.exe':
+        _redirect_console_log(WORKING_DIR / 'logs' / 'agent_launch_game.log')
+
+    import main as ok_main
+    from src import task_registry as registry
+    from src.windows import game_config
+
+    sys.argv = [str(WORKING_DIR / 'main.py'), '-t', 'LauncherTask', '--headless']
+    config = game_config()
+    config['start_timeout'] = max(30, int(timeout))
+    config['gui'] = None
+    config['my_app'] = ['src.agent_bridge.headless_stub', 'HeadlessPreview']
+    launcher, = registry.entries(registry.LAUNCH)
+    config['onetime_tasks'] = [list(launcher), *config['onetime_tasks']]
+
+    app = ok_main.create_app(config)
+    try:
+        app.start()
+        return 0
+    finally:
+        try:
+            app.quit()
+        except Exception:
+            pass
+
+
+def _maybe_auto_launch_game(
+    root: Path,
+    run_file: Path,
+    *,
+    auto_launch: bool,
+    launch_timeout: int,
+    cancel_file: Path,
+) -> tuple[bool, str | None]:
+    """Auto-launch game via isolated LauncherTask subprocess when no game window is present."""
+    if not auto_launch:
+        return True, None
+    status = _inspect_windows_and_processes()
+    if status.get('game_windows'):
+        return True, None
+    launcher_cfg = Path(root) / 'configs' / 'official_launcher.txt'
+    if not launcher_cfg.is_file():
+        return True, None
+    if cancel_file.exists():
+        return False, 'cancelled'
+
+    import subprocess
+
+    _update_run_file(run_file, {
+        'state': 'launching_game',
+        'summary': '未检测到游戏窗口，正在通过 LauncherTask 自动拉起游戏',
+    })
+    print('未检测到游戏窗口，正在通过 LauncherTask 子进程自动拉起游戏...')
+    py_exe = Path(sys.executable)
+    console_py = py_exe.with_name('python.exe')
+    child_exe = console_py if (py_exe.name.casefold() == 'pythonw.exe' and console_py.is_file()) else py_exe
+    kwargs: dict[str, Any] = {
+        'cwd': str(root),
+        'capture_output': True,
+        'text': True,
+        'encoding': 'utf-8',
+        'errors': 'replace',
+        'timeout': max(45, int(launch_timeout) + 30),
+    }
+    if os.name == 'nt':
+        kwargs['creationflags'] = getattr(subprocess, 'CREATE_NO_WINDOW', 0x08000000)
+
+    try:
+        proc = subprocess.run(
+            [str(child_exe), '-X', 'utf8', str(Path(__file__).resolve()), 'launch-game', '--timeout', str(int(launch_timeout))],
+            **kwargs,
+        )
+    except subprocess.TimeoutExpired:
+        return False, f'自动拉起游戏超时（{int(launch_timeout) + 30}s），请检查官方启动器是否需要登录或更新。'
+    except Exception as exc:
+        return False, f'自动拉起游戏子进程异常：{exc}'
+
+    after = _inspect_windows_and_processes()
+    if after.get('game_windows'):
+        return True, None
+    detail = ((proc.stderr or '') + '\n' + (proc.stdout or '')).strip()[-300:]
+    return False, (
+        f'LauncherTask 结束（rc={proc.returncode}）但仍未检测到游戏窗口'
+        + (f'：{detail}' if detail else '，请检查启动器是否需要登录或更新。')
+    )
+
+
 def run_plan_in_process(
     plan_path: Path,
     *,
@@ -219,6 +428,8 @@ def run_plan_in_process(
     enable_mcp: bool = True,
     mcp_port: int = 8765,
     keep_mcp_alive: bool = False,
+    auto_launch: bool = True,
+    launch_timeout: int = 240,
     console_log: Path | None = None,
 ) -> int:
     os.chdir(WORKING_DIR)
@@ -275,6 +486,33 @@ def run_plan_in_process(
             print(f'检测到最小化游戏窗口，已尝试恢复：{restored}')
     except Exception as exc:
         print(f'恢复最小化游戏窗口时出现警告：{exc}')
+
+    launch_ok, launch_err = _maybe_auto_launch_game(
+        WORKING_DIR,
+        run_file,
+        auto_launch=auto_launch,
+        launch_timeout=launch_timeout,
+        cancel_file=cancel_file,
+    )
+    if not launch_ok:
+        if launch_err == 'cancelled':
+            _update_run_file(run_file, {
+                'state': 'cancelled',
+                'finished_at': _now_iso(),
+                'summary': '自动拉起游戏前收到取消指令，已退出',
+            })
+            _best_effort_prune(run_file)
+            return 0
+        _update_run_file(run_file, {
+            'state': 'failed',
+            'error_type': 'AutoLaunchError',
+            'error': launch_err,
+            'finished_at': _now_iso(),
+            'summary': launch_err or '自动拉起游戏失败',
+        })
+        print(launch_err)
+        _best_effort_prune(run_file)
+        return 1
 
     app_holder: list[Any] = [None]
     stop_watcher = threading.Event()
@@ -678,6 +916,352 @@ def _unclean_exit_summary(run_file: Path, root: Path, pid: int | None) -> dict[s
     return summary
 
 
+_LINE_FULL_TS_RE = re.compile(r'^(\d{4}-\d{2}-\d{2})[ T](\d{2}:\d{2}:\d{2})')
+_LINE_SHORT_TS_RE = re.compile(r'^(\d{2}:\d{2}:\d{2})')
+
+
+def _normalize_since(since: str) -> str:
+    s = (since or '').strip()
+    if not s:
+        return ''
+    # ISO timestamp such as 2026-12-29T16:20:16+08:00 -> 2026-12-29 16:20:16
+    if 'T' in s and len(s) >= 19:
+        return s[:10] + ' ' + s[11:19]
+    if re.fullmatch(r'\d{2}:\d{2}', s):
+        return s + ':00'
+    return s
+
+
+def _filter_lines_since(lines: list[str], since: str) -> list[str]:
+    norm = _normalize_since(since)
+    if not norm:
+        return lines
+    has_date = bool(re.match(r'^\d{4}-\d{2}-\d{2} ', norm))
+    latest_date = ''
+    if not has_date:
+        for ln in reversed(lines):
+            m = _LINE_FULL_TS_RE.match(ln)
+            if m:
+                latest_date = m.group(1)
+                break
+    out: list[str] = []
+    keeping = False
+    for ln in lines:
+        m_full = _LINE_FULL_TS_RE.match(ln)
+        if m_full:
+            d, t = m_full.group(1), m_full.group(2)
+            if has_date:
+                keeping = f'{d} {t}' >= norm
+            else:
+                keeping = (d == latest_date and t >= norm) if latest_date else (t >= norm)
+        else:
+            m_short = _LINE_SHORT_TS_RE.match(ln)
+            if m_short and not has_date:
+                keeping = m_short.group(1) >= norm
+        if keeping:
+            out.append(ln)
+    return out
+
+
+def read_logs(
+    root: Path,
+    *,
+    source: str = 'ok-script',
+    lines: int = 60,
+    pattern: str = '',
+    since: str = '',
+    run_id: str = '',
+    raw: bool = False,
+    max_chars: int = 5000,
+) -> dict[str, Any]:
+    """Read tail lines of ok-sp logs with noise filtering, dupe folding, --since/--run-id, and char cap."""
+    root = Path(root)
+    mapping = {
+        'ok-script': root / 'logs' / 'ok-script.log',
+        'startup': root / 'logs' / 'startup.log',
+        'mcp-daemon': root / 'logs' / 'agent_mcp_daemon.log',
+    }
+    path = mapping.get(source)
+    if path is None:
+        raise ValueError(f'未知日志源 {source!r}，可选：{list(mapping)}')
+
+    eff_since = since.strip()
+    if not eff_since and run_id.strip():
+        rf = root / 'reports' / 'agent' / 'runs' / f'{run_id.strip()}.json'
+        if not rf.is_file():
+            raise ValueError(f'未找到运行记录：{run_id.strip()}')
+        rec = json.loads(rf.read_text(encoding='utf-8'))
+        eff_since = str(rec.get('started_at') or rec.get('created_at') or '')
+
+    fetch_limit = max(1, min(int(lines), 500))
+    scan_bytes = None
+    if eff_since:
+        fetch_limit = 500
+        scan_bytes = 1024 * 1024
+
+    tail = tail_log_lines(
+        path,
+        limit=fetch_limit,
+        pattern=pattern,
+        exclude_noise=(not raw),
+        collapse_dupes=(not raw),
+        max_scan_bytes=scan_bytes,
+    )
+    if eff_since:
+        tail = _filter_lines_since(tail, eff_since)
+    req_lines = max(1, min(int(lines), 500))
+    if len(tail) > req_lines:
+        tail = tail[-req_lines:]
+
+    truncated = False
+    cap = max(200, int(max_chars))
+    kept: list[str] = []
+    total = 0
+    for ln in reversed(tail):
+        add = len(ln) + (1 if kept else 0)
+        if kept and total + add > cap:
+            truncated = True
+            break
+        kept.append(ln)
+        total += add
+    kept.reverse()
+    if len(kept) == 1 and len(kept[0]) > cap:
+        kept[0] = kept[0][-cap:]
+        truncated = True
+
+    out: dict[str, Any] = {
+        'source': source,
+        'path': str(path),
+        'exists': path.is_file(),
+        'count': len(kept),
+        'truncated': truncated,
+        'lines': kept,
+    }
+    if eff_since:
+        out['since'] = _normalize_since(eff_since)
+    return out
+
+
+def preview_plan_steps(root: Path, steps: list[dict[str, Any]]) -> tuple[list[str], list[dict[str, Any]], list[str], int]:
+    """Validate steps without writing any files; return (tasks, previews, warnings, total_max_energy)."""
+    step_tasks: list[str] = []
+    previews: list[dict[str, Any]] = []
+    warnings: list[str] = []
+    daily_auto_training = False
+    has_standalone_training = False
+    total_max_energy = 0
+
+    for idx, step in enumerate(steps, 1):
+        if not isinstance(step, dict) or 'task' not in step:
+            raise ValueError('steps 中每一项都必须是包含 task 字段的对象')
+        canonical = resolve_task_name(step['task'])
+        step_tasks.append(canonical)
+        overrides = step.get('overrides') if 'overrides' in step else step.get('updates')
+        overrides = overrides or {}
+        if overrides:
+            res = apply_task_config(root, canonical, overrides, dry_run=True, include_config=True)
+            cfg = res.get('config') or {}
+            entry: dict[str, Any] = {
+                'index': idx,
+                'task': canonical,
+                'note': str(step.get('note', '')),
+                'changed_keys': res.get('changed_keys', []),
+                'diff': res.get('diff', {}),
+                'estimate': res.get('estimate'),
+            }
+        else:
+            res = get_task_config(root, canonical, include_estimate=True)
+            cfg = res.get('config') or {}
+            entry = {
+                'index': idx,
+                'task': canonical,
+                'note': str(step.get('note', '')),
+                'changed_keys': [],
+                'estimate': res.get('estimate'),
+            }
+        if canonical == 'DailyUnifiedTask' and cfg.get('自动历练') is True:
+            daily_auto_training = True
+        if canonical == 'TrainingTask':
+            has_standalone_training = True
+        est = entry.get('estimate')
+        if isinstance(est, dict):
+            me = est.get('max_energy')
+            if isinstance(me, int) and me > 0:
+                total_max_energy += me
+            if est.get('reason'):
+                intentional_daily_off = (
+                    canonical == 'DailyUnifiedTask'
+                    and est['reason'] == '历练未启用'
+                    and (
+                        overrides.get('自动历练') is False
+                        or (('only_modules' in overrides or 'skip_modules' in overrides) and cfg.get('自动历练') is False)
+                    )
+                )
+                if not intentional_daily_off:
+                    warnings.append(f'第 {idx} 步 ({canonical}) 预检提示：{est["reason"]}')
+        previews.append(entry)
+
+    if daily_auto_training and has_standalone_training:
+        warnings.append('计划中同时开启了一键日常内的「自动历练」与独立的「TrainingTask」，请确认不会重复刷本或超支精力。')
+    return step_tasks, previews, warnings, total_max_energy
+
+
+def _execute_plan_command(
+    root: Path,
+    steps: list[dict[str, Any]],
+    *,
+    dry_run: bool = False,
+    max_energy: int | None = None,
+    wait: bool = True,
+    wait_timeout: float = 900.0,
+    continue_on_error: bool = True,
+    restore_configs_after: bool = True,
+    auto_launch: bool = True,
+    launch_timeout: int = 240,
+    gui: bool = False,
+    enable_mcp: bool = True,
+    mcp_port: int = 8765,
+    keep_mcp_alive: bool = False,
+) -> tuple[int, dict[str, Any]]:
+    norm_steps: list[dict[str, Any]] = []
+    for idx, step in enumerate(steps, 1):
+        if not isinstance(step, dict) or 'task' not in step:
+            raise ValueError(f'第 {idx} 步必须包含 task 字段')
+        ov = step.get('overrides') if 'overrides' in step else step.get('updates')
+        norm_steps.append({
+            'task': step['task'],
+            'overrides': ov or {},
+            'note': str(step.get('note', '')),
+        })
+
+    step_tasks, previews, warnings, total_max_energy = preview_plan_steps(root, norm_steps)
+    pending = blocking_pending_for_tasks(root, step_tasks)
+    oksp_procs = list_oksp_processes()
+
+    if dry_run:
+        would_start = (not pending['has_pending']) and (not oksp_procs)
+        out: dict[str, Any] = {
+            'dry_run': True,
+            'would_start': would_start,
+            'total_max_energy': total_max_energy,
+            'steps': previews,
+            'warnings': warnings,
+        }
+        if max_energy is not None and total_max_energy > max_energy:
+            out['would_start'] = False
+            out['reason'] = 'max_energy_exceeded'
+            out['max_energy_limit'] = max_energy
+        elif pending['has_pending']:
+            out['reason'] = 'pending_records_present'
+            out['pending'] = pending
+        elif oksp_procs:
+            out['reason'] = 'oksp_already_running'
+            out['oksp_processes'] = oksp_procs
+        if pending.get('scoped_ignored'):
+            out['scoped_ignored_pending'] = pending['scoped_ignored']
+        return 0, out
+
+    if pending['has_pending']:
+        return 2, {
+            'started': False,
+            'reason': 'pending_records_present',
+            'message': f'检测到 {pending["count"]} 笔影响目标任务的待核验记录，已拦截启动。',
+            'pending': pending,
+        }
+    if oksp_procs:
+        return 2, {
+            'started': False,
+            'reason': 'oksp_already_running',
+            'message': '检测到已有 ok-sp 实例在运行，请先等待其结束或执行 stop。',
+            'oksp_processes': oksp_procs,
+        }
+    if max_energy is not None and (total_max_energy > max_energy or warnings):
+        return 2, {
+            'started': False,
+            'reason': 'safety_cap_or_warning',
+            'total_max_energy': total_max_energy,
+            'max_energy_limit': max_energy,
+            'warnings': warnings,
+            'steps': previews,
+        }
+
+    built = build_plan_file(
+        root,
+        norm_steps,
+        continue_on_error=continue_on_error,
+        restore_configs_after=restore_configs_after,
+    )
+    runner_args = ['run-plan', '--plan', built['plan_path'], '--mcp-port', str(int(mcp_port))]
+    if gui:
+        runner_args.append('--gui')
+    if not enable_mcp:
+        runner_args.append('--no-mcp')
+    if keep_mcp_alive and enable_mcp and not gui:
+        runner_args.append('--keep-mcp-alive')
+    if not auto_launch:
+        runner_args.append('--no-auto-launch')
+    if int(launch_timeout) != 240:
+        runner_args.extend(['--launch-timeout', str(int(launch_timeout))])
+
+    launched = launch_elevated_runner(runner_args, working_dir=root, gui=gui)
+    try:
+        update_run_meta(Path(built['run_file']), {
+            'state': 'launching',
+            'summary': '已拉起提权计划任务，等待连接游戏窗口',
+        })
+    except Exception:
+        pass
+
+    if not wait:
+        payload: dict[str, Any] = {
+            'started': True,
+            'waited': False,
+            **built,
+            **launched,
+            'auto_launch': auto_launch,
+            'restore_configs_after': restore_configs_after,
+        }
+        if pending.get('scoped_ignored'):
+            payload['scoped_ignored_pending'] = pending['scoped_ignored']
+        return 0, payload
+
+    rc, summary = wait_for_run(root, built['run_id'], timeout=wait_timeout)
+    out = {'started': True, 'waited': True, **summary}
+    if pending.get('scoped_ignored'):
+        out['scoped_ignored_pending'] = pending['scoped_ignored']
+    return rc, out
+
+
+def _parse_kv_override(raw: str) -> tuple[str, Any]:
+    if '=' not in raw:
+        raise ValueError(f'--set 参数格式应为 key=value，收到：{raw!r}')
+    key, val = raw.split('=', 1)
+    key = key.strip()
+    if not key:
+        raise ValueError(f'--set 参数键名不能为空：{raw!r}')
+    val_strip = val.strip()
+    try:
+        parsed = json.loads(val_strip)
+    except ValueError:
+        parsed = val
+    return key, parsed
+
+
+def _parse_csv_list(raw: str | None) -> list[str] | None:
+    if raw is None:
+        return None
+    return [part.strip() for part in raw.split(',') if part.strip()]
+
+
+def _parse_region(raw: str | None) -> list[int] | None:
+    if not raw:
+        return None
+    parts = [p.strip() for p in raw.split(',')]
+    if len(parts) != 4:
+        raise ValueError(f'--region 必须是 x,y,w,h 四个整数，收到：{raw!r}')
+    return [int(p) for p in parts]
+
+
 def wait_for_run(root: Path, run_id: str = '', *, timeout: float = 600.0) -> tuple[int, dict[str, Any]]:
     """Block efficiently via OS kernel events (process handle + directory change) until run finishes."""
     root = Path(root)
@@ -778,7 +1362,7 @@ def wait_for_run(root: Path, run_id: str = '', *, timeout: float = 600.0) -> tup
                                 rec = rec2
                             if rec.get('state') in TERMINAL_STATES:
                                 continue
-                            if rec.get('state') in ('running', 'connecting', 'launching'):
+                            if rec.get('state') in ('running', 'connecting', 'launching', 'launching_game'):
                                 return 1, _unclean_exit_summary(run_file, root, new_pid)
 
             handles = []
@@ -808,7 +1392,7 @@ def wait_for_run(root: Path, run_id: str = '', *, timeout: float = 600.0) -> tup
                     rec = rec3
                 if rec.get('state') in TERMINAL_STATES:
                     continue
-                if rec.get('state') in ('running', 'connecting', 'launching'):
+                if rec.get('state') in ('running', 'connecting', 'launching', 'launching_game'):
                     return 1, _unclean_exit_summary(run_file, root, h_proc_pid)
             elif dir_idx is not None and rc == win32event.WAIT_OBJECT_0 + dir_idx:
                 try:
@@ -832,12 +1416,36 @@ def wait_for_run(root: Path, run_id: str = '', *, timeout: float = 600.0) -> tup
                 pass
 
 
+def _add_plan_exec_flags(p: argparse.ArgumentParser) -> None:
+    p.add_argument('--dry-run', action='store_true')
+    p.add_argument('--max-energy', type=int, default=None, help='Safety cap; abort with preview if max_energy exceeds limit or warnings exist')
+    wait_grp = p.add_mutually_exclusive_group()
+    wait_grp.add_argument('--wait', dest='wait', action='store_true', default=True)
+    wait_grp.add_argument('--no-wait', dest='wait', action='store_false')
+    p.add_argument('--wait-timeout', type=float, default=900.0)
+    err_grp = p.add_mutually_exclusive_group()
+    err_grp.add_argument('--continue-on-error', dest='continue_on_error', action='store_true', default=True)
+    err_grp.add_argument('--stop-on-error', dest='continue_on_error', action='store_false')
+    rst_grp = p.add_mutually_exclusive_group()
+    rst_grp.add_argument('--restore-configs', dest='restore_configs', action='store_true', default=True)
+    rst_grp.add_argument('--no-restore-configs', dest='restore_configs', action='store_false')
+    al_grp = p.add_mutually_exclusive_group()
+    al_grp.add_argument('--auto-launch', dest='auto_launch', action='store_true', default=True)
+    al_grp.add_argument('--no-auto-launch', dest='auto_launch', action='store_false')
+    p.add_argument('--launch-timeout', type=int, default=240)
+    p.add_argument('--gui', action='store_true')
+    p.add_argument('--no-mcp', action='store_true')
+    p.add_argument('--mcp-port', type=int, default=8765)
+    p.add_argument('--keep-mcp-alive', action='store_true')
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog='oksp-agent-runner')
     parser.add_argument('--pretty', action='store_true', help='Pretty-print JSON output with indent=2')
     sub = parser.add_subparsers(dest='cmd', required=True)
 
-    sub.add_parser('status')
+    p_status = sub.add_parser('status')
+    p_status.add_argument('--full', action='store_true', help='Include historical daily reports, 5 agent runs, and error screenshots')
 
     p_cat = sub.add_parser('catalog')
     p_cat.add_argument('--task', default='', help='Task name or alias for single-task schema')
@@ -856,12 +1464,97 @@ def main(argv: list[str] | None = None) -> int:
     p_set.add_argument('--dry-run', action='store_true')
     p_set.add_argument('--include-config', action='store_true', help='Include full merged config object in output')
 
+    p_run_flat = sub.add_parser('run', help='Ergonomic flat-flag single-task launch + atomic wait')
+    p_run_flat.add_argument('task', help='Task class name or alias (e.g. daily, training, hotel, vine)')
+    p_run_flat.add_argument('--only', default=None, help='DailyUnifiedTask only_modules (comma-separated)')
+    p_run_flat.add_argument('--skip', default=None, help='DailyUnifiedTask skip_modules (comma-separated)')
+    p_run_flat.add_argument('--dungeon', default=None)
+    p_run_flat.add_argument('--all-dungeons', default=None, help='Comma-separated dungeon list for DailyUnifiedTask all-consume mode')
+    p_run_flat.add_argument('--rate', default=None)
+    p_run_flat.add_argument('--rounds', type=int, default=None)
+    p_run_flat.add_argument('--budget', type=int, default=None)
+    p_run_flat.add_argument('--potions', type=int, default=None)
+    p_run_flat.add_argument('--reserve', type=int, default=None)
+    se_grp = p_run_flat.add_mutually_exclusive_group()
+    se_grp.add_argument('--spend-energy', dest='spend_energy', action='store_true', default=None)
+    se_grp.add_argument('--no-spend-energy', dest='spend_energy', action='store_false', default=None)
+    ug_grp = p_run_flat.add_mutually_exclusive_group()
+    ug_grp.add_argument('--use-goal', dest='use_goal', action='store_true', default=None)
+    ug_grp.add_argument('--no-use-goal', dest='use_goal', action='store_false', default=None)
+    p_run_flat.add_argument('--timeout', type=int, default=None)
+    p_run_flat.add_argument('--set', dest='set_items', action='append', default=[], help='Extra override key=value (repeatable)')
+    p_run_flat.add_argument('--json', dest='updates_json', default=None, help='Extra JSON overrides string or "-" for stdin')
+    p_run_flat.add_argument('--json-file', dest='updates_json_file', default=None, help='Extra UTF-8 JSON overrides file')
+    p_run_flat.add_argument('--note', default='')
+    _add_plan_exec_flags(p_run_flat)
+
+    p_plan = sub.add_parser('plan', help='Multi-step plan launch + atomic wait')
+    p_plan_src = p_plan.add_mutually_exclusive_group(required=True)
+    p_plan_src.add_argument('--stdin', action='store_true', help='Read steps JSON array from stdin')
+    p_plan_src.add_argument('--json', dest='steps_json', help='Steps JSON array string')
+    p_plan_src.add_argument('--file', dest='steps_file', help='Path to a UTF-8 JSON file containing steps array')
+    _add_plan_exec_flags(p_plan)
+
+    p_logs = sub.add_parser('logs', help='Tail ok-sp logs with noise filtering, --since/--run-id, and char cap')
+    p_logs.add_argument('--source', default='ok-script', choices=('ok-script', 'startup', 'mcp-daemon'))
+    p_logs.add_argument('--lines', type=int, default=60)
+    p_logs.add_argument('--grep', default='', dest='pattern')
+    p_logs.add_argument('--since', default='')
+    p_logs.add_argument('--run-id', default='')
+    p_logs.add_argument('--raw', action='store_true')
+    p_logs.add_argument('--max-chars', type=int, default=5000)
+
+    p_stop = sub.add_parser('stop', help='Gracefully stop running ok-sp plan or native MCP runtime')
+    p_stop.add_argument('--reason', default='Agent requested graceful stop')
+    p_stop.add_argument('--run-id', default='')
+    p_stop.add_argument('--force', action='store_true')
+
+    p_dev = sub.add_parser('dev', help='Interact with ok-script native LocalMcpServer')
+    dev_sub = p_dev.add_subparsers(dest='dev_cmd', required=True)
+
+    p_dev_start = dev_sub.add_parser('start')
+    p_dev_start.add_argument('--gui', action='store_true')
+    p_dev_start.add_argument('--connect', action='store_true')
+    p_dev_start.add_argument('--port', type=int, default=8765)
+    p_dev_start.add_argument('--wait-seconds', type=int, default=18)
+
+    p_dev_probe = dev_sub.add_parser('probe')
+    p_probe_src = p_dev_probe.add_mutually_exclusive_group(required=True)
+    p_probe_src.add_argument('--code', dest='code')
+    p_probe_src.add_argument('--stdin', action='store_true')
+    p_probe_src.add_argument('--file', dest='code_file')
+    p_dev_probe.add_argument('--wait-seconds', type=int, default=30)
+    p_dev_probe.add_argument('--capture', action='store_true')
+    p_dev_probe.add_argument('--max-width', type=int, default=1280)
+    p_dev_probe.add_argument('--format', default='webp', dest='fmt')
+    p_dev_probe.add_argument('--quality', type=int, default=80)
+    p_dev_probe.add_argument('--max-log-chars', type=int, default=2000)
+
+    p_dev_shot = dev_sub.add_parser('screenshot')
+    p_dev_shot.add_argument('--region', default=None, help='x,y,w,h crop box')
+    p_dev_shot.add_argument('--max-width', type=int, default=1280)
+    p_dev_shot.add_argument('--format', default='webp', dest='fmt')
+    p_dev_shot.add_argument('--quality', type=int, default=80)
+    p_dev_shot.add_argument('--if-changed-since', default='')
+    p_dev_shot.add_argument('--out', default=None)
+
+    p_dev_reload = dev_sub.add_parser('reload')
+    p_dev_reload.add_argument('--tasks', default=None, help='Comma-separated task IDs')
+    p_dev_reload.add_argument('--wait-seconds', type=int, default=15)
+
+    dev_sub.add_parser('tasks')
+
     p_run = sub.add_parser('run-plan')
     p_run.add_argument('--plan', required=True)
     p_run.add_argument('--gui', action='store_true')
     p_run.add_argument('--no-mcp', action='store_true')
     p_run.add_argument('--mcp-port', type=int, default=8765)
     p_run.add_argument('--keep-mcp-alive', action='store_true')
+    p_run.add_argument('--no-auto-launch', action='store_true')
+    p_run.add_argument('--launch-timeout', type=int, default=240)
+
+    p_launch_game = sub.add_parser('launch-game')
+    p_launch_game.add_argument('--timeout', type=int, default=240)
 
     p_mcp = sub.add_parser('serve-mcp')
     p_mcp.add_argument('--headless', action='store_true')
@@ -881,7 +1574,7 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.cmd == 'status':
         with contextlib.redirect_stdout(sys.stderr):
-            payload = inspect_status(WORKING_DIR)
+            payload = inspect_status(WORKING_DIR, brief=not args.full)
         _emit_json(payload, pretty=args.pretty)
         return 0
     if args.cmd == 'catalog':
@@ -916,6 +1609,196 @@ def main(argv: list[str] | None = None) -> int:
             )
         _emit_json(payload, pretty=args.pretty)
         return 0
+    if args.cmd == 'run':
+        overrides: dict[str, Any] = {}
+        if args.updates_json_file:
+            overrides.update(json.loads(Path(args.updates_json_file).read_text(encoding='utf-8-sig')))
+        elif args.updates_json == '-':
+            overrides.update(json.loads(sys.stdin.buffer.read().decode('utf-8-sig')))
+        elif args.updates_json:
+            overrides.update(json.loads(args.updates_json))
+        for item in args.set_items:
+            k, v = _parse_kv_override(item)
+            overrides[k] = v
+        if args.only is not None:
+            overrides['only_modules'] = _parse_csv_list(args.only)
+        if args.skip is not None:
+            overrides['skip_modules'] = _parse_csv_list(args.skip)
+        if args.dungeon is not None:
+            overrides['dungeon'] = args.dungeon
+        if args.all_dungeons is not None:
+            overrides['all_dungeons'] = _parse_csv_list(args.all_dungeons)
+        if args.rate is not None:
+            overrides['rate'] = args.rate
+        if args.rounds is not None:
+            overrides['rounds'] = args.rounds
+        if args.budget is not None:
+            overrides['budget'] = args.budget
+        if args.potions is not None:
+            overrides['potions'] = args.potions
+        if args.reserve is not None:
+            overrides['reserve'] = args.reserve
+        if args.spend_energy is not None:
+            overrides['spend_energy'] = args.spend_energy
+        if args.use_goal is not None:
+            overrides['use_goal'] = args.use_goal
+        if args.timeout is not None:
+            overrides['timeout'] = args.timeout
+        steps = [{'task': args.task, 'overrides': overrides, 'note': args.note}]
+        with contextlib.redirect_stdout(sys.stderr):
+            rc, payload = _execute_plan_command(
+                WORKING_DIR,
+                steps,
+                dry_run=args.dry_run,
+                max_energy=args.max_energy,
+                wait=args.wait,
+                wait_timeout=args.wait_timeout,
+                continue_on_error=args.continue_on_error,
+                restore_configs_after=args.restore_configs,
+                auto_launch=args.auto_launch,
+                launch_timeout=args.launch_timeout,
+                gui=args.gui,
+                enable_mcp=not args.no_mcp,
+                mcp_port=args.mcp_port,
+                keep_mcp_alive=args.keep_mcp_alive,
+            )
+        _emit_json(payload, pretty=args.pretty)
+        return rc
+    if args.cmd == 'plan':
+        if args.steps_file:
+            raw_steps = Path(args.steps_file).read_text(encoding='utf-8-sig')
+        elif args.stdin or args.steps_json == '-':
+            raw_steps = sys.stdin.buffer.read().decode('utf-8-sig')
+        else:
+            raw_steps = args.steps_json
+        steps = json.loads(raw_steps)
+        if not isinstance(steps, list):
+            raise ValueError('plan 输入必须是 JSON 步骤数组 [...]')
+        with contextlib.redirect_stdout(sys.stderr):
+            rc, payload = _execute_plan_command(
+                WORKING_DIR,
+                steps,
+                dry_run=args.dry_run,
+                max_energy=args.max_energy,
+                wait=args.wait,
+                wait_timeout=args.wait_timeout,
+                continue_on_error=args.continue_on_error,
+                restore_configs_after=args.restore_configs,
+                auto_launch=args.auto_launch,
+                launch_timeout=args.launch_timeout,
+                gui=args.gui,
+                enable_mcp=not args.no_mcp,
+                mcp_port=args.mcp_port,
+                keep_mcp_alive=args.keep_mcp_alive,
+            )
+        _emit_json(payload, pretty=args.pretty)
+        return rc
+    if args.cmd == 'logs':
+        with contextlib.redirect_stdout(sys.stderr):
+            payload = read_logs(
+                WORKING_DIR,
+                source=args.source,
+                lines=args.lines,
+                pattern=args.pattern,
+                since=args.since,
+                run_id=args.run_id,
+                raw=args.raw,
+                max_chars=args.max_chars,
+            )
+        _emit_json(payload, pretty=args.pretty)
+        return 0
+    if args.cmd == 'stop':
+        from src.agent_bridge import dev_client
+
+        with contextlib.redirect_stdout(sys.stderr):
+            payload = dev_client.stop_running(
+                WORKING_DIR,
+                reason=args.reason,
+                run_id=args.run_id,
+                force=args.force,
+            )
+        _emit_json(payload, pretty=args.pretty)
+        return 0
+    if args.cmd == 'dev':
+        from src.agent_bridge import dev_client
+
+        with contextlib.redirect_stdout(sys.stderr):
+            if args.dev_cmd == 'start':
+                existing = discover_local_mcp_servers([WORKING_DIR])
+                if existing:
+                    payload = {
+                        'already_running': True,
+                        'servers': [{'url': s['url'], 'pid': s['pid']} for s in existing],
+                    }
+                    rc = 0
+                else:
+                    s_args = ['serve-mcp', '--port', str(int(args.port))]
+                    if not args.gui:
+                        s_args.append('--headless')
+                    if args.connect:
+                        s_args.append('--connect')
+                    launched = launch_elevated_runner(s_args, working_dir=WORKING_DIR, gui=args.gui)
+                    deadline = time.monotonic() + max(3, min(int(args.wait_seconds), 60))
+                    found: list[dict[str, Any]] = []
+                    while time.monotonic() < deadline:
+                        found = discover_local_mcp_servers([WORKING_DIR])
+                        if found:
+                            break
+                        time.sleep(0.5)
+                    if found:
+                        payload = {
+                            'started': True,
+                            **launched,
+                            'servers': [{'url': s['url'], 'pid': s['pid']} for s in found],
+                        }
+                        rc = 0
+                    else:
+                        payload = {
+                            'started': False,
+                            'message': f'已拉起进程，但在 {args.wait_seconds} 秒内未发现原生 MCP 连接文件，请检查 logs/ok-script.log 与 logs/agent_mcp_daemon.log',
+                            **launched,
+                        }
+                        rc = 1
+            elif args.dev_cmd == 'probe':
+                if args.code_file:
+                    src_code = Path(args.code_file).read_text(encoding='utf-8-sig')
+                elif args.stdin:
+                    src_code = sys.stdin.buffer.read().decode('utf-8-sig')
+                else:
+                    src_code = args.code
+                payload = dev_client.run_code(
+                    WORKING_DIR,
+                    src_code,
+                    wait_seconds=args.wait_seconds,
+                    capture_after=args.capture,
+                    capture_max_width=args.max_width,
+                    capture_format=args.fmt,
+                    capture_quality=args.quality,
+                    max_log_chars=args.max_log_chars,
+                )
+                rc = 0 if (payload.get('run') or {}).get('state') == 'succeeded' else 1
+            elif args.dev_cmd == 'screenshot':
+                payload = dev_client.live_screenshot(
+                    WORKING_DIR,
+                    region=_parse_region(args.region),
+                    max_width=args.max_width,
+                    fmt=args.fmt,
+                    quality=args.quality,
+                    if_changed_since=args.if_changed_since,
+                    out_path=args.out,
+                )
+                rc = 0
+            elif args.dev_cmd == 'reload':
+                t_ids = _parse_csv_list(args.tasks)
+                payload = dev_client.reload_tasks(WORKING_DIR, t_ids, wait_seconds=args.wait_seconds)
+                rc = 0 if (payload.get('reload') or {}).get('state') == 'succeeded' else 1
+            elif args.dev_cmd == 'tasks':
+                payload = dev_client.list_runtime_tasks(WORKING_DIR)
+                rc = 0
+            else:
+                return 1
+        _emit_json(payload, pretty=args.pretty)
+        return rc
     if args.cmd == 'run-plan':
         return run_plan_in_process(
             Path(args.plan),
@@ -923,7 +1806,11 @@ def main(argv: list[str] | None = None) -> int:
             enable_mcp=not args.no_mcp,
             mcp_port=args.mcp_port,
             keep_mcp_alive=args.keep_mcp_alive,
+            auto_launch=not args.no_auto_launch,
+            launch_timeout=args.launch_timeout,
         )
+    if args.cmd == 'launch-game':
+        return launch_game_in_process(timeout=args.timeout)
     if args.cmd == 'serve-mcp':
         return serve_mcp_in_process(
             gui=not args.headless,

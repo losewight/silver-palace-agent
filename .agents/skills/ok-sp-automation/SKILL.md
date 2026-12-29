@@ -7,10 +7,10 @@ description: >-
   boundaries, testing, and template/doc maintenance. Activate for any ok-sp task.
 ---
 
-# ok-sp 唯一权威文档（使用与维护 · SSoT）
+# ok-sp 唯一权威文档（CLI-First · 使用与维护 · SSoT）
 
-> **SSoT 声明**：本文件（`D:\ok-sp\.agents\skills\ok-sp-automation\SKILL.md`）是 `ok-sp`（`D:\ok-sp`）的**唯一权威文档**，统一覆盖**日常使用**（自然语言编排、执行、监控、排障、待核验处理）与**项目维护**（二开、合并上游、修 Bug、架构边界、测试、模板与文档同步）。
-> 本项目**完全由大模型全权操作与维护，完全自动化，用户只用自然语言描述**（OK 原生界面仅为底层宿主与人工备用）。`AGENTS.md`、`CLAUDE.md`、`.github/copilot-instructions.md`、`context/*` 及全局存根 `%USERPROFILE%\.gemini\config\skills\ok-sp-automation\SKILL.md`、`%USERPROFILE%\.claude\skills\ok-sp-automation\SKILL.md` 均不构成第二套规范；**任何冲突一律以本文件为准**。
+> **SSoT 声明**：本文件（`D:\ok-sp\.agents\skills\ok-sp-automation\SKILL.md`）是 `ok-sp`（`D:\ok-sp`）的**唯一权威文档**，统一覆盖**日常使用**与**项目维护**。
+> 本项目已收口为 **CLI-First（单一仓库内 CLI，零外部 MCP、零 stale 缓存）**，**完全由大模型全权操作与维护，用户只用自然语言描述**。`AGENTS.md`、`CLAUDE.md`、`.github/copilot-instructions.md`、`context/*` 及全局存根均不构成第二套规范；**任何冲突一律以本文件为准**。
 
 ## 0. 运营授权、待核验与不可省略的底线
 
@@ -22,63 +22,59 @@ description: >-
 4. **待核验记录（证据核验 + 单次告知）**：
    - 严禁盲删、盲改或绕过 `configs/daily-pending*.json`、`configs/estate-pending.txt` 及保护锁（`daily-pending-blocked-*.json` / `daily-pending-archiving-*.json`）。
    - 先核查 JSON + 日志 + `final_screenshot` / 错误截图：
-     - **已证实未发生领奖/扣费**（如仅点导航键打开突破页、零领奖输入）：经受支持 CLI 归档并继续：
-       `& 'D:\ok-sp\python\python.exe' -X utf8 -m src.agent_bridge.runner archive-pending --file <file_name> --confirmed`
+     - **已证实未发生领奖/扣费**（或已通过终态图证实动作已完成且锁为误报）：经受支持 CLI 归档并继续：
+       `.\oksp.ps1 archive-pending --file <file_name> --confirmed`
      - **证据不足或结果不明**：**保留锁定不伪造归档**；`blocks_all_inputs: false` 的分项锁不阻断其他模块。
-   - 同一笔记录**只通知用户一次**，后续轮次静默沿用结论。
-   - 上游 `#618/#625` 起，有效局内 `vine_shop` 属于 `_IN_GAME_SCOPES`，不阻断一键日常编排，由 `VineTask` 局内持有/归档（勿盲删）。
-5. **自然语言授权与默认保护**：收到“刷日常/清体力/刷本/修好再测”后直接预检、校验、执行、监控与核验；未提消费保持免费模式，已明确授权消费时先 `dry_run` 校验再执行；不得未经授权买资源或升级地产；默认 `restore_configs_after=True`。
+   - 同一笔记录**只通知用户一次**，后续轮次静默沿用结论。有效局内 `vine_shop` 属于 `_IN_GAME_SCOPES`，不阻断一键日常编排。
+5. **自然语言授权与默认保护**：收到“刷日常/清体力/刷本/修好再测”后直接预检、校验、执行、监控与核验；未提消费保持免费模式，明确授权消费时先 `--dry-run` 或 `--max-energy <N>` 校验再执行；默认 `--restore-configs`（`True`）、`--continue-on-error`（`True`）、`--auto-launch`（`True`）。
 
-## 1. 环境与工具（基线：`v0.0.41+ / 3491e58`，11 个 `MANUAL_TASKS`）
+## 1. 环境与 CLI 入口（基线：`v0.0.41+ / 3491e58`，11 个 `MANUAL_TASKS`）
 
-- 工作目录：`D:\ok-sp`；**必须使用项目内嵌 Python**：`D:\ok-sp\python\python.exe`（3.12.10，含 `ok-script 3.0.26`、`mcp`、`cv2`、`onnxocr-ppocrv6`、`pywin32`、`openvino`）。勿用系统 `py -3`（3.14.4 会在 `test_architecture` 报 `__conditional_annotations__` 伪错）。
-- **MCP `ok-sp`**（首选）：`oksp_status` / `oksp_catalog` / `oksp_get_config` / `oksp_read_logs` / `oksp_configure` / `oksp_run_plan` / `oksp_poll_run` / `oksp_wait_run` / `oksp_stop` / `oksp_start_dev_runtime` / `oksp_live_screenshot` / `oksp_list_runtime_tasks` / `oksp_reload_tasks` / `oksp_run_code`。
-- **CLI 回退**（MCP 陈旧或受限时必读）：[references/cli-fallback.md](references/cli-fallback.md)。
+- 工作目录：`D:\ok-sp`；**必须使用项目内嵌 Python**：`D:\ok-sp\python\python.exe`（3.12.10）。勿用系统 `py -3`（3.14.4 会在 `test_architecture` 报 `__conditional_annotations__` 伪错）。
+- 统一入口：`.\oksp.ps1 <cmd>`（自动切 UTF-8 管道编码并调用 `D:\ok-sp\python\python.exe -X utf8 -m src.agent_bridge.runner`）；外部 `ok-sp` MCP 已退役归档（备份见 `%USERPROFILE%\.gemini\config\mcp_servers\ok-sp-agent` 标签 `backup/pre-cli-first-20261229`）。
 
-## 2. 日常使用 4 步工作流
+### 命令速查表
 
-### Step 1: Preflight（`oksp_status()`）
-1. **Stale MCP 检查**：若 `mcp_bridge.stale == true`、缺 `mcp_bridge` 或 `ok_sp_version` 落后于 `src/config.py`，提醒用户重启 `ok-sp` MCP 一次，并立即按 [references/cli-fallback.md](references/cli-fallback.md) 走新鲜 CLI。
-2. **待核验门禁**：按 §0.4 处理；`blocks_all_inputs: true` 绝不绕过。
-3. **单实例与窗口检查**：`oksp_processes` 非空先确认归属再决定是否 `oksp_stop`；`game_windows[0].minimized` 或 `client_width == 0` 时先在交互式桌面 `SW_RESTORE` 恢复窗口。
+| 场景 | 命令（`.\oksp.ps1 ...`） |
+| :--- | :--- |
+| **极简预检（<800B）** | `.\oksp.ps1 status`（含历史报告/错图加 `--full`） |
+| **任务与副本掉落目录** | `.\oksp.ps1 catalog --summary`（含 `training_drops`；单任务 `--task <name> [--verbose]`） |
+| **一键日常 + 清空体力** | `.\oksp.ps1 run daily --all-dungeons 英雄的道路 --spend-energy --timeout 1200` |
+| **日常跳过/仅跑指定模块** | `.\oksp.ps1 run daily --skip estate,assist --all-dungeons 英雄的道路 --spend-energy` / `.\oksp.ps1 run daily --only roam --timeout 180` |
+| **单本固定倍率刷历练** | `.\oksp.ps1 run training --dungeon 英雄的道路 --rate 2x --rounds 4 --spend-energy`（自动算预算 240、关 `use_goal`） |
+| **消费预览 / 硬上限保护** | 加 `--dry-run` 只预检；或加 `--max-energy 240`（超限或有 `warnings` 直接拦截） |
+| **多步串联（零转义 stdin）** | `@'[{"task":"training","overrides":{"dungeon":"英雄的道路","rate":"2x","rounds":4,"spend_energy":true}},{"task":"daily","overrides":{"only_modules":["roam"],"timeout":180}}]'@ \| .\oksp.ps1 plan --stdin` |
+| **日志检索（防爆上下文）** | `.\oksp.ps1 logs --run-id <rid> --lines 80 --max-chars 5000`（支持 `--since HH:MM:SS`、`--grep <regex>`、`--source startup\|mcp-daemon`、`--raw`） |
+| **归档已核验待核验锁** | `.\oksp.ps1 archive-pending --file <file_name> --confirmed` |
+| **优雅停止 / 强停** | `.\oksp.ps1 stop [--run-id <rid>] [--force]` |
+| **实时调试（dev）** | `dev start [--gui] [--connect]` → `dev probe --code "..." [--capture]` → `dev screenshot [--region x,y,w,h]` → `dev reload [--tasks ...]` → `dev tasks` |
 
-### Step 2: Plan（以 `oksp_catalog()` 为实时源）
-不要硬背副本名或字段边界，直接调 `oksp_catalog()` 或 `oksp_catalog(task="<任务或别名>", verbose=True)` 获取全部 **11** 个 `MANUAL_TASKS`：
+> **`dev probe` 约定**：`self` 为 `BaseTask`（常用 `self.frame`、`self.ocr()`、`get_task('<Task>')`）。**最后一行表达式 `repr` 直接写入 `result`，且 `print()` 日志自动内联在 `log_tail`**（无需再单独 `read_file(run.log)`）；加 `--capture` 同轮顺手保存 `1280px WebP` 并返路径。
 
-| 用户意图 | 任务类 | 关键提示 / 新基线注意事项 |
-| :--- | :--- | :--- |
-| 一键日常（地产/协助/邮件/声望/成就/漫游/行令） | `DailyUnifiedTask` | 后接独立 `TrainingTask` 时设 `自动历练: false` |
-| **一键日常 + 清空全部体力（推荐）** | `DailyUnifiedTask` | `all_dungeons: ["<副本名>"]`, `允许消耗精力领奖: true`（60 优先、尾数 30）；**注意**：`按培养目标选副本` 默认 `True`，`仅显示当前危情等级所需材料` 默认 `True`（**会同步修改游戏内设置且结束后不改回**）；指定副本刷本时须确保 `按培养目标选副本: false` |
-| 刷单本 / 队列历练（固定倍率） | `TrainingTask` | `dungeon` 或 `queue` + `rate: "单倍"\|"双倍"`（**不支持** `"自动选择"`） |
-| 重案回顾 / 限时战斗 / 悬赏 / 狼人 | `WeeklyReviewTask` / `CombatTask` / `BountyTask` / `StreetHuntTask` | `WeeklyReviewTask` 含独立战斗开关（`attack/parry/dodge/finish`）；`BountyTask`/`StreetHuntTask` 含 `minimap_lock` 开关 |
-| 自动采集（实验） | `GatherTask` | **仅前台运行**（不支持子会话），自录路线沿途捡材料；含 `采集路线`、`起点巡逻点`、`录一条新路线`、`轮数`、`minimap_lock` 开关 |
-| 咖啡工坊 / 速清 / 红藤秘弈 / 旅馆 | `CoffeeTask` / `CoffeeIdleTask` / `VineTask` / `HotelTask` | `HotelTask`：`自动放支援技` 默认 `True`（轮盘连续 2 次未见能量下降该房间自动停用退避），`'大招 Q'`/`'技能 E'` 已开放，`自动续打下一难度` 默认 `False`；`VineTask`：含 `MC`/`E_s`/`高分稳过`、`快速连选多张牌` 与 `#618` 商店作用域 |
+## 2. 日常使用 3 步原子工作流（零忘等）
 
-多任务串联放入同一 `steps`；有互不影响的分项锁时可设 `continue_on_error=True`。
+1. **Preflight**：跑 `.\oksp.ps1 status`（确认 `pending` 与 `oksp_processes`）+ 按需 `catalog --summary`（`training_drops` 直接查副本掉落，不必联网猜）。
+2. **Launch + Wait（原子单命令，严禁拆步）**：
+   - `run` 和 `plan` 默认 **`--wait` + `--auto-launch` + `--restore-configs` + `--continue-on-error`**（内置临时交互式最高权限计划任务脱离 Job Object；游戏未开时自动经隔离 `LauncherTask` 子进程拉起并进大世界）。
+   - **直接以异步后台任务执行**：`run_command(..., WaitMsBeforeAsync=500, NotificationTimeoutSeconds=<wait_timeout+30>)`。结束后系统自动回调唤醒并回传紧凑终态 JSON（含 `final_screenshot` / `daily_modules` / 错图路径），**结构上杜绝“忘挂 wait-run”**。
+   - 提醒用户勿遮挡游戏窗口/动键鼠，按住 **F10** 急停。
+3. **复盘与排障**：终态非 `succeeded` 或需核对锁时，直接 `read_file` 看 `final_screenshot` / 最新 `*_boxed.png` + `.\oksp.ps1 logs --run-id <rid>`；符合 §0.4 证据的锁经 `archive-pending --confirmed` 归档。
 
-### Step 3: Dry-Run（消费步骤必做）
-消耗**精力**或**空闲行程**前先调 `oksp_configure(task, updates={...}, dry_run=True)`（参数名 `updates`，非 `overrides`），核对 `warnings`、`diff` 与消耗估算。
-
-### Step 4: 启动、事件等待与视觉复盘
-1. **启动**：新鲜 MCP 调 `oksp_run_plan(steps=[...], gui=False, enable_mcp=True, continue_on_error=True, restore_configs_after=True)`；陈旧 MCP 走 [references/cli-fallback.md](references/cli-fallback.md)（临时交互式计划任务，勿在 `run_command` 裸起 `pythonw.exe`）。提醒用户勿遮挡/动键鼠，按住 **F10** 急停。
-2. **等待（零轮询）**：优先 `oksp_wait_run` 或挂起 CLI：`& 'D:\ok-sp\python\python.exe' -X utf8 -m src.agent_bridge.runner wait-run --run-id <rid> --timeout 600`（`WaitMsBeforeAsync=500, NotificationTimeoutSeconds=630`）；需 `schedule` 兜底异步脱离任务时传 `TimerCondition='any'`。
-3. **汇报与排障**：简报耗时、已核验动作、精力变化与配置还原情况；失败/停机必用 `read_file` 看 `final_screenshot` 与最新 `*_boxed.png` + `oksp_read_logs(exclude_noise=True)`；符合 §0.4 未领奖/未扣费证据的锁自动归档。
+**常用日常模块别名**（`--only` / `--skip`）：`estate`、`assist`、`mail`、`reputation`、`achievement`、`roam`、`detective`、`gift`、`training`、`weekly`、`coffee`、`coffee_idle`、`vine`、`street`、`hotel`、`bounty`（亦支持中文原键名）。
 
 ## 3. 项目维护与二开规范
 
-1. **按需读索引**：改 `D:\ok-sp\src\` 前读 [context/AI_CODEBASE_MANUAL.md](../../../context/AI_CODEBASE_MANUAL.md)（≤12 KB 路由索引）；跨模块/台账/历史再经 `context/INDEX.md` 按需读分卷并按 §0 同步更新（纯技术笔记，不复写本文件规则）。
-2. **架构与边界**：动手前查 `docs/architecture.md` 与实际调用方。界面展示、任务编排、玩法判断、共享能力参数注入；禁公共核心反向导入新玩法、按任务名分支或加玩法专用开关；优先复用 `ok-script` 原生接口与 `run_combat`；旅馆独立于小地图；工坊插件安装与纯数据导入分离；保留旧命令行语义。
-3. **实时调试**：`oksp_start_dev_runtime(gui=True, connect=False)`（或 `keep_mcp_alive=True`）→ `oksp_live_screenshot()` → `oksp_run_code("...")` → `oksp_reload_tasks(...)`。
-4. **模板与隐私纪律**：只保留并发布已核对且写入 `assets/templates.sha256` 的脱敏识别模板（同步清单校验）；严禁将整帧截图、录屏、日志、账号名、UID、密钥、个人 `configs/`、待核验记录、`reports/`、`screenshots/`、`cache/`、`python/` 提交进 Git 或发布包。
-5. **证据分层（诚实表述）**：严格区分「代码已实现 / 合成测试 / 录像回放 / 离屏界面测试 / 实机操作 / 到账证据」。按键意图、图标变暗、过场动画或模拟回执均**不能**证明实机成功/到账；不编造机制、模板、坐标或结果。
-6. **必跑验证（使用项目 Python 3.12.10）**：
+1. **按需读索引**：改 `D:\ok-sp\src\` 前读 [context/AI_CODEBASE_MANUAL.md](../../../context/AI_CODEBASE_MANUAL.md)（≤12 KB 路由索引）；跨模块/台账/历史经 `context/INDEX.md` 按需读分卷并按 §0 同步更新。
+2. **架构与边界**：动手前查 `docs/architecture.md` 与实际调用方。界面展示、任务编排、玩法判断、共享能力参数注入；禁公共核心反向导入新玩法、按任务名分支或加玩法专用开关；优先复用 `ok-script` 原生接口与 `run_combat`；旅馆独立于小地图；`src/agent_bridge/{catalog,config_manager,runner,dev_client,headless_stub}.py` 顶层禁导 `win32*`/`psutil`/`ok`/`PySide6`/`PIL`/`cv2`/`numpy`。
+3. **模板与隐私纪律**：只保留并发布写入 `assets/templates.sha256` 的脱敏模板；严禁将整帧截图、录屏、日志、账号名、UID、密钥、个人 `configs/`、待核验记录、`reports/`、`screenshots/`、`cache/`、`python/` 提交进 Git。
+4. **证据分层（诚实表述）**：严格区分「代码已实现 / 合成测试 / 录像回放 / 离屏界面测试 / 实机操作 / 到账证据」；不编造机制、模板、坐标或结果。
+5. **必跑验证（使用项目 Python 3.12.10）**：
    ```powershell
    Set-Location 'D:\ok-sp'
    $PY = 'D:\ok-sp\python\python.exe'
-   # 架构与入口冷启动自检（改依赖/公共边界/agent_bridge 必跑）
    & $PY -S -m unittest tests.test_architecture tests.test_import_cycles tests.test_architecture_entries -v
-   & $PY -X utf8 -m unittest tests.test_agent_bridge tests.test_platform_imports -v
+   & $PY -X utf8 -m unittest tests.test_agent_bridge tests.test_platform_imports tests.test_distribution -v
    # 大改动 / 合并上游后全量并行回归
    & $PY -X utf8 tools/run_tests_parallel.py --jobs 6 --timeout 180
    ```
-   改玩法模块加跑对应单测并清理 `$env:TEMP` 临时启动脚本；合并上游前先打 `backup/*` 分支与标签，保持可回滚。
+   合并上游前先打 `backup/*` 分支与标签，保持可回滚。

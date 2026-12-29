@@ -6,7 +6,7 @@
 
 实机运行、待核验处理、实时调试与验证命令均以唯一权威文档 [`.agents/skills/ok-sp-automation/SKILL.md`](../.agents/skills/ok-sp-automation/SKILL.md) §2–§3 为准；本文件仅记录验证快照与最近 15 条维护变更日志。
 
-## 2. 活跃验证快照（截至 2026-12-28）
+## 2. 活跃验证快照（截至 2026-12-29）
 
 - **上游合并 `64f97f1`（`merge/upstream-v0041`）**：已将 `upstream/main @ 3491e58`（`v0.0.41+`，63 commits）并入 `bf29ba5`（22 个冲突文件 / 44 块，`assets/templates.sha256` 380/380 一致，`tests.test_pr_recheck` 单跑 35/35 OK）。全量并行回归（340 模块 / 6930 用例）暴露的 10 处合并缺陷（`detective_reader`/`test_detective`/`go_home`/`DailyUnifiedTask`/`test_estate_run`/`combat`/`extras`/`test_runtime_wave2_fixes`/`vine.py`）已完成定向修复并单测通过。
 - **一键日常（不含历练）**：已合并「城市地产 + 地产协助」单趟开页并支持菜单直交接；实机 `20261228_102755_b838df` 总耗时 `42.75s`（初始 `81.2s`，累计 -47.4%）。声望 40 级突破页已识别跳过。
@@ -24,6 +24,7 @@
 
 | 日期 | 维护者 | 基线版本 | 变更摘要 |
 | :--- | :--- | :--- | :--- |
+| 2026-12-29 | Antigravity | `upstream/main` (`3491e58` / `v0.0.41+`) | 完成 L11 CLI-First 收口：备份并移出外部 `ok-sp` MCP（标签 `backup/pre-cli-first-20261229`），新增 `oksp.ps1`、`dev_client.py`、原子 `run`/`plan`（`--wait`/`--auto-launch`/交互式提权）、`TRAINING_DROPS`、`only_modules`/`skip_modules` 与历练短键、`status` brief、`logs --since/--run-id/--max-chars`、`dev probe` 内联 `log_tail` + `1280px WebP` |
 | 2026-12-28 | Antigravity | `upstream/main` (`3491e58` / `v0.0.41+`) | `docs(ssot)` 文档收口：确立 `.agents/skills/ok-sp-automation/SKILL.md` 为唯一权威文档（覆盖使用与维护），`AGENTS.md`/`CLAUDE.md`/`.github/copilot-instructions.md` 与全局 `.claude` Skill 改为极简存根，`context/*` 去重并同步 11 任务基线 |
 | 2026-12-28 | Antigravity | `upstream/main` (`3491e58` / `v0.0.41+`) | 合并提交 `64f97f1`（`merge/upstream-v0041`）：同步上游 63 commits（22 冲突 / 44 块，新增 `GatherTask` 等），校验模板 380/380 一致、`test_pr_recheck` 35/35 OK，完成 10 处合并缺陷定向修复并记录 3 处既有非合并差异 |
 | 2026-12-28 | Antigravity | `upstream/main` (`b3a540f` / `v0.0.39`) | 文档/上下文精简重构：`AI_CODEBASE_MANUAL.md` 47.4 KB 拆分为 ≤12 KB 核心索引 + `module_map.md` / `local_overrides.md` / `maintenance_log.md`，修正待核验口径、`test_preemptive_mode.py` 死链与 `MANUAL_TASKS` 数量为 10，精简 `SKILL.md` 并加 `.rgignore` 排除 `tasks/` |
@@ -37,5 +38,4 @@
 | 2026-12-27 | Antigravity | `upstream/main` (`813e9da`) + L1/L5/L6~L8 | 完成 L8 旅馆登记页自动回大厅换层级 + `自动续打下一难度` 与边界加固；16 组 499 测全绿；新增 MCP 缓存陷阱提示 |
 | 2026-12-27 | Claude | `upstream/main` (`813e9da`) + L1/L5/L6/L7 | 旅馆三层级推进：窃语与秘辛 I/II（修复 L7 `_tier_title` 窄裁区补读）与摩登时代 I/II 12/12 通关，零体力无待核验 |
 | 2026-12-27 | Claude | `upstream/main` (`813e9da`) + L1/L5/L6 | 实机收尾：06 库拉蒂免费模式 3/3 全通；旅馆辉煌岁月 `最高` 仍为 III（12/12 + 每周报酬），零体力 |
-| 2026-12-26 | Claude | `upstream/main` (`813e9da`) + L1/L5/L6 | L6 实机验证 06 库拉蒂：`thrown_gone(copies=2)` / `_deck_copies()` 通过第 1 关 12/12（`PROMPT_FLOOR` 随后于 `merge 134f325` 恢复 `0.50`） |
-| 2026-12-26 | Antigravity | `upstream/main` (`813e9da`) + L1/L5/D1~D3/T1 | T1 修复 `training_targets.py` 门标 OCR 上界 `y1: 214→0` 与离屏短步逼近，实机连刷 3 场双倍滚石的炮火（更早条目见 `git log`） |
+| 2026-12-26 | Claude | `upstream/main` (`813e9da`) + L1/L5/L6 | L6 实机验证 06 库拉蒂：`thrown_gone(copies=2)` / `_deck_copies()` 通过第 1 关 12/12（`PROMPT_FLOOR` 随后于 `merge 134f325` 恢复 `0.50`）（更早条目见 `git log`） |

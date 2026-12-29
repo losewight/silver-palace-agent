@@ -100,15 +100,41 @@ RATE_ALIASES: dict[str, str] = {
 
 _SHORTHAND_KEYS: dict[str, dict[str, str]] = {
     'DailyUnifiedTask': {
-        'dungeon': '快捷指定历练副本名（自动联动 历练目标 与 分类副本字段；配合 rate="自动选择" 时自动切换为「全部消耗」清单）',
-        'all_dungeons': '快捷指定「全部消耗」副本名列表，如 ["英雄的道路"]（自动开启 自动历练 与 历练精力消耗="全部消耗"，按 60 优先、尾数 30 清空精力）',
-        'rate': '快捷指定倍率：单倍/30、双倍/60 或 自动选择/auto（自动选择仅限 DailyUnifiedTask 新计划模式）',
+        'only_modules': '仅启用指定日常模块（数组或逗号分隔，其余自动关闭），如 ["roam"] 或 "roam,mail"',
+        'skip_modules': '仅关闭指定日常模块（数组或逗号分隔），如 ["estate","assist"]',
+        'dungeon': '快捷指定历练副本名（自动联动 历练目标 与 分类副本字段）',
+        'all_dungeons': '快捷指定「全部消耗」副本名列表，如 ["英雄的道路"]（自动开启 自动历练 与 60→30 清空精力）',
+        'rate': '快捷指定倍率：单倍/30、双倍/60 或 自动选择/auto',
+        'spend_energy': '允许消耗精力领奖 (bool)',
+        'use_goal': '按培养目标选副本 (bool)',
+        'timeout': '总超时（秒）(int)',
     },
     'TrainingTask': {
         'dungeon': '快捷指定单目标副本名（自动关闭队列并设置 历练目标 + 分类副本）',
-        'queue': '快捷指定多副本队列，如 [{"dungeon":"动机分析","rounds":2},{"dungeon":"资金筹集","rounds":1}]（自动开启 启用历练队列）',
-        'rate': '快捷指定倍率：单倍/30 或 双倍/60（不支持 自动选择；自动降单倍请用 DailyUnifiedTask 的 all_dungeons）',
+        'queue': '快捷指定多副本队列，如 [{"dungeon":"动机分析","rounds":2}]',
+        'rate': '快捷指定倍率：单倍/30 或 双倍/60（不支持 自动选择）',
+        'rounds': '连续挑战上限（场，1~8；未传 budget 时按倍率自动算预算）',
+        'budget': '本轮精力预算（0仅单场）(int)',
+        'spend_energy': '允许消耗精力领奖 (bool)',
+        'use_goal': '按培养目标选副本 (bool)',
+        'potions': '体力药上限（每次运行，0不用）(int)',
+        'reserve': '预留精力（0不预留）(int)',
+        'timeout': '总超时（秒）(int)',
     },
+}
+
+TRAINING_DROPS: dict[str, str] = {
+    '实战锻炼': '角色/仿生品经验书',
+    '动机分析': '武器/动机经验',
+    '资金筹集': '古董币',
+    '英雄的道路': '英雄职业技能/动机升格书',
+    '护卫的刚韧': '护卫职业技能/动机升格书',
+    '凶手的执意': '凶手职业技能/动机升格书',
+    '亡者的谕示': '亡者职业技能/动机升格书',
+    '救星的援手': '救星职业技能/动机升格书',
+    '证人的裁决': '证人职业技能/动机升格书',
+    '潜质探索': '各属性潜质突破材料',
+    '行装整顿': '行装/装备',
 }
 
 # List fields whose full options_available are too huge to inline (validated natively instead).
@@ -348,6 +374,7 @@ def get_catalog(
             'task': canonical,
             'schema': schema,
             'training_groups': groups,
+            'training_drops': dict(TRAINING_DROPS) if canonical in ('DailyUnifiedTask', 'TrainingTask') else None,
             'training_queue_max_items': queue_max_items,
             'training_queue_max_rounds_per_item': queue_max_rounds,
             'special_scroll_dungeon': scrolled,
@@ -368,7 +395,8 @@ def get_catalog(
             'game_class': GAME_CLASS,
             'tasks': tasks,
             'training_groups': groups,
-            'hint': '传入 task="<任务名或别名>"（CLI: --task <name>）获取完整字段 schema（加 verbose/--verbose 含字段说明与队列限制）。',
+            'training_drops': dict(TRAINING_DROPS),
+            'hint': '传入 --task <name> 获取完整字段 schema（加 --verbose 含字段说明与队列限制）。',
         }
 
     from src.daily_flow.modules import training_queue
@@ -383,6 +411,7 @@ def get_catalog(
         'game_class': GAME_CLASS,
         'tasks': tasks,
         'training_groups': groups,
+        'training_drops': dict(TRAINING_DROPS),
         'training_queue_max_items': training_queue.MAX_ITEMS,
         'training_queue_max_rounds_per_item': training_queue.MAX_ROUNDS,
         'special_scroll_dungeon': training_queue.SCROLLED,
