@@ -14,7 +14,7 @@ authoritative_skill: D:\ok-sp\.agents\skills\ok-sp-automation\SKILL.md
 
 **按需扩展阅读**（不要默认全读）：
 - [module_map.md](module_map.md)：架构分层、4 条核心调用链、11 个 `MANUAL_TASKS` 清单、全仓模块职责地图。
-- [local_overrides.md](local_overrides.md)：本机二开改动台账（`U1` / `L1`–`L10`）与上游升级自查表。
+- [local_overrides.md](local_overrides.md)：本机二开改动台账（`U1` / `L1`–`L11`）与上游升级自查表。
 - [maintenance_log.md](maintenance_log.md)：实机运行规范、阶段验证快照与最近 15 条维护变更日志。
 
 ---

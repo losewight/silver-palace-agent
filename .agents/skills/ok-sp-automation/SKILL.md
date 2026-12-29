@@ -51,6 +51,11 @@ description: >-
 
 > **`dev probe` 约定**：`self` 为 `BaseTask`（常用 `self.frame`、`self.ocr()`、`get_task('<Task>')`）。**最后一行表达式 `repr` 直接写入 `result`，且 `print()` 日志自动内联在 `log_tail`**（无需再单独 `read_file(run.log)`）；加 `--capture` 同轮顺手保存 `1280px WebP` 并返路径。
 
+**高频任务注意点（`v0.0.41+` 基线）**：
+- `DailyUnifiedTask`：`仅显示当前危情等级所需材料` 默认 `True`（**会同步改游戏内设置且结束后不改回**）；传 `all_dungeons`/`dungeon` 时自动关闭 `按培养目标选副本`（`use_goal: false`）。
+- `TrainingTask`：仅支持固定倍率 `1x`/`2x`（不支持 `auto`）；传 `rounds` 且未传 `budget` 时自动按倍率推算预算。
+- `GatherTask` **仅前台运行**；`HotelTask` 的 `自动放支援技` 默认 `True`（连续 2 次未见能量下降自动退避），`自动续打下一难度` 默认 `False`。
+
 ## 2. 日常使用 3 步原子工作流（零忘等）
 
 1. **Preflight**：跑 `.\oksp.ps1 status`（确认 `pending` 与 `oksp_processes`）+ 按需 `catalog --summary`（`training_drops` 直接查副本掉落，不必联网猜）。

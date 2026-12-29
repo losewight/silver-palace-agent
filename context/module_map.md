@@ -54,7 +54,7 @@ DailyUnifiedTask.run()
 ```
 
 ### D. 11 大对外手动任务（`src/task_registry.py:57-67` / `src/config.py:MANUAL_TASKS`）
-| 任务类 | 分组 | 旧编号 | 说明（实时字段以 `oksp_catalog()` 为准） |
+| 任务类 | 分组 | 旧编号 | 说明（实时字段以 `.\oksp.ps1 catalog` 为准） |
 | :--- | :--- | :---: | :--- |
 | `DailyUnifiedTask` | 日常 | `-t 1`（原普通入口） | 一键日常（含地产/协助/邮件/声望/成就/漫游/侦探行令/可选自动历练与 `all_dungeons`） |
 | `CombatTask` | — | `-t 6` | 自动战斗（接管限时战斗，0 消耗；在 `CombatAssist` 高级设置内启动） |
