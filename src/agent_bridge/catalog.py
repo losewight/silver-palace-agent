@@ -185,9 +185,19 @@ def _build_field_schema(key: str, default: Any, ct: dict[str, Any] | None) -> di
     if key == '高级设置' or key.startswith('_'):
         return None
 
+    if meta.get('type') == 'multi_selection' or isinstance(default, list):
+        schema = {'type': 'list[str]', 'default': list(default) if isinstance(default, list) else []}
+        if key in _COMPACT_LIST_HINTS:
+            schema.update(_COMPACT_LIST_HINTS[key])
+        else:
+            avail = meta.get('options_available') or meta.get('options')
+            if isinstance(avail, (list, tuple)) and len(avail) <= 40:
+                schema['options_available'] = list(avail)
+        return schema
+
     options = meta.get('options')
     if isinstance(options, (list, tuple)) and options:
-        schema: dict[str, Any] = {'type': 'enum', 'options': list(options)}
+        schema = {'type': 'enum', 'options': list(options)}
         if default in options or default is not None:
             schema['default'] = default
         return schema
@@ -211,14 +221,6 @@ def _build_field_schema(key: str, default: Any, ct: dict[str, Any] | None) -> di
         if 'max' in meta:
             schema['max'] = meta['max']
         schema['default'] = default
-        return schema
-
-    if isinstance(default, list):
-        schema = {'type': 'list[str]', 'default': list(default)}
-        if key in _COMPACT_LIST_HINTS:
-            schema.update(_COMPACT_LIST_HINTS[key])
-        elif isinstance(meta.get('options_available'), (list, tuple)) and len(meta['options_available']) <= 40:
-            schema['options_available'] = list(meta['options_available'])
         return schema
 
     if isinstance(default, str):

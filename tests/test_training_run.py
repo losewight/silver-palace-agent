@@ -629,6 +629,30 @@ class TrainingRunTest(unittest.TestCase):
         roi[:] = 0
         roi[13:27,10:13] = 250  # 白竖线也有足够亮像素
         self.assertEqual(read(), 'reward_search_world')
+        # 右上象限贴边斜箭头（2026-12-29 实机：stats=[5,6,10,13,38]）仍需高置信侧标与尖括号几何
+        tilted = [
+            '.....##',
+            '.....####',
+            '......######',
+            '........#######',
+            '...........####',
+            '............##',
+            '...........##',
+            '...........##',
+            '..........##',
+            '.........###',
+            '.........##',
+            '.........#',
+            '.........#',
+        ]
+        roi[:] = 0
+        for r_idx, line in enumerate(tilted):
+            for c_idx, ch in enumerate(line):
+                if ch == '#':
+                    roi[6+r_idx, c_idx] = 250
+        self.assertEqual(read(), 'reward_right_edge')
+        roi[:] = roi[:, ::-1].copy()
+        self.assertEqual(read(), 'reward_search_world')
 
     def test_jitter_is_navigation_only(self):
         def scene(page,x=500,energy=180):

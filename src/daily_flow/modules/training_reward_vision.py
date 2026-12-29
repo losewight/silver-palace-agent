@@ -11,7 +11,8 @@ def _right_chevron(mask):
     if count != 2:
         return False
     x, y, w, h, area = stats[1]
-    if not (5 <= x <= 12 and 8 <= y <= 17 and 6 <= w <= 14 and 9 <= h <= 19
+    # 右上象限贴边时箭头略微上倾，y 会上移到 6 左右（2026-12-29 实机）；仍拒绝贴顶边杂光。
+    if not (5 <= x <= 12 and 4 <= y <= 17 and 6 <= w <= 14 and 9 <= h <= 19
             and 24 <= area <= 70):
         return False
     rows, cols = mask[y:y+h, x:x+w].nonzero()
