@@ -5,6 +5,8 @@ passes tests.test_platform_imports and keeps cold CLI startup fast.
 """
 from __future__ import annotations
 
+import contextlib
+from contextvars import ContextVar
 import hashlib
 import io
 import json
@@ -20,6 +22,8 @@ from src.agent_bridge.config_manager import discover_local_mcp_servers, list_oks
 
 _LOG_PREFIX_RE = re.compile(r'^\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2}(?:[.,]\d+)?\s+[A-Z]+\s+\S+\s+')
 _SHORT_PREFIX_RE = re.compile(r'^\d{2}:\d{2}:\d{2}(?:[.,]\d+)?\s+[A-Z]+\s+\S+\s+')
+_DERIVED_SHOT_RE = re.compile(r'^[0-9a-f]{32}_[0-9a-f]{16}(?:_(?:w|r)[0-9x]+)?\.(?:webp|jpg|png)$')
+_ACTIVE_SESSION: ContextVar[dict[str, Any] | None] = ContextVar('oksp_active_native_session', default=None)
 _DEV_NOISE_SUBSTRINGS = (
     'FeatureSet:read_from_json ',
     'DeviceManager:update_pc_device ',
@@ -113,6 +117,35 @@ class NativeMcpHttpClient:
                     return txt
         return result
 
+    def close(self) -> None:
+        sid = self.session_id
+        self.session_id = None
+        if not sid:
+            return
+        headers = {
+            'Authorization': f'Bearer {self.token}',
+            'mcp-session-id': sid,
+        }
+        req = urllib.request.Request(self.url, headers=headers, method='DELETE')
+        try:
+            with urllib.request.urlopen(req, timeout=2.0):
+                pass
+        except Exception:
+            pass
+
+
+@contextlib.contextmanager
+def _native_session(root: Path):
+    state: dict[str, Any] = {'root': Path(root).resolve(), 'client': None, 'srv': None}
+    token = _ACTIVE_SESSION.set(state)
+    try:
+        yield state
+    finally:
+        _ACTIVE_SESSION.reset(token)
+        client = state.get('client')
+        if client is not None:
+            client.close()
+
 
 def _is_retryable_native_error(exc: BaseException) -> bool:
     if isinstance(exc, (ConnectionError, urllib.error.URLError)):
@@ -134,24 +167,91 @@ def call_native_tool(
     timeout: float = 20.0,
     allow_retry: bool = True,
 ) -> tuple[Any, dict[str, Any]]:
-    """Discover a live ok-script LocalMcpServer and invoke one tool."""
-    servers = discover_local_mcp_servers([Path(root)])
-    if not servers:
-        raise RuntimeError(
-            '未发现运行中的 ok-sp 原生 MCP Server。请先执行 dev start 或带 --keep-mcp-alive 启动计划。'
-        )
-    srv = servers[0]
-    client = NativeMcpHttpClient(srv['url'], srv['token'], timeout=timeout)
+    """Discover a live ok-script LocalMcpServer and invoke one tool (reusing active session when present)."""
+    root_resolved = Path(root).resolve()
+    session = _ACTIVE_SESSION.get()
+    reuse = session is not None and session.get('root') == root_resolved
+
+    def _connect() -> tuple[NativeMcpHttpClient, dict[str, Any]]:
+        servers = discover_local_mcp_servers([root_resolved])
+        if not servers:
+            raise RuntimeError(
+                '未发现运行中的 ok-sp 原生 MCP Server。请先执行 dev start 或带 --keep-mcp-alive 启动计划。'
+            )
+        srv_info = servers[0]
+        return NativeMcpHttpClient(srv_info['url'], srv_info['token'], timeout=timeout), srv_info
+
+    if reuse:
+        assert session is not None
+        if session.get('client') is None:
+            client, srv = _connect()
+            session['client'] = client
+            session['srv'] = srv
+        else:
+            client = session['client']
+            srv = session['srv']
+            client.timeout = timeout
+        try:
+            return client.call_tool(name, arguments), srv
+        except Exception as exc:
+            if allow_retry and _is_retryable_native_error(exc):
+                try:
+                    client.close()
+                except Exception:
+                    pass
+                session['client'] = None
+                session['srv'] = None
+                client, srv = _connect()
+                session['client'] = client
+                session['srv'] = srv
+                return client.call_tool(name, arguments), srv
+            raise
+
+    client, srv = _connect()
     try:
         return client.call_tool(name, arguments), srv
     except Exception as exc:
         if allow_retry and _is_retryable_native_error(exc):
-            servers = discover_local_mcp_servers([Path(root)])
+            client.close()
+            servers = discover_local_mcp_servers([root_resolved])
             if servers:
                 srv = servers[0]
                 client = NativeMcpHttpClient(srv['url'], srv['token'], timeout=timeout)
                 return client.call_tool(name, arguments), srv
         raise
+    finally:
+        client.close()
+
+
+def _prune_derived_screenshots(folder: Path, *, keep: int = 30, protect: Path | None = None) -> None:
+    """Keep derived observation screenshots bounded; never touches raw 32-hex PNGs."""
+    try:
+        ranked: list[tuple[float, str, Path]] = []
+        with os.scandir(folder) as entries:
+            for entry in entries:
+                if not entry.is_file() or not _DERIVED_SHOT_RE.match(entry.name):
+                    continue
+                try:
+                    mt = entry.stat().st_mtime
+                except OSError:
+                    continue
+                ranked.append((mt, entry.name, Path(entry.path)))
+    except OSError:
+        return
+    ranked.sort(key=lambda item: (item[0], item[1]), reverse=True)
+    protect_resolved = protect.resolve() if protect is not None else None
+    kept = 0
+    for _mt, _name, fp in ranked:
+        if protect_resolved is not None and fp.resolve() == protect_resolved:
+            kept += 1
+            continue
+        if kept < max(0, int(keep)):
+            kept += 1
+            continue
+        try:
+            fp.unlink(missing_ok=True)
+        except OSError:
+            pass
 
 
 def postprocess_screenshot(
@@ -248,6 +348,8 @@ def postprocess_screenshot(
             tag_parts.append(f'w{im.width}')
         dest = src_path.with_name(f'{src_path.stem}_{"_".join(tag_parts)}.{ext}')
     dest.write_bytes(data)
+    if not out_path:
+        _prune_derived_screenshots(dest.parent, protect=dest)
     return {
         'path': str(dest),
         'width': im.width,
@@ -376,65 +478,89 @@ def run_code(
     max_log_chars: int = 2000,
 ) -> dict[str, Any]:
     """Execute a live Python probe snippet on ok-sp's executor, inline log_tail, and optionally capture a frame."""
-    submitted, srv = call_native_tool(root, 'run_code', {'source': source}, allow_retry=False)
-    run_id = submitted.get('run_id') if isinstance(submitted, dict) else None
-    if not run_id:
-        out: dict[str, Any] = {'server': {'url': srv['url'], 'pid': srv['pid']}, 'run': submitted}
+    with _native_session(root):
+        submitted, srv = call_native_tool(root, 'run_code', {'source': source}, allow_retry=False)
+        run_id = submitted.get('run_id') if isinstance(submitted, dict) else None
+        if not run_id:
+            out: dict[str, Any] = {'server': {'url': srv['url'], 'pid': srv['pid']}, 'run': submitted}
+            if capture_after:
+                out['screenshot'] = live_screenshot(
+                    root,
+                    max_width=capture_max_width,
+                    fmt=capture_format,
+                    quality=capture_quality,
+                ).get('screenshot')
+            return out
+
+        deadline = time.monotonic() + max(2, min(int(wait_seconds), 180))
+        status = submitted
+        completed = False
+        while time.monotonic() < deadline:
+            status, srv = call_native_tool(root, 'get_run_status', {'run_id': run_id})
+            if isinstance(status, dict) and status.get('state') in ('succeeded', 'failed', 'cancelled'):
+                completed = True
+                break
+            time.sleep(0.35)
+
+        result: dict[str, Any] = {
+            'server': {'url': srv['url'], 'pid': srv['pid']},
+            'run': status,
+        }
+        if not completed:
+            result['timed_out'] = True
+            try:
+                stopped_status, _ = call_native_tool(
+                    root,
+                    'stop_task',
+                    {'run_id': run_id},
+                    timeout=5.0,
+                    allow_retry=False,
+                )
+                result['stop_requested'] = True
+                if isinstance(stopped_status, dict):
+                    result['run'] = stopped_status
+                    status = stopped_status
+            except Exception as exc:
+                result['stop_error'] = f'{type(exc).__name__}: {exc}'
+
+        log_path = _resolve_run_log_path(status)
+        if log_path is not None:
+            tail = extract_run_log_tail(log_path, max_chars=max_log_chars)
+            if tail:
+                result['log_tail'] = tail
         if capture_after:
-            out['screenshot'] = live_screenshot(
-                root,
-                max_width=capture_max_width,
-                fmt=capture_format,
-                quality=capture_quality,
-            ).get('screenshot')
-        return out
-
-    deadline = time.monotonic() + max(2, min(int(wait_seconds), 180))
-    status = submitted
-    while time.monotonic() < deadline:
-        status, srv = call_native_tool(root, 'get_run_status', {'run_id': run_id})
-        if isinstance(status, dict) and status.get('state') in ('succeeded', 'failed', 'cancelled'):
-            break
-        time.sleep(0.35)
-
-    result: dict[str, Any] = {
-        'server': {'url': srv['url'], 'pid': srv['pid']},
-        'run': status,
-    }
-    log_path = _resolve_run_log_path(status)
-    if log_path is not None:
-        tail = extract_run_log_tail(log_path, max_chars=max_log_chars)
-        if tail:
-            result['log_tail'] = tail
-    if capture_after:
-        try:
-            shot = live_screenshot(
-                root,
-                max_width=capture_max_width,
-                fmt=capture_format,
-                quality=capture_quality,
-            )
-            result['screenshot'] = shot.get('screenshot')
-        except Exception as exc:
-            result['screenshot_error'] = f'{type(exc).__name__}: {exc}'
-    return result
+            if not completed:
+                result['screenshot_skipped'] = 'run_code_timed_out'
+            else:
+                try:
+                    shot = live_screenshot(
+                        root,
+                        max_width=capture_max_width,
+                        fmt=capture_format,
+                        quality=capture_quality,
+                    )
+                    result['screenshot'] = shot.get('screenshot')
+                except Exception as exc:
+                    result['screenshot_error'] = f'{type(exc).__name__}: {exc}'
+        return result
 
 
 def reload_tasks(root: Path, task_ids: list[str] | None = None, *, wait_seconds: int = 15) -> dict[str, Any]:
     """Hot-reload modified task modules inside the running ok-sp runtime."""
     args = {'task_ids': task_ids} if task_ids is not None else {}
-    submitted, srv = call_native_tool(root, 'reload_tasks', args)
-    run_id = submitted.get('run_id') if isinstance(submitted, dict) else None
-    if not run_id:
-        return {'server': {'url': srv['url'], 'pid': srv['pid']}, 'reload': submitted}
-    deadline = time.monotonic() + max(2, min(int(wait_seconds), 60))
-    status = submitted
-    while time.monotonic() < deadline:
-        status, srv = call_native_tool(root, 'get_run_status', {'run_id': run_id})
-        if isinstance(status, dict) and status.get('state') in ('succeeded', 'failed', 'cancelled'):
-            break
-        time.sleep(0.3)
-    return {'server': {'url': srv['url'], 'pid': srv['pid']}, 'reload': status}
+    with _native_session(root):
+        submitted, srv = call_native_tool(root, 'reload_tasks', args)
+        run_id = submitted.get('run_id') if isinstance(submitted, dict) else None
+        if not run_id:
+            return {'server': {'url': srv['url'], 'pid': srv['pid']}, 'reload': submitted}
+        deadline = time.monotonic() + max(2, min(int(wait_seconds), 60))
+        status = submitted
+        while time.monotonic() < deadline:
+            status, srv = call_native_tool(root, 'get_run_status', {'run_id': run_id})
+            if isinstance(status, dict) and status.get('state') in ('succeeded', 'failed', 'cancelled'):
+                break
+            time.sleep(0.3)
+        return {'server': {'url': srv['url'], 'pid': srv['pid']}, 'reload': status}
 
 
 def list_runtime_tasks(root: Path) -> dict[str, Any]:
@@ -490,12 +616,17 @@ def stop_running(
 
     servers = discover_local_mcp_servers([root])
     for srv in servers:
+        client = NativeMcpHttpClient(srv['url'], srv['token'], timeout=8.0)
         try:
-            client = NativeMcpHttpClient(srv['url'], srv['token'], timeout=8.0)
             ack = client.call_tool('exit_process', {'reason': reason})
             actions.append({'method': 'native_mcp_exit', 'pid': srv['pid'], 'url': srv['url'], 'ack': ack})
         except Exception as exc:
             actions.append({'method': 'native_mcp_exit', 'pid': srv['pid'], 'error': str(exc)})
+        finally:
+            try:
+                client.close()
+            except Exception:
+                pass
 
     if force:
         import psutil
@@ -512,6 +643,14 @@ def stop_running(
         return {
             'stopped': False,
             'message': '未发现运行中的 Agent 计划或原生 MCP Server。若仍有手动启动的 ok-sp 窗口在跑，可传 --force 或按 F10 停止。',
+            'oksp_processes': list_oksp_processes(),
+        }
+    any_ok = any(isinstance(a, dict) and 'error' not in a for a in actions)
+    if not any_ok:
+        return {
+            'stopped': False,
+            'message': '尝试停止失败（若目标为提权进程，请在管理员终端重试或按 F10 急停）',
+            'actions': actions,
             'oksp_processes': list_oksp_processes(),
         }
     return {'stopped': True, 'actions': actions}

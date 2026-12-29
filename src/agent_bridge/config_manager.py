@@ -85,21 +85,38 @@ def _estimate_for_task(canonical: str, cfg: dict[str, Any]) -> dict[str, Any] | 
 
         est = training_run.estimate(cfg, daily=True)
         reason = est.reason
+        max_runs = est.max_runs
+        max_energy: int | None = est.max_energy
+        unbounded_energy = False
         if consumption_plan.new_plan_active(cfg):
+            mode = cfg.get(consumption_plan.TRAIN_MODE_KEY)
             plan = consumption_plan.training_plan(cfg)
             if plan.ok:
-                reason = None
-        return {
+                if cfg.get(training_run.ALLOW) is not True:
+                    reason = f'未授权消耗精力（「{training_run.ALLOW}」未开启）'
+                else:
+                    reason = None
+                    if mode == consumption_plan.MODE_ALL:
+                        max_energy = None
+                        unbounded_energy = True
+                    elif mode == consumption_plan.MODE_COUNT:
+                        entries = consumption_plan.training_count_entries_from_config(cfg) or ()
+                        max_energy = sum(e for _, e in entries)
+                        max_runs = sum(c for _, c in plan.allocations)
+        out: dict[str, Any] = {
             'text': est.text(),
             'planned_runs': est.runs,
-            'max_runs': est.max_runs,
-            'max_energy': est.max_energy,
+            'max_runs': max_runs,
+            'max_energy': max_energy,
             'cost_per_run': est.cost,
             'budget': est.budget,
             'reserve': est.reserve,
             'reason': reason,
             'target': training_options.selected(cfg, daily=True),
         }
+        if unbounded_energy:
+            out['unbounded_energy'] = True
+        return out
     if canonical == 'TrainingTask':
         from src.daily_flow.modules import training_options, training_queue, training_run
 

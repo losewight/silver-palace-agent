@@ -1484,6 +1484,375 @@ class CliFirstBridgeTests(unittest.TestCase):
             lp.write_text('hello\n', encoding='utf-8')
             self.assertEqual(dev_client._resolve_run_log_path({'artifact_directory': str(ad)}), lp)
 
+    def test_review_fixes_drops_caps_warnings_timeouts_and_cli_validation(self):
+        import io
+        from contextlib import redirect_stderr, redirect_stdout
+        from unittest.mock import patch
+        from src.agent_bridge import catalog, runner
+        from src.daily_flow import consumption_plan
+        from src.daily_flow.modules import training_catalog
+
+        # 1. TRAINING_DROPS matches exact 20 non-weekly dungeons (no category names).
+        expected_dungeons = {
+            d for g, ds in training_catalog.GROUPS.items() if g != '重案回顾' for d in ds
+        }
+        self.assertEqual(set(catalog.TRAINING_DROPS.keys()), expected_dungeons)
+        self.assertNotIn('潜质探索', catalog.TRAINING_DROPS)
+        self.assertNotIn('行装整顿', catalog.TRAINING_DROPS)
+        overview = catalog.get_catalog(summary=True)
+        self.assertLess(len(json.dumps(overview, ensure_ascii=False).encode('utf-8')), 6000)
+
+        # 2. DailyUnifiedTask --all-dungeons without --spend-energy emits warning.
+        buf = io.StringIO()
+        with patch.object(runner, 'list_oksp_processes', return_value=[]), redirect_stdout(buf):
+            rc = runner.main(['run', 'daily', '--all-dungeons', '英雄的道路', '--dry-run'])
+        self.assertEqual(rc, 0)
+        no_auth = json.loads(buf.getvalue())
+        self.assertTrue(any('未授权消耗精力' in w for w in no_auth['warnings']))
+
+        # 3. DailyUnifiedTask --all-dungeons + --spend-energy + --max-energy blocked in both dry-run and real run.
+        buf = io.StringIO()
+        with patch.object(runner, 'list_oksp_processes', return_value=[]), redirect_stdout(buf):
+            rc = runner.main(['run', 'daily', '--all-dungeons', '英雄的道路', '--spend-energy', '--max-energy', '60', '--dry-run'])
+        self.assertEqual(rc, 0)
+        dry_unbounded = json.loads(buf.getvalue())
+        self.assertFalse(dry_unbounded['would_start'])
+        self.assertTrue(dry_unbounded['has_unbounded_energy'])
+        self.assertEqual(dry_unbounded['reason'], 'unbounded_energy_with_cap')
+
+        buf = io.StringIO()
+        with patch.object(runner, 'list_oksp_processes', return_value=[]), \
+             patch.object(runner, 'launch_elevated_runner') as mock_launch, \
+             redirect_stdout(buf):
+            rc = runner.main(['run', 'daily', '--all-dungeons', '英雄的道路', '--spend-energy', '--max-energy', '60'])
+        self.assertEqual(rc, 2)
+        self.assertFalse(mock_launch.called)
+        real_unbounded = json.loads(buf.getvalue())
+        self.assertEqual(real_unbounded['reason'], 'unbounded_energy_with_cap')
+
+        # 4. DailyUnifiedTask 次数消耗 computes exact max_energy sum and respects --max-energy.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / 'configs').mkdir()
+            (root / 'configs' / 'DailyUnifiedTask.json').write_text(
+                json.dumps({
+                    '自动历练': True,
+                    '允许消耗精力领奖': True,
+                    consumption_plan.TRAIN_MODE_KEY: consumption_plan.MODE_COUNT,
+                    consumption_plan.TRAIN_COUNT_PLAN_KEY: consumption_plan.training_count_to_config([('英雄的道路', 120)]),
+                }, ensure_ascii=False),
+                encoding='utf-8',
+            )
+            steps_count = [{'task': 'DailyUnifiedTask', 'overrides': {}}]
+            with patch.object(runner, 'list_oksp_processes', return_value=[]):
+                rc_c, out_c = runner._execute_plan_command(root, steps_count, dry_run=True, max_energy=90)
+                self.assertEqual(rc_c, 0)
+                self.assertEqual(out_c['total_max_energy'], 120)
+                self.assertFalse(out_c['would_start'])
+                self.assertEqual(out_c['reason'], 'max_energy_exceeded')
+
+                rc_ok, out_ok = runner._execute_plan_command(root, steps_count, dry_run=True, max_energy=120)
+                self.assertEqual(rc_ok, 0)
+                self.assertTrue(out_ok['would_start'])
+            (root / 'configs' / 'DailyUnifiedTask.json').unlink()
+
+            # 5. --dry-run --max-energy with warnings sets would_start=False (matches non-dry-run).
+            steps_warn = [{'task': 'daily', 'overrides': {'all_dungeons': ['英雄的道路']}}]
+            with patch.object(runner, 'list_oksp_processes', return_value=[]):
+                _, dry_w = runner._execute_plan_command(root, steps_warn, dry_run=True, max_energy=240)
+                self.assertFalse(dry_w['would_start'])
+                self.assertEqual(dry_w['reason'], 'safety_cap_or_warning')
+
+            # 6. build_plan_file and preview_plan_steps agree on daily --only roam warnings=[].
+            steps_roam = [{'task': 'daily', 'overrides': {'only_modules': ['roam'], 'timeout': 180}}]
+            _, _, pw, _ = runner.preview_plan_steps(root, steps_roam)
+            built = runner.build_plan_file(root, steps_roam)
+            self.assertEqual(pw, [])
+            self.assertEqual(built['warnings'], [])
+
+            # 7. Auto-scaled wait_timeout vs explicit --wait-timeout.
+            seen_timeouts = []
+
+            def fake_wait(_root, _rid, *, timeout=600.0):
+                seen_timeouts.append(timeout)
+                return 0, {'run_id': _rid, 'state': 'succeeded'}
+
+            with patch.object(runner, 'WORKING_DIR', root), \
+                 patch.object(runner, 'list_oksp_processes', return_value=[]), \
+                 patch.object(runner, 'launch_elevated_runner', return_value={'launched': True, 'task_name': 'OKSP_T'}), \
+                 patch.object(runner, 'wait_for_run', side_effect=fake_wait):
+                buf = io.StringIO()
+                with redirect_stdout(buf):
+                    self.assertEqual(runner.main(['run', 'daily', '--only', 'roam', '--timeout', '1200']), 0)
+                with redirect_stdout(buf):
+                    self.assertEqual(runner.main(['run', 'daily', '--only', 'roam', '--timeout', '1200', '--wait-timeout', '500']), 0)
+            self.assertGreaterEqual(seen_timeouts[0], 1320.0)
+            self.assertEqual(seen_timeouts[1], 500.0)
+
+        # 8. CLI rejects non-dict --json and simultaneous --json + --json-file.
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            rc_bad = runner.main(['run', 'training', '--json', '[1,2,3]', '--dry-run'])
+        self.assertEqual(rc_bad, 1)
+        self.assertFalse(json.loads(buf.getvalue())['ok'])
+        self.assertEqual(json.loads(buf.getvalue())['error_type'], 'ValueError')
+
+        with tempfile.TemporaryDirectory() as tmp:
+            jf = Path(tmp) / 'ov.json'
+            jf.write_text('{}', encoding='utf-8')
+            with redirect_stderr(io.StringIO()):
+                with self.assertRaises(SystemExit) as ctx:
+                    runner.main(['run', 'training', '--json', '{}', '--json-file', str(jf), '--dry-run'])
+            self.assertEqual(ctx.exception.code, 2)
+
+    def test_review_fixes_launching_game_recovery_and_waiter_liveness(self):
+        import win32api
+        import win32event
+        from unittest.mock import patch
+        from src.agent_bridge import runner
+
+        # 1. _maybe_auto_launch_game restores state='connecting' after window appears.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / 'configs').mkdir()
+            (root / 'configs' / 'official_launcher.txt').write_text('E:\\launcher.exe', encoding='utf-8')
+            run_file = root / 'run.json'
+            run_file.write_text(json.dumps({'run_id': 'lg1', 'state': 'connecting'}), encoding='utf-8')
+            cancel_file = root / 'run.cancel'
+            win_states = [
+                {'game_windows': []},
+                {'game_windows': [{'hwnd': 1, 'pid': 2, 'client_width': 1920, 'client_height': 1080}]},
+            ]
+            with patch.object(runner, '_inspect_windows_and_processes', side_effect=win_states), \
+                 patch('subprocess.Popen', return_value=SimpleNamespace(poll=lambda: 0, terminate=lambda: None, kill=lambda: None, wait=lambda timeout=None: 0)):
+                ok, err = runner._maybe_auto_launch_game(root, run_file, auto_launch=True, launch_timeout=120, cancel_file=cancel_file)
+            self.assertTrue(ok)
+            self.assertIsNone(err)
+            self.assertEqual(json.loads(run_file.read_text(encoding='utf-8'))['state'], 'connecting')
+
+        # 2. run_plan_in_process writes state='failed' even when exception fires while state=='launching_game'.
+        old_cwd = os.getcwd()
+        with tempfile.TemporaryDirectory() as tmp:
+            try:
+                root = Path(tmp)
+                built = runner.build_plan_file(root, [{'task': 'coffee'}])
+                plan_path = Path(built['plan_path'])
+                run_file = Path(built['run_file'])
+
+                def leave_launching_game(_root, rf, **_kw):
+                    runner.update_run_meta(rf, {'state': 'launching_game'})
+                    return True, None
+
+                with patch.object(runner, 'WORKING_DIR', root), \
+                     patch.object(runner, 'blocking_pending_for_tasks', return_value={'has_pending': False, 'count': 0, 'records': []}), \
+                     patch.object(runner, 'restore_minimized_game_windows', return_value=[]), \
+                     patch.object(runner, '_maybe_auto_launch_game', side_effect=leave_launching_game), \
+                     patch('main.create_app', side_effect=RuntimeError('boom_after_launch')):
+                    rc = runner.run_plan_in_process(plan_path, gui=False, enable_mcp=False, auto_launch=True)
+                self.assertEqual(rc, 1)
+                saved = json.loads(run_file.read_text(encoding='utf-8'))
+                self.assertEqual(saved['state'], 'failed')
+                self.assertIn('boom_after_launch', saved['error'])
+            finally:
+                os.chdir(old_cwd)
+
+        # 3. wait_for_run elevated PID liveness fallback on WAIT_TIMEOUT + startup_timeout fast-fail.
+        class _FakeWinError(OSError):
+            def __init__(self, code: int):
+                super().__init__(code, f'winerror {code}')
+                self.winerror = code
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            runs_dir = root / 'reports' / 'agent' / 'runs'
+            runs_dir.mkdir(parents=True)
+            rf_dead = runs_dir / 'dead_elevated.json'
+            rf_dead.write_text(json.dumps({
+                'run_id': 'dead_elevated',
+                'state': 'launching_game',
+                'pid': 717171,
+                'summary': 'auto launching',
+                'steps': [{'index': 1, 'task': 'DailyUnifiedTask', 'status': 'pending'}],
+            }), encoding='utf-8')
+            with patch.object(win32api, 'OpenProcess', side_effect=_FakeWinError(5)), \
+                 patch.object(win32event, 'WaitForMultipleObjects', return_value=win32event.WAIT_TIMEOUT), \
+                 patch('src.agent_bridge.config_manager._is_pid_alive', return_value=False):
+                rc_d, sum_d = runner.wait_for_run(root, 'dead_elevated', timeout=5.0)
+            self.assertEqual(rc_d, 1)
+            self.assertTrue(sum_d.get('process_exited_without_terminal'))
+
+            rf_stuck = runs_dir / 'stuck_launch.json'
+            rf_stuck.write_text(json.dumps({
+                'run_id': 'stuck_launch',
+                'state': 'launching',
+                'pid': None,
+                'summary': 'launching',
+                'steps': [{'index': 1, 'task': 'DailyUnifiedTask', 'status': 'pending'}],
+            }), encoding='utf-8')
+            rc_s, sum_s = runner.wait_for_run(root, 'stuck_launch', timeout=5.0, startup_timeout=0.05)
+            self.assertEqual(rc_s, 1)
+            self.assertTrue(sum_s.get('startup_timed_out'))
+
+    def test_review_fixes_dev_client_session_timeout_prune_and_stop(self):
+        import io
+        from contextlib import redirect_stdout
+        from unittest.mock import patch
+        from PIL import Image
+        from src.agent_bridge import dev_client, runner
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # 1. run_code reuses a single NativeMcpHttpClient session and closes it once.
+            stats = {'inits': 0, 'closes': 0, 'calls': [], 'instances': 0}
+
+            class FakeSessionClient:
+                def __init__(self, url, token, timeout=20.0):
+                    stats['instances'] += 1
+                    self.url = url
+                    self.token = token
+                    self.timeout = timeout
+                    self.session_id = None
+
+                def initialize(self):
+                    stats['inits'] += 1
+                    self.session_id = 'sid-1'
+
+                def call_tool(self, name, args=None):
+                    if not self.session_id:
+                        self.initialize()
+                    stats['calls'].append(name)
+                    if name == 'run_code':
+                        return {'run_id': 'rc_reuse', 'state': 'running'}
+                    if name == 'get_run_status':
+                        polls = stats['calls'].count('get_run_status')
+                        return {'run_id': 'rc_reuse', 'state': 'running' if polls == 1 else 'succeeded', 'result': 'ok'}
+                    if name == 'screenshot':
+                        return {'path': ''}
+                    raise AssertionError(name)
+
+                def close(self):
+                    stats['closes'] += 1
+                    self.session_id = None
+
+            with patch.object(dev_client, 'discover_local_mcp_servers', return_value=[{'url': 'http://127.0.0.1:8765/mcp', 'token': 'tok', 'pid': 11}]), \
+                 patch.object(dev_client, 'NativeMcpHttpClient', FakeSessionClient):
+                out = dev_client.run_code(root, '1+1', capture_after=True, wait_seconds=5)
+            self.assertEqual(out['run']['state'], 'succeeded')
+            self.assertEqual(stats['instances'], 1)
+            self.assertEqual(stats['inits'], 1)
+            self.assertEqual(stats['closes'], 1)
+            self.assertEqual(stats['calls'], ['run_code', 'get_run_status', 'get_run_status', 'screenshot'])
+
+            # 2. run_code timeout sets timed_out, calls stop_task, and skips capture_after.
+            timeout_calls = []
+
+            def fake_timeout_tool(_rt, tool, args=None, **_kw):
+                timeout_calls.append(tool)
+                if tool == 'run_code':
+                    return {'run_id': 'rc_to', 'state': 'running'}, {'url': 'http://127.0.0.1:8765/mcp', 'pid': 11}
+                if tool == 'get_run_status':
+                    return {'run_id': 'rc_to', 'state': 'running'}, {'url': 'http://127.0.0.1:8765/mcp', 'pid': 11}
+                if tool == 'stop_task':
+                    return {'run_id': 'rc_to', 'state': 'stopping'}, {'url': 'http://127.0.0.1:8765/mcp', 'pid': 11}
+                raise AssertionError(tool)
+
+            with patch.object(dev_client, 'call_native_tool', side_effect=fake_timeout_tool), \
+                 patch.object(dev_client.time, 'sleep', return_value=None):
+                res_to = dev_client.run_code(root, 'while True: pass', wait_seconds=2, capture_after=True)
+            self.assertTrue(res_to['timed_out'])
+            self.assertTrue(res_to['stop_requested'])
+            self.assertEqual(res_to['screenshot_skipped'], 'run_code_timed_out')
+            self.assertIn('stop_task', timeout_calls)
+            self.assertNotIn('screenshot', timeout_calls)
+
+            # 3. postprocess_screenshot prunes derived webp files beyond keep=30 and keeps raw 32-hex PNGs.
+            obs = root / 'obs'
+            obs.mkdir()
+            raw_png = obs / ('a' * 32 + '.png')
+            buf = io.BytesIO()
+            Image.new('RGB', (100, 50), (10, 20, 30)).save(buf, format='PNG')
+            raw = buf.getvalue()
+            raw_png.write_bytes(raw)
+            base_t = 1_700_000_000.0
+            for i in range(32):
+                fp = obs / (f'{i:032x}_' + 'b' * 16 + '_w1280.webp')
+                fp.write_bytes(b'w')
+                os.utime(fp, (base_t + i, base_t + i))
+            res_shot = dev_client.postprocess_screenshot(raw, raw_png)
+            self.assertTrue(raw_png.is_file())
+            self.assertTrue(Path(res_shot['path']).is_file())
+            derived_left = [p for p in obs.iterdir() if p.suffix == '.webp']
+            self.assertEqual(len(derived_left), 30)
+
+            # 4. stop_running returns stopped=False when all actions error, and CLI stop exits 1.
+            class FailHttp:
+                def __init__(self, url, token, timeout=8.0):
+                    pass
+
+                def call_tool(self, name, args=None):
+                    raise RuntimeError('access denied')
+
+                def close(self):
+                    pass
+
+            with patch.object(dev_client, 'discover_local_mcp_servers', return_value=[{'url': 'http://127.0.0.1:8765/mcp', 'token': 'tok', 'pid': 222}]), \
+                 patch.object(dev_client, 'NativeMcpHttpClient', FailHttp):
+                stopped = dev_client.stop_running(root, reason='test fail')
+            self.assertFalse(stopped['stopped'])
+            buf = io.StringIO()
+            with patch.object(dev_client, 'stop_running', return_value=stopped), redirect_stdout(buf):
+                rc_stop = runner.main(['stop'])
+            self.assertEqual(rc_stop, 1)
+
+    def test_review_fixes_logs_window_and_oksp_ps1_cross_cwd(self):
+        import subprocess
+        from src.agent_bridge import runner
+
+        # 1. logs --run-id respects finished_at upper bound and preserves duplicates crossing --since.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            logs_dir = root / 'logs'
+            runs_dir = root / 'reports' / 'agent' / 'runs'
+            logs_dir.mkdir(parents=True)
+            runs_dir.mkdir(parents=True)
+            lines = [
+                '2026-12-29 16:19:50,000 INFO TaskExecutor repeated_msg',
+                '2026-12-29 16:19:55,000 INFO TaskExecutor repeated_msg',
+                '2026-12-29 16:20:05,000 INFO TaskExecutor repeated_msg',
+                '2026-12-29 16:20:08,000 INFO TaskExecutor repeated_msg',
+                '2026-12-29 16:21:00,000 INFO TaskExecutor inside_done',
+                '2026-12-29 16:25:00,000 INFO TaskExecutor after_finish_outside',
+            ]
+            (logs_dir / 'ok-script.log').write_text('\n'.join(lines), encoding='utf-8')
+            (runs_dir / 'rw1.json').write_text(json.dumps({
+                'started_at': '2026-12-29T16:20:00+08:00',
+                'finished_at': '2026-12-29T16:22:00+08:00',
+            }), encoding='utf-8')
+            res = runner.read_logs(root, run_id='rw1')
+            self.assertEqual(res['since'], '2026-12-29 16:20:00')
+            self.assertEqual(res['until'], '2026-12-29 16:22:00')
+            self.assertTrue(any('repeated_msg [x2]' in ln for ln in res['lines']))
+            self.assertTrue(any('inside_done' in ln for ln in res['lines']))
+            self.assertFalse(any('after_finish_outside' in ln for ln in res['lines']))
+
+        # 2. oksp.ps1 invoked from another cwd succeeds with valid UTF-8 JSON.
+        if os.name == 'nt':
+            repo_root = Path(__file__).resolve().parents[1]
+            ps1 = repo_root / 'oksp.ps1'
+            proc = subprocess.run(
+                ['powershell.exe', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', str(ps1), 'status'],
+                cwd=tempfile.gettempdir(),
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                encoding='utf-8',
+                timeout=30,
+            )
+            self.assertEqual(proc.returncode, 0, msg=proc.stderr or proc.stdout)
+            payload = json.loads(proc.stdout.strip())
+            self.assertIn('ok_sp_version', payload)
+            self.assertTrue(payload.get('brief'))
+
 
 class NativeMcpHttpClientIntegrationTests(unittest.TestCase):
     """Test src.agent_bridge.dev_client.NativeMcpHttpClient against real ok-script create_mcp_app + uvicorn."""

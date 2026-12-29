@@ -63,7 +63,7 @@ def _update_run_file(run_file: Path, patch: dict[str, Any]) -> None:
 
 
 def update_run_meta(run_file: Path, patch: dict[str, Any]) -> None:
-    """Public atomic metadata patch helper for external callers such as server.py."""
+    """Public atomic metadata patch helper for external callers."""
     _update_run_file(Path(run_file), patch)
 
 
@@ -93,7 +93,7 @@ def _redirect_console_log(log_path: Path) -> None:
 
 
 def _start_cancel_watcher(cancel_file: Path, app_holder: list, stop_flag: threading.Event) -> threading.Thread:
-    """Watch for cooperative .cancel sentinel file so oksp_stop works even without MCP."""
+    """Watch for cooperative .cancel sentinel file so oksp.ps1 stop works even without MCP."""
     def _watch():
         while not stop_flag.is_set():
             if cancel_file.exists():
@@ -111,6 +111,105 @@ def _start_cancel_watcher(cancel_file: Path, app_holder: list, stop_flag: thread
     return t
 
 
+def _evaluate_plan_steps(root: Path, steps: list[dict[str, Any]]) -> dict[str, Any]:
+    """Single source of truth for step validation, cost estimates, warnings, and explicit timeouts."""
+    if not isinstance(steps, list) or not steps:
+        raise ValueError('steps 必须是非空列表')
+    step_tasks: list[str] = []
+    validated_steps: list[dict[str, Any]] = []
+    previews: list[dict[str, Any]] = []
+    warnings: list[str] = []
+    daily_auto_training = False
+    has_standalone_training = False
+    total_max_energy = 0
+    has_unbounded_energy = False
+    explicit_timeouts: list[int] = []
+
+    for idx, step in enumerate(steps, 1):
+        if not isinstance(step, dict) or 'task' not in step:
+            raise ValueError(f'第 {idx} 步必须包含 task 字段')
+        canonical = resolve_task_name(step['task'])
+        step_tasks.append(canonical)
+        overrides = step.get('overrides') if 'overrides' in step else step.get('updates')
+        overrides = overrides or {}
+        if overrides:
+            res = apply_task_config(root, canonical, overrides, dry_run=True, include_config=True)
+            cfg = res.get('config') or {}
+            entry: dict[str, Any] = {
+                'index': idx,
+                'task': canonical,
+                'note': str(step.get('note', '')),
+                'changed_keys': res.get('changed_keys', []),
+                'diff': res.get('diff', {}),
+                'estimate': res.get('estimate'),
+            }
+        else:
+            res = get_task_config(root, canonical, include_estimate=True)
+            cfg = res.get('config') or {}
+            entry = {
+                'index': idx,
+                'task': canonical,
+                'note': str(step.get('note', '')),
+                'changed_keys': [],
+                'estimate': res.get('estimate'),
+            }
+        if canonical == 'DailyUnifiedTask' and cfg.get('自动历练') is True:
+            daily_auto_training = True
+        if canonical == 'TrainingTask':
+            has_standalone_training = True
+        if 'timeout' in overrides or '总超时（秒）' in overrides:
+            t_val = cfg.get('总超时（秒）')
+            if type(t_val) is int and t_val > 0:
+                explicit_timeouts.append(t_val)
+        est = entry.get('estimate')
+        if isinstance(est, dict):
+            if est.get('unbounded_energy'):
+                has_unbounded_energy = True
+            me = est.get('max_energy')
+            if type(me) is int and me > 0:
+                total_max_energy += me
+            if est.get('reason'):
+                intentional_daily_off = (
+                    canonical == 'DailyUnifiedTask'
+                    and est['reason'] == '历练未启用'
+                    and (
+                        overrides.get('自动历练') is False
+                        or (('only_modules' in overrides or 'skip_modules' in overrides) and cfg.get('自动历练') is False)
+                    )
+                )
+                if not intentional_daily_off:
+                    warnings.append(f'第 {idx} 步 ({canonical}) 预检提示：{est["reason"]}')
+        validated_steps.append({
+            'task': canonical,
+            'overrides': overrides,
+            'note': str(step.get('note', '')),
+            'estimate': est,
+        })
+        previews.append(entry)
+
+    if daily_auto_training and has_standalone_training:
+        warnings.append('计划中同时开启了一键日常内的「自动历练」与独立的「TrainingTask」，请确认不会重复刷本或超支精力。')
+    return {
+        'step_tasks': step_tasks,
+        'validated_steps': validated_steps,
+        'previews': previews,
+        'warnings': warnings,
+        'total_max_energy': total_max_energy,
+        'has_unbounded_energy': has_unbounded_energy,
+        'explicit_timeouts': explicit_timeouts,
+    }
+
+
+def _resolve_wait_timeout(wait_timeout: float | None, evaluated: dict[str, Any]) -> float:
+    if wait_timeout is not None:
+        return max(1.0, float(wait_timeout))
+    explicit = evaluated.get('explicit_timeouts') or ()
+    total_step_timeout = sum(explicit)
+    if total_step_timeout > 0:
+        return min(7200.0, max(900.0, float(total_step_timeout) + 120.0))
+    return 900.0
+
+
 def build_plan_file(
     root: Path,
     steps: list[dict[str, Any]],
@@ -121,43 +220,12 @@ def build_plan_file(
     initial_pid: int | None = None,
     initial_state: str = 'queued',
     initial_summary: str | None = None,
+    evaluated: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Validate every step in a plan, compute estimates/warnings, and persist under reports/agent/plans/."""
-    if not isinstance(steps, list) or not steps:
-        raise ValueError('steps 必须是非空列表')
-    validated_steps: list[dict[str, Any]] = []
-    warnings: list[str] = []
-    daily_auto_training = False
-    has_standalone_training = False
-
-    for idx, step in enumerate(steps, 1):
-        if not isinstance(step, dict) or 'task' not in step:
-            raise ValueError(f'第 {idx} 步必须包含 task 字段')
-        canonical = resolve_task_name(step['task'])
-        overrides = step.get('overrides') or {}
-        preview = apply_task_config(root, canonical, overrides, dry_run=True) if overrides else get_task_config(root, canonical)
-        est = preview.get('estimate')
-        if canonical == 'DailyUnifiedTask' and preview['config'].get('自动历练') is True:
-            daily_auto_training = True
-        if canonical == 'TrainingTask':
-            has_standalone_training = True
-        if isinstance(est, dict) and est.get('reason'):
-            intentional_daily_off = (
-                canonical == 'DailyUnifiedTask'
-                and overrides.get('自动历练') is False
-                and est['reason'] == '历练未启用'
-            )
-            if not intentional_daily_off:
-                warnings.append(f'第 {idx} 步 ({canonical}) 预检提示：{est["reason"]}')
-        validated_steps.append({
-            'task': canonical,
-            'overrides': overrides,
-            'note': str(step.get('note', '')),
-            'estimate': est,
-        })
-
-    if daily_auto_training and has_standalone_training:
-        warnings.append('计划中同时开启了一键日常内的「自动历练」与独立的「TrainingTask」，请确认不会重复刷本或超支精力。')
+    ev = evaluated if evaluated is not None else _evaluate_plan_steps(root, steps)
+    validated_steps = ev['validated_steps']
+    warnings = ev['warnings']
 
     rid = run_id or _now_tag()
     plan_dir = root / 'reports' / 'agent' / 'plans'
@@ -274,6 +342,8 @@ def launch_elevated_runner(
     timeout_ms = int(max(3.0, float(timeout)) * 1000)
     driver_code = (
         "$ErrorActionPreference = 'Stop'\n"
+        "[Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false)\n"
+        "$OutputEncoding = New-Object System.Text.UTF8Encoding($false)\n"
         f"$tramp = {_ps_sq(str(trampoline))}\n"
         f"$done = {_ps_sq(str(reg_done))}\n"
         f"$log = {_ps_sq(str(reg_log))}\n"
@@ -457,6 +527,10 @@ def _maybe_auto_launch_game(
 
     after = _inspect_windows_and_processes()
     if after.get('game_windows'):
+        _update_run_file(run_file, {
+            'state': 'connecting',
+            'summary': '游戏窗口已就绪，正在初始化并连接任务执行器',
+        })
         return True, None
     return False, (
         f'LauncherTask 结束（rc={rc}）但仍未检测到游戏窗口'
@@ -604,7 +678,7 @@ def run_plan_in_process(
             and getattr(app, '_mcp_server', None) is not None
         ):
             _update_run_file(run_file, {'mcp_kept_alive': True})
-            print(f'Agent 计划已结束，按 --keep-mcp-alive 保留原生 MCP Server（端口 {mcp_port}），调用 oksp_stop 可优雅退出。')
+            print(f'Agent 计划已结束，按 --keep-mcp-alive 保留原生 MCP Server（端口 {mcp_port}），调用 oksp.ps1 stop 可优雅退出。')
             while not app.exit_event.wait(0.5):
                 if cancel_file.exists():
                     break
@@ -614,7 +688,7 @@ def run_plan_in_process(
         tb = traceback.format_exc()
         print(tb)
         rec = json.loads(run_file.read_text(encoding='utf-8')) if run_file.exists() else {'run_id': run_id}
-        if rec.get('state') in (None, 'queued', 'launching', 'connecting', 'running'):
+        if rec.get('state') in (None, 'queued', 'launching', 'launching_game', 'connecting', 'running'):
             _update_run_file(run_file, {
                 'state': 'failed',
                 'error_type': type(exc).__name__,
@@ -655,11 +729,7 @@ def serve_mcp_in_process(*, gui: bool = True, port: int = 8765, connect: bool = 
     if not gui:
         sys.argv.append('--headless')
 
-    if connect:
-        from src.windows import game_config
-        config = game_config()
-    else:
-        config = game_config()
+    config = game_config()
     config['onetime_tasks'] = [
         *config['onetime_tasks'],
         ['src.agent_bridge.plan_task', 'AgentPlanTask'],
@@ -975,32 +1045,45 @@ def _normalize_since(since: str) -> str:
     return s
 
 
-def _filter_lines_since(lines: list[str], since: str) -> list[str]:
-    norm = _normalize_since(since)
-    if not norm:
+def _filter_lines_window(lines: list[str], since: str = '', until: str = '') -> list[str]:
+    norm_since = _normalize_since(since)
+    norm_until = _normalize_since(until)
+    if not norm_since and not norm_until:
         return lines
-    has_date = bool(re.match(r'^\d{4}-\d{2}-\d{2} ', norm))
+    since_has_date = bool(norm_since and re.match(r'^\d{4}-\d{2}-\d{2} ', norm_since))
+    until_has_date = bool(norm_until and re.match(r'^\d{4}-\d{2}-\d{2} ', norm_until))
     latest_date = ''
-    if not has_date:
+    if (norm_since and not since_has_date) or (norm_until and not until_has_date):
         for ln in reversed(lines):
             m = _LINE_FULL_TS_RE.match(ln)
             if m:
                 latest_date = m.group(1)
                 break
+
+    def _cmp(ts_full: str | None, ts_short: str | None, bound: str, bound_has_date: bool) -> int:
+        if ts_full is not None:
+            if bound_has_date:
+                return -1 if ts_full < bound else (1 if ts_full > bound else 0)
+            d, t = ts_full[:10], ts_full[11:19]
+            if latest_date and d != latest_date:
+                return -1 if d < latest_date else 1
+            return -1 if t < bound else (1 if t > bound else 0)
+        if ts_short is not None:
+            cmp_bound = bound[11:19] if bound_has_date else bound
+            return -1 if ts_short < cmp_bound else (1 if ts_short > cmp_bound else 0)
+        return 0
+
     out: list[str] = []
-    keeping = False
+    keeping = not norm_since
     for ln in lines:
         m_full = _LINE_FULL_TS_RE.match(ln)
-        if m_full:
-            d, t = m_full.group(1), m_full.group(2)
-            if has_date:
-                keeping = f'{d} {t}' >= norm
-            else:
-                keeping = (d == latest_date and t >= norm) if latest_date else (t >= norm)
-        else:
-            m_short = _LINE_SHORT_TS_RE.match(ln)
-            if m_short and not has_date:
-                keeping = m_short.group(1) >= norm
+        m_short = None if m_full else _LINE_SHORT_TS_RE.match(ln)
+        if m_full or m_short:
+            ts_full = f'{m_full.group(1)} {m_full.group(2)}' if m_full else None
+            ts_short = m_short.group(1) if m_short else None
+            after_start = True if not norm_since else (_cmp(ts_full, ts_short, norm_since, since_has_date) >= 0)
+            before_end = True if not norm_until else (_cmp(ts_full, ts_short, norm_until, until_has_date) <= 0)
+            keeping = after_start and before_end
         if keeping:
             out.append(ln)
     return out
@@ -1017,7 +1100,7 @@ def read_logs(
     raw: bool = False,
     max_chars: int = 5000,
 ) -> dict[str, Any]:
-    """Read tail lines of ok-sp logs with noise filtering, dupe folding, --since/--run-id, and char cap."""
+    """Read tail lines of ok-sp logs with noise filtering, --since/--run-id, and char cap."""
     root = Path(root)
     mapping = {
         'ok-script': root / 'logs' / 'ok-script.log',
@@ -1029,30 +1112,32 @@ def read_logs(
         raise ValueError(f'未知日志源 {source!r}，可选：{list(mapping)}')
 
     eff_since = since.strip()
+    eff_until = ''
     if not eff_since and run_id.strip():
         rf = root / 'reports' / 'agent' / 'runs' / f'{run_id.strip()}.json'
         if not rf.is_file():
             raise ValueError(f'未找到运行记录：{run_id.strip()}')
         rec = json.loads(rf.read_text(encoding='utf-8'))
         eff_since = str(rec.get('started_at') or rec.get('created_at') or '')
+        eff_until = str(rec.get('finished_at') or '')
 
-    fetch_limit = max(1, min(int(lines), 500))
-    scan_bytes = None
-    if eff_since:
-        fetch_limit = 500
-        scan_bytes = 1024 * 1024
+    req_lines = max(1, min(int(lines), 500))
+    has_window = bool(eff_since or eff_until)
+    fetch_limit = 500 if has_window else req_lines
+    scan_bytes = (1024 * 1024) if has_window else None
 
     tail = tail_log_lines(
         path,
         limit=fetch_limit,
         pattern=pattern,
         exclude_noise=(not raw),
-        collapse_dupes=(not raw),
+        collapse_dupes=(not raw and not has_window),
         max_scan_bytes=scan_bytes,
     )
-    if eff_since:
-        tail = _filter_lines_since(tail, eff_since)
-    req_lines = max(1, min(int(lines), 500))
+    if has_window:
+        tail = _filter_lines_window(tail, since=eff_since, until=eff_until)
+        if not raw:
+            tail = collapse_duplicate_log_lines(tail)
     if len(tail) > req_lines:
         tail = tail[-req_lines:]
 
@@ -1082,71 +1167,15 @@ def read_logs(
     }
     if eff_since:
         out['since'] = _normalize_since(eff_since)
+    if eff_until:
+        out['until'] = _normalize_since(eff_until)
     return out
 
 
 def preview_plan_steps(root: Path, steps: list[dict[str, Any]]) -> tuple[list[str], list[dict[str, Any]], list[str], int]:
     """Validate steps without writing any files; return (tasks, previews, warnings, total_max_energy)."""
-    step_tasks: list[str] = []
-    previews: list[dict[str, Any]] = []
-    warnings: list[str] = []
-    daily_auto_training = False
-    has_standalone_training = False
-    total_max_energy = 0
-
-    for idx, step in enumerate(steps, 1):
-        if not isinstance(step, dict) or 'task' not in step:
-            raise ValueError('steps 中每一项都必须是包含 task 字段的对象')
-        canonical = resolve_task_name(step['task'])
-        step_tasks.append(canonical)
-        overrides = step.get('overrides') if 'overrides' in step else step.get('updates')
-        overrides = overrides or {}
-        if overrides:
-            res = apply_task_config(root, canonical, overrides, dry_run=True, include_config=True)
-            cfg = res.get('config') or {}
-            entry: dict[str, Any] = {
-                'index': idx,
-                'task': canonical,
-                'note': str(step.get('note', '')),
-                'changed_keys': res.get('changed_keys', []),
-                'diff': res.get('diff', {}),
-                'estimate': res.get('estimate'),
-            }
-        else:
-            res = get_task_config(root, canonical, include_estimate=True)
-            cfg = res.get('config') or {}
-            entry = {
-                'index': idx,
-                'task': canonical,
-                'note': str(step.get('note', '')),
-                'changed_keys': [],
-                'estimate': res.get('estimate'),
-            }
-        if canonical == 'DailyUnifiedTask' and cfg.get('自动历练') is True:
-            daily_auto_training = True
-        if canonical == 'TrainingTask':
-            has_standalone_training = True
-        est = entry.get('estimate')
-        if isinstance(est, dict):
-            me = est.get('max_energy')
-            if isinstance(me, int) and me > 0:
-                total_max_energy += me
-            if est.get('reason'):
-                intentional_daily_off = (
-                    canonical == 'DailyUnifiedTask'
-                    and est['reason'] == '历练未启用'
-                    and (
-                        overrides.get('自动历练') is False
-                        or (('only_modules' in overrides or 'skip_modules' in overrides) and cfg.get('自动历练') is False)
-                    )
-                )
-                if not intentional_daily_off:
-                    warnings.append(f'第 {idx} 步 ({canonical}) 预检提示：{est["reason"]}')
-        previews.append(entry)
-
-    if daily_auto_training and has_standalone_training:
-        warnings.append('计划中同时开启了一键日常内的「自动历练」与独立的「TrainingTask」，请确认不会重复刷本或超支精力。')
-    return step_tasks, previews, warnings, total_max_energy
+    ev = _evaluate_plan_steps(root, steps)
+    return ev['step_tasks'], ev['previews'], ev['warnings'], ev['total_max_energy']
 
 
 def _execute_plan_command(
@@ -1156,7 +1185,7 @@ def _execute_plan_command(
     dry_run: bool = False,
     max_energy: int | None = None,
     wait: bool = True,
-    wait_timeout: float = 900.0,
+    wait_timeout: float | None = None,
     continue_on_error: bool = True,
     restore_configs_after: bool = True,
     auto_launch: bool = True,
@@ -1177,12 +1206,26 @@ def _execute_plan_command(
             'note': str(step.get('note', '')),
         })
 
-    step_tasks, previews, warnings, total_max_energy = preview_plan_steps(root, norm_steps)
+    ev = _evaluate_plan_steps(root, norm_steps)
+    step_tasks = ev['step_tasks']
+    previews = ev['previews']
+    warnings = ev['warnings']
+    total_max_energy = ev['total_max_energy']
+    has_unbounded = ev['has_unbounded_energy']
     pending = blocking_pending_for_tasks(root, step_tasks)
     oksp_procs = list_oksp_processes()
 
+    cap_reason: str | None = None
+    if max_energy is not None:
+        if has_unbounded:
+            cap_reason = 'unbounded_energy_with_cap'
+        elif total_max_energy > max_energy:
+            cap_reason = 'max_energy_exceeded'
+        elif warnings:
+            cap_reason = 'safety_cap_or_warning'
+
     if dry_run:
-        would_start = (not pending['has_pending']) and (not oksp_procs)
+        would_start = (not pending['has_pending']) and (not oksp_procs) and (cap_reason is None)
         out: dict[str, Any] = {
             'dry_run': True,
             'would_start': would_start,
@@ -1190,9 +1233,10 @@ def _execute_plan_command(
             'steps': previews,
             'warnings': warnings,
         }
-        if max_energy is not None and total_max_energy > max_energy:
-            out['would_start'] = False
-            out['reason'] = 'max_energy_exceeded'
+        if has_unbounded:
+            out['has_unbounded_energy'] = True
+        if cap_reason is not None:
+            out['reason'] = cap_reason
             out['max_energy_limit'] = max_energy
         elif pending['has_pending']:
             out['reason'] = 'pending_records_present'
@@ -1218,11 +1262,12 @@ def _execute_plan_command(
             'message': '检测到已有 ok-sp 实例在运行，请先等待其结束或执行 stop。',
             'oksp_processes': oksp_procs,
         }
-    if max_energy is not None and (total_max_energy > max_energy or warnings):
+    if cap_reason is not None:
         return 2, {
             'started': False,
-            'reason': 'safety_cap_or_warning',
+            'reason': 'safety_cap_or_warning' if cap_reason in ('max_energy_exceeded', 'safety_cap_or_warning') else cap_reason,
             'total_max_energy': total_max_energy,
+            'has_unbounded_energy': has_unbounded,
             'max_energy_limit': max_energy,
             'warnings': warnings,
             'steps': previews,
@@ -1235,6 +1280,7 @@ def _execute_plan_command(
         restore_configs_after=restore_configs_after,
         initial_state='launching',
         initial_summary='已拉起提权计划任务，等待连接游戏窗口',
+        evaluated=ev,
     )
     runner_args = ['run-plan', '--plan', built['plan_path'], '--mcp-port', str(int(mcp_port))]
     if gui:
@@ -1276,7 +1322,8 @@ def _execute_plan_command(
             payload['scoped_ignored_pending'] = pending['scoped_ignored']
         return 0, payload
 
-    rc, summary = wait_for_run(root, built['run_id'], timeout=wait_timeout)
+    eff_wait_timeout = _resolve_wait_timeout(wait_timeout, ev)
+    rc, summary = wait_for_run(root, built['run_id'], timeout=eff_wait_timeout)
     out = {'started': True, 'waited': True, **summary}
     if pending.get('scoped_ignored'):
         out['scoped_ignored_pending'] = pending['scoped_ignored']
@@ -1313,7 +1360,20 @@ def _parse_region(raw: str | None) -> list[int] | None:
     return [int(p) for p in parts]
 
 
-def wait_for_run(root: Path, run_id: str = '', *, timeout: float = 600.0) -> tuple[int, dict[str, Any]]:
+def _load_json_dict(raw_json: str) -> dict[str, Any]:
+    parsed = json.loads(raw_json)
+    if not isinstance(parsed, dict):
+        raise ValueError('JSON 配置覆盖必须是对象 {...}')
+    return parsed
+
+
+def wait_for_run(
+    root: Path,
+    run_id: str = '',
+    *,
+    timeout: float = 600.0,
+    startup_timeout: float = 45.0,
+) -> tuple[int, dict[str, Any]]:
     """Block efficiently via OS kernel events (process handle + directory change) until run finishes."""
     root = Path(root)
     runs_dir = root / 'reports' / 'agent' / 'runs'
@@ -1324,7 +1384,8 @@ def wait_for_run(root: Path, run_id: str = '', *, timeout: float = 600.0) -> tup
     if run_file is None or not run_file.is_file():
         return 1, {'found': False, 'error': f'未找到运行记录：{run_id or "(latest)"}'}
 
-    deadline = time.monotonic() + max(1.0, float(timeout))
+    wait_started = time.monotonic()
+    deadline = wait_started + max(1.0, float(timeout))
     win_wait = os.name == 'nt'
     last_sig: tuple[int, int] | None = None
     rec: dict[str, Any] = {}
@@ -1373,7 +1434,8 @@ def wait_for_run(root: Path, run_id: str = '', *, timeout: float = 600.0) -> tup
                 code = 0 if state in ('succeeded', 'partial') else 2 if state == 'blocked_pending' else 1
                 return code, summary
 
-            remaining_ms = int((deadline - time.monotonic()) * 1000)
+            now = time.monotonic()
+            remaining_ms = int((deadline - now) * 1000)
             if remaining_ms <= 0:
                 return 3, _compact_run_summary(run_file, root, timed_out=True)
 
@@ -1388,6 +1450,23 @@ def wait_for_run(root: Path, run_id: str = '', *, timeout: float = 600.0) -> tup
                     h_dir = None
 
             new_pid = pid if (isinstance(pid, int) and pid > 0) else None
+            if (
+                state in ('queued', 'launching')
+                and new_pid is None
+                and startup_timeout > 0
+                and (now - wait_started) >= startup_timeout
+            ):
+                rec2, last_sig = _read_run_if_changed(run_file, None)
+                if rec2 is not None:
+                    rec = rec2
+                if rec.get('state') in TERMINAL_STATES:
+                    continue
+                if rec.get('state') in ('queued', 'launching') and not (isinstance(rec.get('pid'), int) and rec['pid'] > 0):
+                    summary = _compact_run_summary(run_file, root, timed_out=False)
+                    summary['startup_timed_out'] = True
+                    summary['error'] = f'提权子进程在 {int(startup_timeout)}s 内未回报 PID（可能启动阶段崩溃），请检查 console_log'
+                    return 1, summary
+
             if new_pid != h_proc_pid:
                 if h_proc is not None:
                     try:
@@ -1406,7 +1485,8 @@ def wait_for_run(root: Path, run_id: str = '', *, timeout: float = 600.0) -> tup
                         err_code = _winerror_code(exc)
                         # Only ERROR_INVALID_PARAMETER (87) confirms the PID no longer exists;
                         # ERROR_ACCESS_DENIED (5) happens when watching an elevated process
-                        # from a non-elevated waiter, so fall back to directory notifications.
+                        # from a non-elevated waiter, so fall back to directory notifications +
+                        # periodic psutil.pid_exists checks on WAIT_TIMEOUT.
                         if err_code == 87:
                             rec2, last_sig = _read_run_if_changed(run_file, None)
                             if rec2 is not None:
@@ -1429,7 +1509,15 @@ def wait_for_run(root: Path, run_id: str = '', *, timeout: float = 600.0) -> tup
                 time.sleep(min(0.25, remaining_ms / 1000.0))
                 continue
 
-            rc = win32event.WaitForMultipleObjects(handles, False, min(remaining_ms, 15000))
+            if h_proc is None and h_proc_pid is not None:
+                slice_ms = min(remaining_ms, 5000)
+            elif state in ('queued', 'launching') and h_proc_pid is None and startup_timeout > 0:
+                startup_rem_ms = max(200, int((wait_started + startup_timeout - time.monotonic()) * 1000))
+                slice_ms = min(remaining_ms, startup_rem_ms, 5000)
+            else:
+                slice_ms = min(remaining_ms, 15000)
+
+            rc = win32event.WaitForMultipleObjects(handles, False, slice_ms)
             if proc_idx is not None and rc == win32event.WAIT_OBJECT_0 + proc_idx:
                 # Target process signaled exit: re-check final JSON cleanly (once after brief grace).
                 rec2, last_sig = _read_run_if_changed(run_file, None)
@@ -1454,6 +1542,18 @@ def wait_for_run(root: Path, run_id: str = '', *, timeout: float = 600.0) -> tup
                     except Exception:
                         pass
                     h_dir = None
+            elif rc == win32event.WAIT_TIMEOUT:
+                if h_proc is None and h_proc_pid is not None:
+                    from src.agent_bridge.config_manager import _is_pid_alive
+
+                    if not _is_pid_alive(h_proc_pid):
+                        rec2, last_sig = _read_run_if_changed(run_file, None)
+                        if rec2 is not None:
+                            rec = rec2
+                        if rec.get('state') in TERMINAL_STATES:
+                            continue
+                        if rec.get('state') in ('running', 'connecting', 'launching', 'launching_game'):
+                            return 1, _unclean_exit_summary(run_file, root, h_proc_pid)
     finally:
         if h_dir is not None:
             try:
@@ -1473,7 +1573,7 @@ def _add_plan_exec_flags(p: argparse.ArgumentParser) -> None:
     wait_grp = p.add_mutually_exclusive_group()
     wait_grp.add_argument('--wait', dest='wait', action='store_true', default=True)
     wait_grp.add_argument('--no-wait', dest='wait', action='store_false')
-    p.add_argument('--wait-timeout', type=float, default=900.0)
+    p.add_argument('--wait-timeout', type=float, default=None, help='Override wait timeout (seconds); defaults to 900s or auto sum(step timeouts)+120s')
     err_grp = p.add_mutually_exclusive_group()
     err_grp.add_argument('--continue-on-error', dest='continue_on_error', action='store_true', default=True)
     err_grp.add_argument('--stop-on-error', dest='continue_on_error', action='store_false')
@@ -1534,8 +1634,9 @@ def main(argv: list[str] | None = None) -> int:
     ug_grp.add_argument('--no-use-goal', dest='use_goal', action='store_false', default=None)
     p_run_flat.add_argument('--timeout', type=int, default=None)
     p_run_flat.add_argument('--set', dest='set_items', action='append', default=[], help='Extra override key=value (repeatable)')
-    p_run_flat.add_argument('--json', dest='updates_json', default=None, help='Extra JSON overrides string or "-" for stdin')
-    p_run_flat.add_argument('--json-file', dest='updates_json_file', default=None, help='Extra UTF-8 JSON overrides file')
+    p_run_src = p_run_flat.add_mutually_exclusive_group()
+    p_run_src.add_argument('--json', dest='updates_json', default=None, help='Extra JSON overrides string or "-" for stdin')
+    p_run_src.add_argument('--json-file', dest='updates_json_file', default=None, help='Extra UTF-8 JSON overrides file')
     p_run_flat.add_argument('--note', default='')
     _add_plan_exec_flags(p_run_flat)
 
@@ -1565,7 +1666,7 @@ def main(argv: list[str] | None = None) -> int:
 
     p_dev_start = dev_sub.add_parser('start')
     p_dev_start.add_argument('--gui', action='store_true')
-    p_dev_start.add_argument('--connect', action='store_true')
+    p_dev_start.add_argument('--connect', action='store_true', help=argparse.SUPPRESS)
     p_dev_start.add_argument('--port', type=int, default=8765)
     p_dev_start.add_argument('--wait-seconds', type=int, default=18)
 
@@ -1609,7 +1710,7 @@ def main(argv: list[str] | None = None) -> int:
 
     p_mcp = sub.add_parser('serve-mcp')
     p_mcp.add_argument('--headless', action='store_true')
-    p_mcp.add_argument('--connect', action='store_true')
+    p_mcp.add_argument('--connect', action='store_true', help=argparse.SUPPRESS)
     p_mcp.add_argument('--port', type=int, default=8765)
 
     p_arch = sub.add_parser('archive-pending')
@@ -1669,7 +1770,7 @@ def main(argv: list[str] | None = None) -> int:
                 raw_json = sys.stdin.buffer.read().decode('utf-8-sig')
             else:
                 raw_json = args.updates_json
-            updates = json.loads(raw_json)
+            updates = _load_json_dict(raw_json)
             with contextlib.redirect_stdout(sys.stderr):
                 payload = apply_task_config(
                     WORKING_DIR,
@@ -1683,11 +1784,11 @@ def main(argv: list[str] | None = None) -> int:
         if args.cmd == 'run':
             overrides: dict[str, Any] = {}
             if args.updates_json_file:
-                overrides.update(json.loads(Path(args.updates_json_file).read_text(encoding='utf-8-sig')))
+                overrides.update(_load_json_dict(Path(args.updates_json_file).read_text(encoding='utf-8-sig')))
             elif args.updates_json == '-':
-                overrides.update(json.loads(sys.stdin.buffer.read().decode('utf-8-sig')))
+                overrides.update(_load_json_dict(sys.stdin.buffer.read().decode('utf-8-sig')))
             elif args.updates_json:
-                overrides.update(json.loads(args.updates_json))
+                overrides.update(_load_json_dict(args.updates_json))
             for item in args.set_items:
                 k, v = _parse_kv_override(item)
                 overrides[k] = v
@@ -1789,7 +1890,7 @@ def main(argv: list[str] | None = None) -> int:
                     force=args.force,
                 )
             _emit_json(payload, pretty=args.pretty)
-            return 0
+            return 1 if (payload.get('actions') and not payload.get('stopped')) else 0
         if args.cmd == 'dev':
             from src.agent_bridge import dev_client
 
@@ -1878,27 +1979,31 @@ def main(argv: list[str] | None = None) -> int:
             if not args.confirmed:
                 _emit_json({'archived': False, 'error': '归档必须显式传入 --confirmed（请先确认已在游戏内核对到账）'}, pretty=args.pretty)
                 return 2
-            from src.daily_flow.journal import ActionJournal, archive_pending_record, list_pending_records
-            cfg_dir = WORKING_DIR / 'configs'
-            journal = ActionJournal(cfg_dir / 'daily-pending.json', cfg_dir / 'estate-pending.txt')
-            records = list_pending_records(journal)
-            target_name = args.file_name.strip()
-            matches = [r for r in records if not target_name or r.file_name == target_name]
-            if len(matches) != 1:
-                _emit_json({
-                    'archived': False,
-                    'error': f'需要唯一匹配的待核验记录（匹配到 {len(matches)} 条）',
-                    'available': [r.file_name for r in records],
-                }, pretty=args.pretty)
-                return 2
-            res = archive_pending_record(matches[0], confirmed=True, journal=journal)
-            _emit_json({
-                'archived': True,
-                'file_name': res.file_name,
-                'archived_name': res.archived_name,
-                'result_name': res.result_name,
-            }, pretty=args.pretty)
-            return 0
+            with contextlib.redirect_stdout(sys.stderr):
+                from src.daily_flow.journal import ActionJournal, archive_pending_record, list_pending_records
+                cfg_dir = WORKING_DIR / 'configs'
+                journal = ActionJournal(cfg_dir / 'daily-pending.json', cfg_dir / 'estate-pending.txt')
+                records = list_pending_records(journal)
+                target_name = args.file_name.strip()
+                matches = [r for r in records if not target_name or r.file_name == target_name]
+                if len(matches) != 1:
+                    payload = {
+                        'archived': False,
+                        'error': f'需要唯一匹配的待核验记录（匹配到 {len(matches)} 条）',
+                        'available': [r.file_name for r in records],
+                    }
+                    rc = 2
+                else:
+                    res = archive_pending_record(matches[0], confirmed=True, journal=journal)
+                    payload = {
+                        'archived': True,
+                        'file_name': res.file_name,
+                        'archived_name': res.archived_name,
+                        'result_name': res.result_name,
+                    }
+                    rc = 0
+            _emit_json(payload, pretty=args.pretty)
+            return rc
     except Exception as exc:
         _emit_json({
             'ok': False,
