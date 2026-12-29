@@ -355,7 +355,7 @@ def _resolve_run_log_path(status: dict[str, Any] | Any) -> Path | None:
         val = artifacts.get('log') or artifacts.get('run_log')
         if isinstance(val, str) and val and Path(val).is_file():
             return Path(val)
-    for dir_key in ('artifacts_dir', 'artifact_dir', 'run_dir'):
+    for dir_key in ('artifact_directory', 'artifacts_dir', 'artifact_dir', 'run_dir'):
         d = status.get(dir_key)
         if isinstance(d, str) and d:
             cand = Path(d) / 'run.log'

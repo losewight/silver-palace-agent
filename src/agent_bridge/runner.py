@@ -231,7 +231,7 @@ def launch_elevated_runner(
     import tempfile
 
     wd = Path(working_dir).resolve()
-    py_exe = wd / 'python' / ('pythonw.exe' if not gui else 'pythonw.exe')
+    py_exe = wd / 'python' / 'pythonw.exe'
     if not py_exe.is_file():
         py_exe = Path(sys.executable).resolve()
     script_path = wd / 'src' / 'agent_bridge' / 'runner.py'
@@ -401,22 +401,65 @@ def _maybe_auto_launch_game(
     if os.name == 'nt':
         kwargs['creationflags'] = getattr(subprocess, 'CREATE_NO_WINDOW', 0x08000000)
 
+    log_path = run_file.with_suffix('.launch.log')
+    deadline = time.monotonic() + max(45, int(launch_timeout) + 30)
+    rc: int | None = None
     try:
-        proc = subprocess.run(
-            [str(child_exe), '-X', 'utf8', str(Path(__file__).resolve()), 'launch-game', '--timeout', str(int(launch_timeout))],
-            **kwargs,
-        )
-    except subprocess.TimeoutExpired:
-        return False, f'自动拉起游戏超时（{int(launch_timeout) + 30}s），请检查官方启动器是否需要登录或更新。'
+        with log_path.open('w', encoding='utf-8', errors='replace') as out_fh:
+            proc = subprocess.Popen(
+                [str(child_exe), '-X', 'utf8', str(Path(__file__).resolve()), 'launch-game', '--timeout', str(int(launch_timeout))],
+                stdout=out_fh,
+                stderr=subprocess.STDOUT,
+                cwd=str(root),
+                **({'creationflags': kwargs['creationflags']} if 'creationflags' in kwargs else {}),
+            )
+            while True:
+                rc = proc.poll()
+                if rc is not None:
+                    break
+                if cancel_file.exists():
+                    try:
+                        proc.terminate()
+                        proc.wait(timeout=3.0)
+                    except Exception:
+                        try:
+                            proc.kill()
+                            proc.wait(timeout=2.0)
+                        except Exception:
+                            pass
+                    return False, 'cancelled'
+                if time.monotonic() >= deadline:
+                    try:
+                        proc.terminate()
+                        proc.wait(timeout=3.0)
+                    except Exception:
+                        try:
+                            proc.kill()
+                            proc.wait(timeout=2.0)
+                        except Exception:
+                            pass
+                    return False, f'自动拉起游戏超时（{int(launch_timeout) + 30}s），请检查官方启动器是否需要登录或更新。'
+                time.sleep(0.5)
     except Exception as exc:
         return False, f'自动拉起游戏子进程异常：{exc}'
+
+    detail = ''
+    try:
+        if log_path.is_file():
+            detail = log_path.read_text(encoding='utf-8', errors='replace').strip()[-300:]
+    except OSError:
+        pass
+    finally:
+        try:
+            log_path.unlink(missing_ok=True)
+        except OSError:
+            pass
 
     after = _inspect_windows_and_processes()
     if after.get('game_windows'):
         return True, None
-    detail = ((proc.stderr or '') + '\n' + (proc.stdout or '')).strip()[-300:]
     return False, (
-        f'LauncherTask 结束（rc={proc.returncode}）但仍未检测到游戏窗口'
+        f'LauncherTask 结束（rc={rc}）但仍未检测到游戏窗口'
         + (f'：{detail}' if detail else '，请检查启动器是否需要登录或更新。')
     )
 
@@ -446,7 +489,7 @@ def run_plan_in_process(
     os.environ[PLAN_ENV] = str(plan_path)
     os.environ[RUN_FILE_ENV] = str(run_file)
 
-    # Immediately record live elevated PID and connecting phase so oksp_poll_run tracks liveness accurately
+    # Immediately record live elevated PID and connecting phase so wait_for_run / status tracks liveness accurately
     _update_run_file(run_file, {
         'pid': os.getpid(),
         'state': 'connecting',
@@ -1190,6 +1233,8 @@ def _execute_plan_command(
         norm_steps,
         continue_on_error=continue_on_error,
         restore_configs_after=restore_configs_after,
+        initial_state='launching',
+        initial_summary='已拉起提权计划任务，等待连接游戏窗口',
     )
     runner_args = ['run-plan', '--plan', built['plan_path'], '--mcp-port', str(int(mcp_port))]
     if gui:
@@ -1203,14 +1248,20 @@ def _execute_plan_command(
     if int(launch_timeout) != 240:
         runner_args.extend(['--launch-timeout', str(int(launch_timeout))])
 
-    launched = launch_elevated_runner(runner_args, working_dir=root, gui=gui)
     try:
-        update_run_meta(Path(built['run_file']), {
-            'state': 'launching',
-            'summary': '已拉起提权计划任务，等待连接游戏窗口',
-        })
-    except Exception:
-        pass
+        launched = launch_elevated_runner(runner_args, working_dir=root, gui=gui)
+    except BaseException as exc:
+        try:
+            update_run_meta(Path(built['run_file']), {
+                'state': 'failed',
+                'error_type': type(exc).__name__,
+                'error': str(exc),
+                'finished_at': _now_iso(),
+                'summary': f'拉起提权计划任务失败：{exc}',
+            })
+        except Exception:
+            pass
+        raise
 
     if not wait:
         payload: dict[str, Any] = {
@@ -1572,233 +1623,6 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     import contextlib
 
-    if args.cmd == 'status':
-        with contextlib.redirect_stdout(sys.stderr):
-            payload = inspect_status(WORKING_DIR, brief=not args.full)
-        _emit_json(payload, pretty=args.pretty)
-        return 0
-    if args.cmd == 'catalog':
-        with contextlib.redirect_stdout(sys.stderr):
-            payload = get_catalog(
-                args.task.strip() or None,
-                summary=args.summary,
-                include_descriptions=args.verbose,
-            )
-        _emit_json(payload, pretty=args.pretty)
-        return 0
-    if args.cmd == 'config-get':
-        with contextlib.redirect_stdout(sys.stderr):
-            payload = get_task_config(WORKING_DIR, args.task, include_estimate=not args.no_estimate)
-        _emit_json(payload, pretty=args.pretty)
-        return 0
-    if args.cmd == 'config-set':
-        if args.updates_json_file:
-            raw_json = Path(args.updates_json_file).read_text(encoding='utf-8-sig')
-        elif args.updates_json == '-':
-            raw_json = sys.stdin.buffer.read().decode('utf-8-sig')
-        else:
-            raw_json = args.updates_json
-        updates = json.loads(raw_json)
-        with contextlib.redirect_stdout(sys.stderr):
-            payload = apply_task_config(
-                WORKING_DIR,
-                args.task,
-                updates,
-                dry_run=args.dry_run,
-                include_config=args.include_config,
-            )
-        _emit_json(payload, pretty=args.pretty)
-        return 0
-    if args.cmd == 'run':
-        overrides: dict[str, Any] = {}
-        if args.updates_json_file:
-            overrides.update(json.loads(Path(args.updates_json_file).read_text(encoding='utf-8-sig')))
-        elif args.updates_json == '-':
-            overrides.update(json.loads(sys.stdin.buffer.read().decode('utf-8-sig')))
-        elif args.updates_json:
-            overrides.update(json.loads(args.updates_json))
-        for item in args.set_items:
-            k, v = _parse_kv_override(item)
-            overrides[k] = v
-        if args.only is not None:
-            overrides['only_modules'] = _parse_csv_list(args.only)
-        if args.skip is not None:
-            overrides['skip_modules'] = _parse_csv_list(args.skip)
-        if args.dungeon is not None:
-            overrides['dungeon'] = args.dungeon
-        if args.all_dungeons is not None:
-            overrides['all_dungeons'] = _parse_csv_list(args.all_dungeons)
-        if args.rate is not None:
-            overrides['rate'] = args.rate
-        if args.rounds is not None:
-            overrides['rounds'] = args.rounds
-        if args.budget is not None:
-            overrides['budget'] = args.budget
-        if args.potions is not None:
-            overrides['potions'] = args.potions
-        if args.reserve is not None:
-            overrides['reserve'] = args.reserve
-        if args.spend_energy is not None:
-            overrides['spend_energy'] = args.spend_energy
-        if args.use_goal is not None:
-            overrides['use_goal'] = args.use_goal
-        if args.timeout is not None:
-            overrides['timeout'] = args.timeout
-        steps = [{'task': args.task, 'overrides': overrides, 'note': args.note}]
-        with contextlib.redirect_stdout(sys.stderr):
-            rc, payload = _execute_plan_command(
-                WORKING_DIR,
-                steps,
-                dry_run=args.dry_run,
-                max_energy=args.max_energy,
-                wait=args.wait,
-                wait_timeout=args.wait_timeout,
-                continue_on_error=args.continue_on_error,
-                restore_configs_after=args.restore_configs,
-                auto_launch=args.auto_launch,
-                launch_timeout=args.launch_timeout,
-                gui=args.gui,
-                enable_mcp=not args.no_mcp,
-                mcp_port=args.mcp_port,
-                keep_mcp_alive=args.keep_mcp_alive,
-            )
-        _emit_json(payload, pretty=args.pretty)
-        return rc
-    if args.cmd == 'plan':
-        if args.steps_file:
-            raw_steps = Path(args.steps_file).read_text(encoding='utf-8-sig')
-        elif args.stdin or args.steps_json == '-':
-            raw_steps = sys.stdin.buffer.read().decode('utf-8-sig')
-        else:
-            raw_steps = args.steps_json
-        steps = json.loads(raw_steps)
-        if not isinstance(steps, list):
-            raise ValueError('plan 输入必须是 JSON 步骤数组 [...]')
-        with contextlib.redirect_stdout(sys.stderr):
-            rc, payload = _execute_plan_command(
-                WORKING_DIR,
-                steps,
-                dry_run=args.dry_run,
-                max_energy=args.max_energy,
-                wait=args.wait,
-                wait_timeout=args.wait_timeout,
-                continue_on_error=args.continue_on_error,
-                restore_configs_after=args.restore_configs,
-                auto_launch=args.auto_launch,
-                launch_timeout=args.launch_timeout,
-                gui=args.gui,
-                enable_mcp=not args.no_mcp,
-                mcp_port=args.mcp_port,
-                keep_mcp_alive=args.keep_mcp_alive,
-            )
-        _emit_json(payload, pretty=args.pretty)
-        return rc
-    if args.cmd == 'logs':
-        with contextlib.redirect_stdout(sys.stderr):
-            payload = read_logs(
-                WORKING_DIR,
-                source=args.source,
-                lines=args.lines,
-                pattern=args.pattern,
-                since=args.since,
-                run_id=args.run_id,
-                raw=args.raw,
-                max_chars=args.max_chars,
-            )
-        _emit_json(payload, pretty=args.pretty)
-        return 0
-    if args.cmd == 'stop':
-        from src.agent_bridge import dev_client
-
-        with contextlib.redirect_stdout(sys.stderr):
-            payload = dev_client.stop_running(
-                WORKING_DIR,
-                reason=args.reason,
-                run_id=args.run_id,
-                force=args.force,
-            )
-        _emit_json(payload, pretty=args.pretty)
-        return 0
-    if args.cmd == 'dev':
-        from src.agent_bridge import dev_client
-
-        with contextlib.redirect_stdout(sys.stderr):
-            if args.dev_cmd == 'start':
-                existing = discover_local_mcp_servers([WORKING_DIR])
-                if existing:
-                    payload = {
-                        'already_running': True,
-                        'servers': [{'url': s['url'], 'pid': s['pid']} for s in existing],
-                    }
-                    rc = 0
-                else:
-                    s_args = ['serve-mcp', '--port', str(int(args.port))]
-                    if not args.gui:
-                        s_args.append('--headless')
-                    if args.connect:
-                        s_args.append('--connect')
-                    launched = launch_elevated_runner(s_args, working_dir=WORKING_DIR, gui=args.gui)
-                    deadline = time.monotonic() + max(3, min(int(args.wait_seconds), 60))
-                    found: list[dict[str, Any]] = []
-                    while time.monotonic() < deadline:
-                        found = discover_local_mcp_servers([WORKING_DIR])
-                        if found:
-                            break
-                        time.sleep(0.5)
-                    if found:
-                        payload = {
-                            'started': True,
-                            **launched,
-                            'servers': [{'url': s['url'], 'pid': s['pid']} for s in found],
-                        }
-                        rc = 0
-                    else:
-                        payload = {
-                            'started': False,
-                            'message': f'已拉起进程，但在 {args.wait_seconds} 秒内未发现原生 MCP 连接文件，请检查 logs/ok-script.log 与 logs/agent_mcp_daemon.log',
-                            **launched,
-                        }
-                        rc = 1
-            elif args.dev_cmd == 'probe':
-                if args.code_file:
-                    src_code = Path(args.code_file).read_text(encoding='utf-8-sig')
-                elif args.stdin:
-                    src_code = sys.stdin.buffer.read().decode('utf-8-sig')
-                else:
-                    src_code = args.code
-                payload = dev_client.run_code(
-                    WORKING_DIR,
-                    src_code,
-                    wait_seconds=args.wait_seconds,
-                    capture_after=args.capture,
-                    capture_max_width=args.max_width,
-                    capture_format=args.fmt,
-                    capture_quality=args.quality,
-                    max_log_chars=args.max_log_chars,
-                )
-                rc = 0 if (payload.get('run') or {}).get('state') == 'succeeded' else 1
-            elif args.dev_cmd == 'screenshot':
-                payload = dev_client.live_screenshot(
-                    WORKING_DIR,
-                    region=_parse_region(args.region),
-                    max_width=args.max_width,
-                    fmt=args.fmt,
-                    quality=args.quality,
-                    if_changed_since=args.if_changed_since,
-                    out_path=args.out,
-                )
-                rc = 0
-            elif args.dev_cmd == 'reload':
-                t_ids = _parse_csv_list(args.tasks)
-                payload = dev_client.reload_tasks(WORKING_DIR, t_ids, wait_seconds=args.wait_seconds)
-                rc = 0 if (payload.get('reload') or {}).get('state') == 'succeeded' else 1
-            elif args.dev_cmd == 'tasks':
-                payload = dev_client.list_runtime_tasks(WORKING_DIR)
-                rc = 0
-            else:
-                return 1
-        _emit_json(payload, pretty=args.pretty)
-        return rc
     if args.cmd == 'run-plan':
         return run_plan_in_process(
             Path(args.plan),
@@ -1817,35 +1641,271 @@ def main(argv: list[str] | None = None) -> int:
             port=args.port,
             connect=args.connect,
         )
-    if args.cmd == 'wait-run':
-        rc, payload = wait_for_run(WORKING_DIR, args.run_id.strip(), timeout=args.timeout)
-        _emit_json(payload, pretty=args.pretty)
-        return rc
-    if args.cmd == 'archive-pending':
-        if not args.confirmed:
-            _emit_json({'archived': False, 'error': '归档必须显式传入 --confirmed（请先确认已在游戏内核对到账）'}, pretty=args.pretty)
-            return 2
-        from src.daily_flow.journal import ActionJournal, archive_pending_record, list_pending_records
-        cfg_dir = WORKING_DIR / 'configs'
-        journal = ActionJournal(cfg_dir / 'daily-pending.json', cfg_dir / 'estate-pending.txt')
-        records = list_pending_records(journal)
-        target_name = args.file_name.strip()
-        matches = [r for r in records if not target_name or r.file_name == target_name]
-        if len(matches) != 1:
+
+    try:
+        if args.cmd == 'status':
+            with contextlib.redirect_stdout(sys.stderr):
+                payload = inspect_status(WORKING_DIR, brief=not args.full)
+            _emit_json(payload, pretty=args.pretty)
+            return 0
+        if args.cmd == 'catalog':
+            with contextlib.redirect_stdout(sys.stderr):
+                payload = get_catalog(
+                    args.task.strip() or None,
+                    summary=args.summary,
+                    include_descriptions=args.verbose,
+                )
+            _emit_json(payload, pretty=args.pretty)
+            return 0
+        if args.cmd == 'config-get':
+            with contextlib.redirect_stdout(sys.stderr):
+                payload = get_task_config(WORKING_DIR, args.task, include_estimate=not args.no_estimate)
+            _emit_json(payload, pretty=args.pretty)
+            return 0
+        if args.cmd == 'config-set':
+            if args.updates_json_file:
+                raw_json = Path(args.updates_json_file).read_text(encoding='utf-8-sig')
+            elif args.updates_json == '-':
+                raw_json = sys.stdin.buffer.read().decode('utf-8-sig')
+            else:
+                raw_json = args.updates_json
+            updates = json.loads(raw_json)
+            with contextlib.redirect_stdout(sys.stderr):
+                payload = apply_task_config(
+                    WORKING_DIR,
+                    args.task,
+                    updates,
+                    dry_run=args.dry_run,
+                    include_config=args.include_config,
+                )
+            _emit_json(payload, pretty=args.pretty)
+            return 0
+        if args.cmd == 'run':
+            overrides: dict[str, Any] = {}
+            if args.updates_json_file:
+                overrides.update(json.loads(Path(args.updates_json_file).read_text(encoding='utf-8-sig')))
+            elif args.updates_json == '-':
+                overrides.update(json.loads(sys.stdin.buffer.read().decode('utf-8-sig')))
+            elif args.updates_json:
+                overrides.update(json.loads(args.updates_json))
+            for item in args.set_items:
+                k, v = _parse_kv_override(item)
+                overrides[k] = v
+            if args.only is not None:
+                overrides['only_modules'] = _parse_csv_list(args.only)
+            if args.skip is not None:
+                overrides['skip_modules'] = _parse_csv_list(args.skip)
+            if args.dungeon is not None:
+                overrides['dungeon'] = args.dungeon
+            if args.all_dungeons is not None:
+                overrides['all_dungeons'] = _parse_csv_list(args.all_dungeons)
+            if args.rate is not None:
+                overrides['rate'] = args.rate
+            if args.rounds is not None:
+                overrides['rounds'] = args.rounds
+            if args.budget is not None:
+                overrides['budget'] = args.budget
+            if args.potions is not None:
+                overrides['potions'] = args.potions
+            if args.reserve is not None:
+                overrides['reserve'] = args.reserve
+            if args.spend_energy is not None:
+                overrides['spend_energy'] = args.spend_energy
+            if args.use_goal is not None:
+                overrides['use_goal'] = args.use_goal
+            if args.timeout is not None:
+                overrides['timeout'] = args.timeout
+            steps = [{'task': args.task, 'overrides': overrides, 'note': args.note}]
+            with contextlib.redirect_stdout(sys.stderr):
+                rc, payload = _execute_plan_command(
+                    WORKING_DIR,
+                    steps,
+                    dry_run=args.dry_run,
+                    max_energy=args.max_energy,
+                    wait=args.wait,
+                    wait_timeout=args.wait_timeout,
+                    continue_on_error=args.continue_on_error,
+                    restore_configs_after=args.restore_configs,
+                    auto_launch=args.auto_launch,
+                    launch_timeout=args.launch_timeout,
+                    gui=args.gui,
+                    enable_mcp=not args.no_mcp,
+                    mcp_port=args.mcp_port,
+                    keep_mcp_alive=args.keep_mcp_alive,
+                )
+            _emit_json(payload, pretty=args.pretty)
+            return rc
+        if args.cmd == 'plan':
+            if args.steps_file:
+                raw_steps = Path(args.steps_file).read_text(encoding='utf-8-sig')
+            elif args.stdin or args.steps_json == '-':
+                raw_steps = sys.stdin.buffer.read().decode('utf-8-sig')
+            else:
+                raw_steps = args.steps_json
+            steps = json.loads(raw_steps)
+            if not isinstance(steps, list):
+                raise ValueError('plan 输入必须是 JSON 步骤数组 [...]')
+            with contextlib.redirect_stdout(sys.stderr):
+                rc, payload = _execute_plan_command(
+                    WORKING_DIR,
+                    steps,
+                    dry_run=args.dry_run,
+                    max_energy=args.max_energy,
+                    wait=args.wait,
+                    wait_timeout=args.wait_timeout,
+                    continue_on_error=args.continue_on_error,
+                    restore_configs_after=args.restore_configs,
+                    auto_launch=args.auto_launch,
+                    launch_timeout=args.launch_timeout,
+                    gui=args.gui,
+                    enable_mcp=not args.no_mcp,
+                    mcp_port=args.mcp_port,
+                    keep_mcp_alive=args.keep_mcp_alive,
+                )
+            _emit_json(payload, pretty=args.pretty)
+            return rc
+        if args.cmd == 'logs':
+            with contextlib.redirect_stdout(sys.stderr):
+                payload = read_logs(
+                    WORKING_DIR,
+                    source=args.source,
+                    lines=args.lines,
+                    pattern=args.pattern,
+                    since=args.since,
+                    run_id=args.run_id,
+                    raw=args.raw,
+                    max_chars=args.max_chars,
+                )
+            _emit_json(payload, pretty=args.pretty)
+            return 0
+        if args.cmd == 'stop':
+            from src.agent_bridge import dev_client
+
+            with contextlib.redirect_stdout(sys.stderr):
+                payload = dev_client.stop_running(
+                    WORKING_DIR,
+                    reason=args.reason,
+                    run_id=args.run_id,
+                    force=args.force,
+                )
+            _emit_json(payload, pretty=args.pretty)
+            return 0
+        if args.cmd == 'dev':
+            from src.agent_bridge import dev_client
+
+            with contextlib.redirect_stdout(sys.stderr):
+                if args.dev_cmd == 'start':
+                    existing = discover_local_mcp_servers([WORKING_DIR])
+                    if existing:
+                        payload = {
+                            'already_running': True,
+                            'servers': [{'url': s['url'], 'pid': s['pid']} for s in existing],
+                        }
+                        rc = 0
+                    else:
+                        s_args = ['serve-mcp', '--port', str(int(args.port))]
+                        if not args.gui:
+                            s_args.append('--headless')
+                        if args.connect:
+                            s_args.append('--connect')
+                        launched = launch_elevated_runner(s_args, working_dir=WORKING_DIR, gui=args.gui)
+                        deadline = time.monotonic() + max(3, min(int(args.wait_seconds), 60))
+                        found: list[dict[str, Any]] = []
+                        while time.monotonic() < deadline:
+                            found = discover_local_mcp_servers([WORKING_DIR])
+                            if found:
+                                break
+                            time.sleep(0.5)
+                        if found:
+                            payload = {
+                                'started': True,
+                                **launched,
+                                'servers': [{'url': s['url'], 'pid': s['pid']} for s in found],
+                            }
+                            rc = 0
+                        else:
+                            payload = {
+                                'started': False,
+                                'message': f'已拉起进程，但在 {args.wait_seconds} 秒内未发现原生 MCP 连接文件，请检查 logs/ok-script.log 与 logs/agent_mcp_daemon.log',
+                                **launched,
+                            }
+                            rc = 1
+                elif args.dev_cmd == 'probe':
+                    if args.code_file:
+                        src_code = Path(args.code_file).read_text(encoding='utf-8-sig')
+                    elif args.stdin:
+                        src_code = sys.stdin.buffer.read().decode('utf-8-sig')
+                    else:
+                        src_code = args.code
+                    payload = dev_client.run_code(
+                        WORKING_DIR,
+                        src_code,
+                        wait_seconds=args.wait_seconds,
+                        capture_after=args.capture,
+                        capture_max_width=args.max_width,
+                        capture_format=args.fmt,
+                        capture_quality=args.quality,
+                        max_log_chars=args.max_log_chars,
+                    )
+                    rc = 0 if (payload.get('run') or {}).get('state') == 'succeeded' else 1
+                elif args.dev_cmd == 'screenshot':
+                    payload = dev_client.live_screenshot(
+                        WORKING_DIR,
+                        region=_parse_region(args.region),
+                        max_width=args.max_width,
+                        fmt=args.fmt,
+                        quality=args.quality,
+                        if_changed_since=args.if_changed_since,
+                        out_path=args.out,
+                    )
+                    rc = 0
+                elif args.dev_cmd == 'reload':
+                    t_ids = _parse_csv_list(args.tasks)
+                    payload = dev_client.reload_tasks(WORKING_DIR, t_ids, wait_seconds=args.wait_seconds)
+                    rc = 0 if (payload.get('reload') or {}).get('state') == 'succeeded' else 1
+                elif args.dev_cmd == 'tasks':
+                    payload = dev_client.list_runtime_tasks(WORKING_DIR)
+                    rc = 0
+                else:
+                    return 1
+            _emit_json(payload, pretty=args.pretty)
+            return rc
+        if args.cmd == 'wait-run':
+            rc, payload = wait_for_run(WORKING_DIR, args.run_id.strip(), timeout=args.timeout)
+            _emit_json(payload, pretty=args.pretty)
+            return rc
+        if args.cmd == 'archive-pending':
+            if not args.confirmed:
+                _emit_json({'archived': False, 'error': '归档必须显式传入 --confirmed（请先确认已在游戏内核对到账）'}, pretty=args.pretty)
+                return 2
+            from src.daily_flow.journal import ActionJournal, archive_pending_record, list_pending_records
+            cfg_dir = WORKING_DIR / 'configs'
+            journal = ActionJournal(cfg_dir / 'daily-pending.json', cfg_dir / 'estate-pending.txt')
+            records = list_pending_records(journal)
+            target_name = args.file_name.strip()
+            matches = [r for r in records if not target_name or r.file_name == target_name]
+            if len(matches) != 1:
+                _emit_json({
+                    'archived': False,
+                    'error': f'需要唯一匹配的待核验记录（匹配到 {len(matches)} 条）',
+                    'available': [r.file_name for r in records],
+                }, pretty=args.pretty)
+                return 2
+            res = archive_pending_record(matches[0], confirmed=True, journal=journal)
             _emit_json({
-                'archived': False,
-                'error': f'需要唯一匹配的待核验记录（匹配到 {len(matches)} 条）',
-                'available': [r.file_name for r in records],
+                'archived': True,
+                'file_name': res.file_name,
+                'archived_name': res.archived_name,
+                'result_name': res.result_name,
             }, pretty=args.pretty)
-            return 2
-        res = archive_pending_record(matches[0], confirmed=True, journal=journal)
+            return 0
+    except Exception as exc:
         _emit_json({
-            'archived': True,
-            'file_name': res.file_name,
-            'archived_name': res.archived_name,
-            'result_name': res.result_name,
+            'ok': False,
+            'error_type': type(exc).__name__,
+            'error': str(exc),
         }, pretty=args.pretty)
-        return 0
+        return 1
     return 1
 
 

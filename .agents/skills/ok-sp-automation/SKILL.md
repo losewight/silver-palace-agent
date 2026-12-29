@@ -49,7 +49,7 @@ description: >-
 | **优雅停止 / 强停** | `.\oksp.ps1 stop [--run-id <rid>] [--force]` |
 | **实时调试（dev）** | `dev start [--gui] [--connect]` → `dev probe --code "..." [--capture]` → `dev screenshot [--region x,y,w,h]` → `dev reload [--tasks ...]` → `dev tasks` |
 
-> **`dev probe` 约定**：`self` 为 `BaseTask`（常用 `self.frame`、`self.ocr()`、`get_task('<Task>')`）。**最后一行表达式 `repr` 直接写入 `result`，且 `print()` 日志自动内联在 `log_tail`**（无需再单独 `read_file(run.log)`）；加 `--capture` 同轮顺手保存 `1280px WebP` 并返路径。
+> **`dev probe` 约定**：`self` 为 `BaseTask`（常用 `self.frame`、`self.ocr()`、`get_task('<task_id>')`，其中 `<task_id>` 取自 `dev tasks`，如 `src.tasks.TrainingTask.TrainingTask`）。**最后一行表达式 `repr` 直接写入 `result`，且 `print()` 日志自动内联在 `log_tail`**（无需再单独 `read_file(run.log)`）；加 `--capture` 同轮顺手保存 `1280px WebP` 并返路径。
 
 **高频任务注意点（`v0.0.41+` 基线）**：
 - `DailyUnifiedTask`：`仅显示当前危情等级所需材料` 默认 `True`（**会同步改游戏内设置且结束后不改回**）；传 `all_dungeons`/`dungeon` 时自动关闭 `按培养目标选副本`（`use_goal: false`）。

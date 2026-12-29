@@ -1404,11 +1404,85 @@ class CliFirstBridgeTests(unittest.TestCase):
                 {'game_windows': [{'hwnd': 1, 'pid': 2, 'client_width': 1920, 'client_height': 1080}]},
             ]
             with patch.object(runner, '_inspect_windows_and_processes', side_effect=win_states), \
-                 patch('subprocess.run', return_value=SimpleNamespace(returncode=0, stdout='', stderr='')) as mock_sub:
+                 patch('subprocess.Popen', return_value=SimpleNamespace(poll=lambda: 0, terminate=lambda: None, kill=lambda: None, wait=lambda timeout=None: 0)) as mock_sub:
                 ok, err = runner._maybe_auto_launch_game(root, run_file, auto_launch=True, launch_timeout=120, cancel_file=cancel_file)
             self.assertTrue(ok)
             self.assertIsNone(err)
             self.assertIn('launch-game', mock_sub.call_args[0][0])
+
+            # 4. _maybe_auto_launch_game terminates promptly when cancel_file appears
+            terminated = []
+
+            class FakeSlowProc:
+                def poll(self):
+                    return None
+
+                def terminate(self):
+                    terminated.append('terminate')
+
+                def wait(self, timeout=None):
+                    return 0
+
+                def kill(self):
+                    terminated.append('kill')
+
+            cancel_file.write_text('stop', encoding='utf-8')
+            cancel_file.unlink()
+            def _create_cancel_on_poll():
+                cancel_file.write_text('stop', encoding='utf-8')
+                return None
+
+            slow = FakeSlowProc()
+            slow.poll = _create_cancel_on_poll
+            with patch.object(runner, '_inspect_windows_and_processes', return_value={'game_windows': []}), \
+                 patch('subprocess.Popen', return_value=slow):
+                ok_c, err_c = runner._maybe_auto_launch_game(root, run_file, auto_launch=True, launch_timeout=120, cancel_file=cancel_file)
+            self.assertFalse(ok_c)
+            self.assertEqual(err_c, 'cancelled')
+            self.assertEqual(terminated, ['terminate'])
+
+        # 5. _execute_plan_command must NOT overwrite a run_file state already updated by child
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            def fake_launch_fast_fail(args, working_dir=None, gui=False):
+                plan_idx = args.index('--plan') + 1
+                plan_id = Path(args[plan_idx]).stem
+                rf = root / 'reports' / 'agent' / 'runs' / f'{plan_id}.json'
+                rec = json.loads(rf.read_text(encoding='utf-8'))
+                rec['state'] = 'failed'
+                rec['error'] = 'child failed fast'
+                rf.write_text(json.dumps(rec, ensure_ascii=False), encoding='utf-8')
+                return {'launched': True, 'task_name': 'OKSP_FAST'}
+
+            with patch.object(runner, 'list_oksp_processes', return_value=[]), \
+                 patch.object(runner, 'launch_elevated_runner', side_effect=fake_launch_fast_fail):
+                rc_nw, res_nw = runner._execute_plan_command(
+                    root,
+                    [{'task': 'daily', 'overrides': {'only_modules': ['roam']}}],
+                    wait=False,
+                )
+            self.assertEqual(rc_nw, 0)
+            saved_rec = json.loads(Path(res_nw['run_file']).read_text(encoding='utf-8'))
+            self.assertEqual(saved_rec['state'], 'failed')
+            self.assertEqual(saved_rec['error'], 'child failed fast')
+
+        # 6. CLI emits structured single-line JSON error instead of raw traceback
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            rc_err = runner.main(['run', 'training', '--dungeon', '不存在副本', '--dry-run'])
+        self.assertEqual(rc_err, 1)
+        err_json = json.loads(buf.getvalue())
+        self.assertFalse(err_json['ok'])
+        self.assertEqual(err_json['error_type'], 'ValueError')
+        self.assertIn('不存在副本', err_json['error'])
+
+        # 7. dev_client._resolve_run_log_path recognizes McpTaskRunner's artifact_directory key
+        from src.agent_bridge import dev_client
+        with tempfile.TemporaryDirectory() as tmp:
+            ad = Path(tmp)
+            lp = ad / 'run.log'
+            lp.write_text('hello\n', encoding='utf-8')
+            self.assertEqual(dev_client._resolve_run_log_path({'artifact_directory': str(ad)}), lp)
 
 
 class NativeMcpHttpClientIntegrationTests(unittest.TestCase):
