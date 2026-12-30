@@ -77,6 +77,16 @@ TASK_ALIASES: dict[str, str] = {
     'gathertask': 'GatherTask',
     '自动采集': 'GatherTask',
     '采集': 'GatherTask',
+    'herd': 'HerdTask',
+    'herdtask': 'HerdTask',
+    '自动刷怪': 'HerdTask',
+    '刷怪': 'HerdTask',
+    '刷材料': 'HerdTask',
+    'workshoproute': 'WorkshopRouteTask',
+    'workshoproutetask': 'WorkshopRouteTask',
+    'route': 'WorkshopRouteTask',
+    '独立跑图': 'WorkshopRouteTask',
+    '跑图': 'WorkshopRouteTask',
 }
 
 CANONICAL_TASKS: tuple[str, ...] = tuple(cls_name for _, cls_name in MANUAL_TASKS)

@@ -4,7 +4,7 @@ from typing import NamedTuple
 MANUAL, PAGE, ASSIST = '手动', '专页', '常驻'
 TOOL, BACKGROUND, LAUNCH = '诊断', '后台', '启动'
 DAILY, GROW, COINS, REST, LIVE = '日常', '角色培养', '古董币获取', '其他任务', '实时辅助'
-STOP_TIP = '按住 F10 停止'
+STOP_TIP = '按 F10 停止'
 ADVANCED = '高级设置'  # 任务共用的折叠开关，配置读写时忽略。
 
 
@@ -64,8 +64,10 @@ TASKS = index((
     Task('HotelTask', MANUAL, GROW, 'key', f'自动登记、选卡、战斗和退房 · {STOP_TIP}', number=8),
     Task('BountyTask', MANUAL, COINS, 'poster', f'接取并完成告示板悬赏 · {STOP_TIP}', rank=1),
     Task('StreetHuntTask', MANUAL, COINS, 'wolf', f'在街上寻找伪装者 · {STOP_TIP}'),
-    Task('GatherTask', MANUAL, GROW, 'pin', '自己录路，沿路捡材料 · F10 保存或停止'),
+    Task('GatherTask', MANUAL, GROW, 'pin', '材料路线 F7 保存 · 巡逻点录制 F10 保存'),
+    Task('HerdTask', MANUAL, GROW, 'wolf', f'按培养目标逐处打怪，统计掉落 · {STOP_TIP}'),
     Task('GachaTask', PAGE),
+    Task('WorkshopRouteTask', MANUAL, GROW, 'pin', f'回放自己录制或工坊下载的路线 · {STOP_TIP}'),
     Task('CombatAssist', ASSIST, LIVE, 'bolt', '进入战斗自动接管，手动操作时暂停', 'AssistTask'),
     Task('AxisTask', ASSIST, LIVE, 'bars', '按已选的轴提示或执行，开启后关闭自动战斗', 'AssistTask'),
     Task('StoryAssist', ASSIST, LIVE, 'chat', '识别到剧情时自动处理', 'AssistTask'),

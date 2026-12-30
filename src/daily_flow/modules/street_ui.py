@@ -64,6 +64,11 @@ def can_climb(frame, task):
     return region_is(frame, task, (1768, 895, 1819, 925), '翻越')
 
 
+def mounted(frame, task):
+    """骑着马：右下角 V 键左边写「下马」。飞着的时候这一行低一格。"""
+    return any(region_is(frame, task, (1768, y, 1843, y+31), '下马') for y in (853, 895))
+
+
 def page(frame, task):
     """城中动向、万能事务或高危人员地图；其他画面为 None。"""
     words = ''.join(text for text, _ in read(frame, task, TITLE_AREA))
@@ -83,6 +88,15 @@ def ready(frame, task, shown):
     if shown:
         return panel_open(frame) and lit(frame, PANEL_WORD) and spot(frame, task) == shown
     return lit(frame, MAP_WORD) and '探索度' in ''.join(text for text, _ in read(frame, task, TITLE_AREA))
+
+
+def affairs_ready(frame, task):
+    """万能事务没有地图的「探索度」，直接核对页名中间的字有没有被压暗。"""
+    point = find(frame, task, TITLE_AREA, AFFAIRS)
+    if not point:
+        return False
+    x, y = point
+    return lit(frame, (x-20, y-10, x+20, y+10))
 
 
 def onward(frame, task, here):
@@ -122,10 +136,10 @@ def offset(here, there):
     return round((there.x-here.x)/METRES), round((there.y-here.y)/METRES)
 
 
-def clear(x, y, panel):
-    """地图上这个位置点得到图标。panel：右侧的说明开着。"""
+def clear(x, y, panel, inside=0):
+    """地图上这个位置点得到图标。panel：右侧的说明开着。inside：离边上至少还有多少像素。"""
     left, top, right, bottom = CLEAR
-    return left <= x <= (ABOVE_PANEL if panel else right) and top <= y <= bottom
+    return left+inside <= x <= (ABOVE_PANEL if panel else right)-inside and top+inside <= y <= bottom-inside
 
 
 def loot(frame, task):
@@ -134,15 +148,29 @@ def loot(frame, task):
     return bool(words) and '拾取' in min(words, key=lambda word: word[1][1])[0]
 
 
+_PRICE_TRANS = str.maketrans('０１２３４５６７８９XｘＸ×', '0123456789xxxx')
+_CLAIM_RE = re.compile(r'^(?:x(\d+))?领取(?:奖励)?(?:x(\d+))?$', re.ASCII)
+_PRICE_RE = re.compile(r'x(\d+)', re.ASCII)
+
+
 def offer(frame, task):
     """领奖窗口：(要花多少空闲行程, 「领取」的位置)。只认花 10 或 20 点、只有一个「领取」的窗口，其他一律为 None。"""
     words = read(frame, task, OFFER_AREA)
     everything = ''.join(text for text, _ in words)
-    claims = [point for text, point in words if re.fullmatch('领取(奖励)?', text) and point[1] > 640]
-    prices = [int(m[1]) for text, _ in words if (m := re.fullmatch(r'[xX×](\d+)', text))]
-    if '空闲行程' not in everything or '放弃' not in everything or len(claims) != 1 or prices not in ([10], [20]):
+    claims = []
+    for text, point in words:
+        if point[1] > 640 and (m := _CLAIM_RE.fullmatch(text.translate(_PRICE_TRANS))):
+            claims.append((point, [part for part in m.groups() if part is not None]))
+    if '空闲行程' not in everything or '放弃' not in everything or len(claims) != 1:
         return None
-    return prices[0], claims[0]
+    (cx, cy), prices = claims[0]
+    if cx <= 960 or cy <= 680:
+        return None
+    for text, (px, py) in words:
+        if px > 960 and py > 680 and abs(py - cy) <= 45 and -200 <= px - cx <= 100:
+            if m := _PRICE_RE.fullmatch(text.translate(_PRICE_TRANS)):
+                prices.append(m[1])
+    return (int(prices[0]), (cx, cy)) if prices in (['10'], ['20']) else None
 
 
 def give_up(frame, task):

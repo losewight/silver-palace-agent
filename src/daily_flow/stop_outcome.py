@@ -60,6 +60,7 @@ class Run:
     start: tuple = ()
     begun: bool = False
     history: frozenset = frozenset()
+    ended: str | None = None  # 收尾前定下的停手原因，空字符串是没有停手
 
     @classmethod
     def begin(cls, journal):
@@ -77,9 +78,13 @@ class Run:
                                or any(record.file_name == name and _identity(record) in old
                                       for record in _records(self.journal)))
 
+    def settled(self):
+        """活已经做完，要去收尾。收尾途中按 F10 照样停手，但不算成这一次没做完。"""
+        return replace(self, ended=INTERRUPTIONS.hard_stop or '')
+
     @property
     def stop(self):
-        text = INTERRUPTIONS.hard_stop if self.begun else None
+        text = (INTERRUPTIONS.hard_stop if self.ended is None else self.ended) if self.begun else None
         return stop_cause(text) if text else None
 
 
@@ -201,7 +206,12 @@ def hotel_result(task, outcome, info, run):
                   if local.get('token')), None)
     lap = str(info.get('旅馆轮次') or '')  # 「第几轮/共几轮」
     cut = bool(lap) and not lap.endswith('/1') and not str(outcome).startswith('已完成')  # 要刷多轮，停在半路
-    result = _settle(task, outcome, run, _after(info, '旅馆操作'), own='hotel', claim=claim,
+    refresh = next((record for record in run.fresh() if record.kind == 'hotel_refresh'), None)
+    if refresh:
+        sent = str(info.get('旅馆刷新待核') or '').startswith('已点击') or (
+            isinstance(outcome, str) and '已保留待核验记录，停止本轮自动输入' in outcome)
+        claim = Claim('旅馆三选一刷新', sent=sent, what='付费刷新')
+    result = _settle(task, outcome, run, _after(info, '旅馆操作'), own='hotel_refresh' if refresh else 'hotel', claim=claim,
                      retries=f'停在第 {lap} 轮' if cut else '')
     if result.pending and isinstance(outcome, str) and (
             '旅馆已完成，' in outcome or '领取结果不明' in outcome):

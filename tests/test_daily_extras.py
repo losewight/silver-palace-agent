@@ -596,7 +596,7 @@ class HomeTests(unittest.TestCase):
 @unittest.skipUnless(HAS_OK, '需要 OK 和 numpy')
 class ClaimAgainTests(unittest.TestCase):
     """都做完以后，足迹和侦探行令再领一次，结果并进同一份报告。"""
-    def play(self, second, *, extras_done=True, **config):
+    def play(self, second, *, extras_done=True, setup=None, **config):
         from src.tasks import DailyUnifiedTask as module
         INTERRUPTIONS.clear()
         task, rounds = module.DailyUnifiedTask(executor=MagicMock(), app=None), []
@@ -607,12 +607,50 @@ class ClaimAgainTests(unittest.TestCase):
 
         def orchestrator(daily, modules, *args, **kwargs):
             rounds.append(([m.module_id for m in modules], getattr(daily, 'daily_aside', False)))
+            if setup and len(rounds) == 1:
+                args[0].journal.assert_clear = lambda: None
+                setup(task, rounds)
             return NS(run=lambda: first if len(rounds) == 1 else second)
         with patch.object(module, 'DailyOrchestrator', orchestrator), patch.object(module.og, 'my_app', MagicMock(), create=True), \
              patch.object(module, 'ActionJournal'), patch.object(module.DailyUnifiedTask, 'check_runtime'), \
              patch.object(module.extras, 'run', return_value=extras_done):
             task.run()
         return rounds, first, dict(task.info)
+
+    def test_interrupted_put_back_after_last_claim_keeps_completion(self):
+        from src.daily_flow import battle_mode as mode
+        from src.daily_flow.window_retry import hard_stop
+        from src.tasks.DailyUnifiedTask import HEADLINE
+        done = ModuleStatus.COMPLETED
+        _, original, baseline = self.play(self.later(done, done))
+        for key in ('F10', '左键'):
+            reached = []
+
+            def setup(task, rounds):
+                task._restore_mode = 7
+                task.start_time = object()
+                task.executor.paused = False
+                task.executor.exit_event.is_set.return_value = False
+                task.executor.exit_after_task = False
+
+                def check():
+                    reached.append(len(rounds))
+                    if key == 'F10':
+                        task._f10_run = task.start_time
+                        mode.check_key_runtime(task)
+                    raise hard_stop(key)
+
+                native = NS(identity=7, check=check, hwnd_window=NS(visible_monitors=[]))
+                task.executor.interaction.foreground_input.return_value = native
+
+            with patch('src.daily_flow.player_input.PlayerInput') as listen:
+                listen.return_value.__enter__.return_value.any_input = False
+                rounds, report, info = self.play(self.later(done, done), setup=setup, **{mode.RESTORE: True})
+            self.assertEqual(reached, [2])
+            self.assertEqual(report.overall_status, 'completed')
+            self.assertEqual(info[HEADLINE], baseline[HEADLINE])
+            self.assertEqual(info['操作模式'], mode.REMINDER)
+            self.assertIn(key, INTERRUPTIONS.hard_stop)     # 改回途中的急停一直算数
 
     def later(self, roam, detective):
         report = DailyReport.create().finish('completed')
@@ -765,6 +803,82 @@ class ClaimAgainTests(unittest.TestCase):
             task.run()
         self.assertEqual(totals, [80, 100])
         scan.assert_not_called()
+
+    def test_topup_failure_headline_matches_across_window_summary_and_log(self):
+        import logging
+        import os
+        from src.daily_flow import minimap_lock
+        from src.daily_flow.modules import roam_list
+        from src.tasks import DailyUnifiedTask as module
+        from tests.test_roam_topup import W
+
+        roam_note = ('还差 30 足迹，可见区域没有可领取的项目，已查到末尾，初始 0，足迹 70，'
+                     '距 100 档还差 30，礼盒已领 3/5，已回到主菜单，继续下一项')
+        minimap_cause = known_cause(minimap_lock.STOP)
+        wolf_fail = Failure('自动刷狼人（实验）', '启动阶段', minimap_cause.kind, minimap_cause.reason, minimap_cause.action)
+
+        for enabled in (True, False):
+            with self.subTest(topup_enabled=enabled):
+                INTERRUPTIONS.clear()
+                task = module.DailyUnifiedTask(executor=MagicMock(), app=None)
+                task.config = {**task.default_config, '保存执行报告': False, '足迹自动补满': enabled}
+                hunt = Extra(STREET, [], lambda extra: setattr(extra, 'outcome', wolf_fail))
+                hunt.check_exit_policy = lambda: None
+                hunt.config = {'领取次数': 0}
+                task.executor.onetime_tasks = [hunt]
+
+                def orchestrator(daily, modules, gateway, **kwargs):
+                    roam = next(m for m in modules if m.module_id == 'roam')
+                    if hasattr(roam, 'inspect_list'):
+                        roam.inspect_list(70, None)
+                    report = DailyReport.create().finish('partial')
+                    report.modules += [
+                        ModuleResult('mail', ModuleStatus.SKIPPED_NO_WORK, '邮件', note='领取全部未亮'),
+                        ModuleResult('roam', ModuleStatus.PARTIAL, '城中漫游/足迹', note=roam_note),
+                        ModuleResult('detective', ModuleStatus.COMPLETED, '侦探行令'),
+                    ]
+                    return NS(run=lambda: report)
+
+                journal = MagicMock()
+                journal.for_module.return_value.has_pending.return_value = False
+                app_mock = MagicMock()
+                with self.assertLogs(level=logging.INFO) as logs, \
+                     patch.object(module, 'DailyOrchestrator', orchestrator), \
+                     patch.object(module.og, 'my_app', app_mock, create=True), \
+                     patch.object(module, 'ActionJournal', return_value=journal), \
+                     patch.object(task, 'check_runtime'), \
+                     patch.object(extras, 'go_home'), \
+                     patch.object(roam_list, 'scan', return_value=(W,)):
+                    task.run()
+
+                summary_line = task.info['结论']
+                window_obs = app_mock.ready.emit.call_args.args[1]
+                log_lines = [line.partition('info_set 结论 ')[2] for line in logs.output if 'info_set 结论 ' in line]
+                self.assertEqual(log_lines, [summary_line])
+                self.assertEqual(window_obs.headline, summary_line)
+
+                if enabled:
+                    self.assertIn('还差 30 足迹，刷狼人没做成：未确认小地图锁定状态', summary_line)
+                    self.assertIn('锁定玩家视角', summary_line.partition('｜建议：')[2])
+                    self.assertNotIn('手动完成任务', summary_line)
+                    self.assertNotIn('可见区域没有可领取的项目', summary_line)
+                    self.assertLessEqual(len(task.info['结果 · 城中漫游/足迹'].partition('：')[2]), 80)
+                else:
+                    self.assertEqual(
+                        summary_line,
+                        '一键日常 · 城中漫游/足迹｜部分完成：还差 30 足迹，可见区域没有可领取的项目，已查到末尾｜建议：需要时手动完成任务补足足迹',
+                    )
+
+                if enabled and importlib.util.find_spec('PySide6'):
+                    os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
+                    from PySide6.QtWidgets import QApplication
+                    from src.overview import Overview
+                    app = QApplication.instance() or QApplication([])
+                    view = Overview()
+                    self.addCleanup(view.deleteLater)
+                    view.show_observation(window_obs)
+                    app.processEvents()
+                    self.assertIn(summary_line, view.toPlainText())
 
     def test_training_uses_local_settings_and_checks_current_permission(self):
         from src.tasks import DailyUnifiedTask as module

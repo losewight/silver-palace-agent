@@ -77,6 +77,23 @@ class PcCycleTests(unittest.TestCase):
             self.assertEqual(read_pc(frame, self.task, None, 'mail'), Snapshot('reward_unread', payload=('邮件',)))
             confirm.assert_not_called()
 
+    def test_tab_on_horseback_confirms_home_and_rules_out_title(self):
+        import numpy as np
+        from src.title_readonly import title_screen
+        frame = np.zeros((1080, 1920, 3), np.uint8)
+        frame[:100] = 120
+        seen = {'sp_auto_hud_h', 'sp_auto_hud_alt'}
+        def find(_, features, spec, threshold):
+            if spec.name in seen or (spec.name == 'sp_auto_hud_tab' and
+                                     spec.region[1] <= 984/1080 and spec.region[3] >= 1008/1080):
+                return (1842, 996)
+        with patch('src.daily_flow.modules.pc_ui.unique_hit', find):
+            self.assertEqual(read_pc(frame, self.task, None, 'mail'), self.home)
+        seen.clear()
+        self.task.executor = SimpleNamespace(feature_set=object())
+        with patch('src.daily_flow.template_match.unique_hit', find):
+            self.assertEqual(title_screen(frame, self.task), ('game', ()))
+
     def run_screens(self, module, *screens):
         state = iter(screens)
         self.current = next(state)
@@ -145,6 +162,28 @@ class PcCycleTests(unittest.TestCase):
         report.modules.append(ModuleResult('training', ModuleStatus.SKIPPED_NO_WORK, '历练', note=TODO_LOCKED))
         rows = [(key, value) for key, value in result_rows(report) if '未解锁' in value]
         self.assertEqual(rows, [('结果 · 城中漫游/足迹、历练', '已跳过：' + TODO_LOCKED)])
+
+    def test_mail_menu_retry_allows_world_only_next_item(self):
+        profile = Profile(execution_scope=PC)
+        mail, following = MailModule(profile), RoamModule(profile)
+        following.order = mail.order + 1
+        following.supports_menu = False
+        screens = iter([self.done, self.menu, self.menu, self.home])
+        self.current = self.menu
+        def send(key, _):
+            self.sent.append(key)
+            self.current = next(screens)
+        def simulate(module, task, lease, gateway, **options):
+            if module is following:
+                self.assertEqual(self.current, self.home)
+                self.sent.append('next')
+                return module.result(ModuleStatus.COMPLETED, SimpleNamespace(actions=0, verified=0), True, '')
+            return module.execute(task, lease, gateway, SimpleNamespace(send=send),
+                                  lambda: self.current, **options)
+        with patch('src.daily_flow.modules.reward_cycle.RewardModule.run', simulate):
+            DailyOrchestrator(self.task, [mail, following], self.gateway,
+                              config={'自动执行授权': True}).run()
+        self.assertEqual(self.sent, ['mail_entry', ESC, ESC, ESC, 'next'])
 
     def test_both_calendar_orders_check_each_once(self):
         menu = page(MENU, (Target('events_entry', (449, 481)),))
@@ -531,6 +570,32 @@ class MailEscRetryTests(unittest.TestCase):
         self.assertEqual(self.sent, sent)
         self.assertEqual(result.returned_home, home)
         self.assertFalse(self.journal.has_pending())
+
+    def test_menu_exit_missed_once(self):
+        menu = (self.bare_menu,)
+        result = self.run_phases((self.menu,), (self.done,), menu, menu, (self.home,))
+        self.assert_clean(result, ['mail_entry', ESC, ESC, ESC])
+        self.assertIn('没有可领的', result.note)
+
+    def test_menu_exit_slow_or_unknown(self):
+        for frames, home in (((self.bare_menu,)*15 + (self.home,), True), ((Snapshot(),), False),
+                             ((self.bare_menu,)*18 + (self.home,), True)):
+            with self.subTest(home=home, frames=len(frames)):
+                self.sent.clear()
+                result = self.run_phases((self.menu,), (self.done,), (self.bare_menu,), frames)
+                self.assert_clean(result, ['mail_entry', ESC, ESC], home=home)
+
+    def test_menu_exit_stuck_keeps_mail_result(self):
+        for claim, note in ((False, '没有可领的'), (True, '已领完')):
+            with self.subTest(claim=claim):
+                self.sent.clear()
+                entry = [(self.ready,)] if claim else []
+                result = self.run_phases((self.menu,), *entry, (self.done,), (self.bare_menu,))
+                self.assert_clean(result, ['mail_entry'] + ['mail_all'] * claim + [ESC]*3, home=False)
+                self.assertEqual(result.status, ModuleStatus.PARTIAL)
+                self.assertTrue(result.returned_menu)
+                self.assertIn(note, result.note)
+                self.assertIn('停在主菜单', result.note)
 
     def test_first_exit_succeeds_without_retry(self):
         result = self.run_phases((self.menu,), (self.done,), (self.home,))
@@ -992,3 +1057,30 @@ class MailEscRetryTests(unittest.TestCase):
         self.assertTrue(result.returned_home)
         self.assertEqual(final, HOME)
         self.assertGreaterEqual(elapsed, 2.4 + 32 * .15)  # 切页等待 16 次、恢复守候 32 次成功读取
+
+
+class OverlayCloseOcrFallbackTests(unittest.TestCase):
+    def _read_overlay(self, title_hit, ocr_text):
+        import numpy as np
+        from src.daily_flow.modules import pc_ui
+
+        frame = np.zeros((1080, 1920, 3), dtype=np.uint8)
+        task = SimpleNamespace(ocr=lambda *a, **kw: [SimpleNamespace(name=ocr_text)])
+
+        def fake_hit(img, features, spec, threshold, **kw):
+            if spec.name == 'sp_auto_obtained' and title_hit:
+                return (960, 230)
+            return None
+
+        with patch.object(pc_ui, 'unique_hit', fake_hit):
+            return pc_ui.read_pc(frame, task, object(), 'mail')
+
+    def test_title_with_close_ocr_fallback_detects_overlay(self):
+        snap = self._read_overlay(True, '点击空白区域关闭')
+        self.assertEqual(snap.page, OVERLAY)
+        self.assertEqual(snap.targets, (Target(CLOSE, (960, 910)),))
+
+    def test_close_ocr_alone_without_title_does_not_detect_overlay(self):
+        snap = self._read_overlay(False, '点击空白区域关闭')
+        self.assertNotEqual(snap.page, OVERLAY)
+        self.assertEqual(snap.targets, ())

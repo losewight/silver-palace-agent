@@ -4,8 +4,8 @@
 
 ```yaml
 doc_version: 3.2
-upstream_baseline: ok-sp upstream/main @ 3491e58 (v0.0.41+)
-last_verified_date: 2026-12-29
+upstream_baseline: ok-sp upstream/main @ 8f2bb10 (v0.0.43+, selective merge)
+last_verified_date: 2026-12-30
 working_root: D:\ok-sp
 embedded_python: D:\ok-sp\python\python.exe
 cli_entry: D:\ok-sp\oksp.ps1 (src.agent_bridge.runner)

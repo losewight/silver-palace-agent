@@ -17,6 +17,7 @@ import subprocess
 import sys
 import threading
 import time
+from contextlib import ExitStack, suppress
 
 # Host imports this as src.child_session_agent; the child also executes it by path.
 if __package__:
@@ -56,8 +57,8 @@ def _boot_log(message):
 _VK_LIST = (
     0x01, 0x02, 0x04, 0x05, 0x06,
     0x10, 0x11, 0x12, 0x1B, 0x20,
-    0x32, 0x33, 0x34,
-    0x41, 0x44, 0x45, 0x46, 0x51, 0x53, 0x57,
+    0x31, 0x32, 0x33, 0x34,
+    0x41, 0x44, 0x45, 0x46, 0x4D, 0x51, 0x53, 0x56, 0x57,
     0x5B, 0x5C, 0x71, 0x79, 0xA0, 0xA1,
 )
 
@@ -281,7 +282,7 @@ def _vks_for(agent, key):
                "f2": {113}, "left": {37}, "right": {39}, "up": {38}, "down": {40}}
     if name in aliases:
         return set(aliases[name])
-    if len(name) == 1 and (name.isalpha() or name in "234"):
+    if len(name) == 1 and (name.isalpha() or name in "1234"):
         return {ord(name.upper())}
     try:
         ref = agent.input._key(key)
@@ -446,37 +447,130 @@ def _visible_launcher_windows(win32gui=None, win32process=None, psutil_module=No
     return launchers
 
 
+_DEFAULT_VISIBLE_LAUNCHER_WINDOWS = _visible_launcher_windows
+VK_MENU = 0x12
+KEYEVENTF_KEYUP = 0x0002
+
+
+def _win32_errors():
+    try:
+        import pywintypes
+        return (pywintypes.error, OSError)
+    except ImportError:
+        return (OSError,)
+
+
+def _check_launcher_keys():
+    down = _pressed_vks()
+    if F10_VK in down:
+        raise RuntimeError("F10 pressed, launcher click cancelled")
+    if down:
+        raise RuntimeError("manual key/button pressed")
+
+
+def _focus_launcher_window(hwnd, win32gui, win_err):
+    """仅在子会话内尝试激活启动器，最终以前台和落点复核为准。"""
+    import win32con
+
+    def activate():
+        _check_launcher_keys()
+        with suppress(*win_err):
+            win32gui.BringWindowToTop(hwnd)
+        with suppress(*win_err):
+            win32gui.SetForegroundWindow(hwnd)
+
+    _check_launcher_keys()
+    if not win32gui.IsWindow(hwnd):
+        return
+    with suppress(*win_err):
+        win32gui.ShowWindow(hwnd, win32con.SW_RESTORE if win32gui.IsIconic(hwnd) else win32con.SW_SHOW)
+    activate()
+    fg = win32gui.GetForegroundWindow()
+    if fg == hwnd:
+        return
+
+    try:
+        from win32api import GetCurrentThreadId
+        from win32process import AttachThreadInput, GetWindowThreadProcessId
+    except ImportError:
+        return
+    cur_tid = GetCurrentThreadId()
+    tgt_tid = GetWindowThreadProcessId(hwnd)[0]
+    if not cur_tid or not tgt_tid:
+        return
+    fg_tid = 0
+    if fg:
+        # 前台窗口可能已关闭，仍可尝试连接启动器线程。
+        with suppress(*win_err):
+            fg_tid = GetWindowThreadProcessId(fg)[0]
+
+    _check_launcher_keys()
+    with ExitStack() as cleanup:
+        for tid in dict.fromkeys((fg_tid, tgt_tid)):
+            if tid and tid != cur_tid:
+                with suppress(*win_err):
+                    AttachThreadInput(cur_tid, tid, True)
+                    cleanup.callback(AttachThreadInput, cur_tid, tid, False)
+        activate()
+
+    # Alt 是全局输入。只在明确没有前台窗口时轻点，避免激活其他窗口的菜单。
+    if win32gui.GetForegroundWindow() != 0:
+        return
+    _check_launcher_keys()
+    if not win32gui.IsWindow(hwnd) or win32gui.GetForegroundWindow() != 0:
+        return
+    user32 = ctypes.windll.user32
+    try:
+        user32.keybd_event(VK_MENU, 0, 0, 0)
+    finally:
+        user32.keybd_event(VK_MENU, 0, KEYEVENTF_KEYUP, 0)
+    time.sleep(0.02)
+    if win32gui.GetForegroundWindow() == 0:
+        activate()
+    else:
+        _check_launcher_keys()
+
+
 def _click_launcher_button(hwnd, point, *, before_down=None):
     import win32api
-    import win32con
     import win32gui
 
+    win_err = _win32_errors()
+
     def check_target():
-        if win32gui.GetForegroundWindow() != hwnd:
-            raise RuntimeError("launcher window is not in front")
-        if _root_window(win32gui.WindowFromPoint(point)) != hwnd:
-            raise RuntimeError("launcher start button is covered")
-        down = _pressed_vks()
-        if F10_VK in down:
-            raise RuntimeError("F10 pressed, launcher click cancelled")
-        if down:
-            raise RuntimeError("manual key/button pressed")
+        try:
+            if not hwnd or win32gui.GetForegroundWindow() != hwnd:
+                raise RuntimeError("launcher window is not in front")
+        except win_err as exc:
+            raise RuntimeError("launcher window is not in front") from exc
+        try:
+            if _root_window(win32gui.WindowFromPoint(point)) != hwnd:
+                raise RuntimeError("launcher start button is covered")
+            _check_launcher_keys()
+        except win_err as exc:
+            raise RuntimeError("cannot verify launcher click target") from exc
 
     # 普通桌面的 LauncherPlay 要求窗口已经在前台，不在失焦后抢回窗口。
     if before_down is None:
-        if win32gui.IsIconic(hwnd):
-            win32gui.ShowWindow(hwnd, win32con.SW_RESTORE)
-        win32gui.ShowWindow(hwnd, win32con.SW_SHOW)
-        win32gui.BringWindowToTop(hwnd)
-        if win32gui.GetForegroundWindow() != hwnd:
-            win32gui.SetForegroundWindow(hwnd)
+        try:
+            if hwnd and win32gui.GetForegroundWindow() != hwnd:
+                _focus_launcher_window(hwnd, win32gui, win_err)
+        except win_err as exc:
+            raise RuntimeError("launcher window is not in front") from exc
         time.sleep(0.35)
     check_target()
-    win32api.SetCursorPos(point)
+    try:
+        win32api.SetCursorPos(point)
+    except win_err as exc:
+        raise RuntimeError("cursor did not land on launcher start button") from exc
     time.sleep(0.15)
     if before_down is not None and not before_down():
         return
-    if tuple(win32gui.GetCursorPos()) != point:
+    try:
+        cursor = tuple(win32gui.GetCursorPos())
+    except win_err as exc:
+        raise RuntimeError("cursor did not land on launcher start button") from exc
+    if cursor != point:
         raise RuntimeError("cursor did not land on launcher start button")
     check_target()
     user32 = ctypes.windll.user32
@@ -548,7 +642,14 @@ def _launcher_control_on_sta(invoke=False):
             return result
         except Exception as exc:
             result["ok"] = False
-            result["reason"] = f"click failed: {exc}"
+            result["reason"] = {
+                "launcher window is not in front": "启动器未能切到前台。请在子会话中点一下启动器窗口后重试。",
+                "launcher start button is covered": "启动按钮被遮挡，请移开遮挡窗口后重试。",
+                "F10 pressed, launcher click cancelled": "已按下 F10，取消点击启动按钮。",
+                "manual key/button pressed": "检测到手动输入，已取消点击启动按钮。",
+                "cursor did not land on launcher start button": "鼠标未停在启动按钮上，已取消点击。",
+                "cannot verify launcher click target": "无法核实启动器窗口或输入状态，已取消点击。",
+            }.get(str(exc), f"click failed: {exc}")
             return result
     except Exception as exc:
         return {"ok": False, "reason": f"launcher control failed: {exc}"}

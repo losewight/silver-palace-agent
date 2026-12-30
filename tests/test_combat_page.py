@@ -387,11 +387,14 @@ class PlayerBoundaryTests(unittest.TestCase):
             self.assertEqual(player.step(image, self.task, scored_hit(CLEAR), now)['page'], 'combat')
 
     def test_bridged_frame_never_reports_a_ready_skill(self):
-        image, player = self.image + 255, combat.Player()
-        lit = {**DIM['p'], 'combat_e_lit': (1809, 871)}
+        import cv2
+        image, player = self.image.copy(), combat.Player()
+        cv2.circle(image, (1805, 882), 36, (40, 40, 40), -1)
+        cv2.circle(image, (1805, 882), 14, (240, 240, 240), -1)
+        self.task.config['技能 E'] = True
         self.confirmed(player, image)
-        self.assertTrue(player.step(image, self.task, scored_hit({**CLEAR, 'combat_e_lit': (1809, 871)}), .12)['skill_ready'])
-        state = player.step(image, self.task, scored_hit(lit), .16)
+        self.assertTrue(player.step(image, self.task, scored_hit(CLEAR), .12)['skill_ready'])
+        state = player.step(image, self.task, scored_hit(DIM['p']), .16)
         self.assertTrue(state['bridged'] and state['parry'])
         self.assertFalse(state['skill_ready'] or state['ultimate_ready'])
 

@@ -28,7 +28,7 @@ description: >-
    - 同一笔记录**只通知用户一次**，后续轮次静默沿用结论。有效局内 `vine_shop` 属于 `_IN_GAME_SCOPES`，不阻断一键日常编排。
 5. **自然语言授权与默认保护**：收到“刷日常/清体力/刷本/修好再测”后直接预检、校验、执行、监控与核验；未提消费保持免费模式，明确授权消费时先 `--dry-run` 或 `--max-energy <N>` 校验再执行；默认 `--restore-configs`（`True`）、`--continue-on-error`（`True`）、`--auto-launch`（`True`）。
 
-## 1. 环境与 CLI 入口（基线：`v0.0.41+ / 3491e58`，11 个 `MANUAL_TASKS`）
+## 1. 环境与 CLI 入口（基线：`v0.0.43+ / 8f2bb10` 选择性合入，13 个 `MANUAL_TASKS`）
 
 - 工作目录：`D:\ok-sp`；**必须使用项目内嵌 Python**：`D:\ok-sp\python\python.exe`（3.12.10）。勿用系统 `py -3`（3.14.4 会在 `test_architecture` 报 `__conditional_annotations__` 伪错）。
 - 统一入口：`.\oksp.ps1 <cmd>`（自动切 UTF-8 管道编码并调用 `D:\ok-sp\python\python.exe -X utf8 -m src.agent_bridge.runner`）；外部 `ok-sp` MCP 已退役归档（备份见 `%USERPROFILE%\.gemini\config\mcp_servers\ok-sp-agent` 标签 `backup/pre-cli-first-20261229`）。

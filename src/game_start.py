@@ -7,6 +7,7 @@ from pathlib import Path
 import re
 import subprocess
 import time
+from unicodedata import normalize
 
 from src.launcher_readonly import (
     LAUNCHER_EXES, LAUNCHER_TITLE, launcher_button_center, launcher_button_status,
@@ -40,13 +41,36 @@ _MAX_ACTIVATE_ATTEMPTS = 4
 _ACTIVATE_WAIT = 0.25
 _CURSOR_TOLERANCE_PX = 8
 _OCR_FALLBACK_STATES = frozenset({'no_button', 'no_invoke', 'unread_ui'})
+# 启动器下半区其他文字含这些词或进度时，说明还不能开始游戏，OCR 兜底不点「开始游戏」。
+_OCR_BLOCKING_TOKENS = (
+    '更新', '下载', '修复', '校验', '安装', '解压', '登录', '登陆', '维护', '暂停', '重试',
+    '运行中', '启动中', '认证', '协议', '获取资源',
+    'update', 'download', 'repair', 'login', 'install', 'verify', 'pause',
+)
+_OCR_PROGRESS_RE = re.compile(r'%|\d+(?:\.\d+)?[mg]b')
+_OCR_ALLOWED_TEXTS = frozenset({'更新日志'})
+_PLAY_OCR_RE = re.compile('[▶►▷▸▹]?' + PLAY_LABEL)
+
+
+def _norm_launcher_label(text):
+    """NFKC、去零宽字符和空白，只用于精确比较。"""
+    return ''.join(re.sub(r'[\u200b-\u200d\ufeff]', '', normalize('NFKC', str(text or ''))).split())
+
+
+def _is_ocr_blocking_action(norm):
+    low = norm.casefold()
+    return low not in _OCR_ALLOWED_TEXTS and (
+        any(token in low for token in _OCR_BLOCKING_TOKENS) or _OCR_PROGRESS_RE.search(low) is not None)
 
 
 def validate_shortcut(path):
     # 仅借桌面快捷方式确认用户使用该渠道，绝不执行文件中读取到的路径或参数。
-    if not path.is_file() or path.stat().st_size > 4096:
+    try:
+        if not path.is_file() or path.stat().st_size > 4096:
+            return False
+        data = path.read_bytes()
+    except OSError:  # 文件在检查与读取之间被删或被占用
         return False
-    data = path.read_bytes()
     try:
         text = data.decode('utf-16' if data[:2] in (b'\xff\xfe', b'\xfe\xff') else 'utf-8-sig')
     except UnicodeDecodeError:
@@ -391,12 +415,13 @@ def _get_ocr_lib(*, allow_init=False):
         return None
 
 
-def _extract_play_box(detections, width, height):
+def _extract_play_box(detections, width, height, *, y_offset=0):
     """从 OCR 检测框中定位下半区唯一的「开始游戏」按钮中心（图像坐标）。
 
     返回 (中心, 未定位的原因)。原因会写进日志，只含数量和置信度，不带读到的其他文字（可能有账号信息）。"""
     matches = []
     scores = []
+    blocked_action = False
     for item in detections or ():
         if not item or len(item) < 2:
             continue
@@ -408,17 +433,25 @@ def _extract_play_box(detections, width, height):
             continue
         try:
             score = float(score)
+            if any(len(pt) < 2 for pt in points):
+                continue
+            xs = [float(pt[0]) for pt in points]
+            ys = [float(pt[1]) + y_offset for pt in points]
         except (TypeError, ValueError):
             continue
-        xs = [float(pt[0]) for pt in points]
-        ys = [float(pt[1]) for pt in points]
         cx = sum(xs) / len(xs)
         cy = sum(ys) / len(ys)
-        norm = ''.join(text.split())
-        if norm == PLAY_LABEL and 0 <= cx < width and height * _OCR_BOTTOM_RATIO <= cy < height:
+        if not (0 <= cx < width and height * _OCR_BOTTOM_RATIO <= cy < height):
+            continue
+        norm = _norm_launcher_label(text)
+        if _PLAY_OCR_RE.fullmatch(norm):
             scores.append(round(score, 2))
             if score >= _OCR_MIN_SCORE:
                 matches.append((cx, cy))
+        elif _is_ocr_blocking_action(norm):
+            blocked_action = True
+    if blocked_action:
+        return None, '检测到非启动状态按钮'
     if len(matches) != 1:
         return None, f'读到 {len(scores)} 处，置信度 {scores}' if scores else '没有读到'
     return matches[0], None
@@ -439,11 +472,7 @@ def _ocr_find_play_point(target, *, allow_init=False):
     crop = frame[y_offset:, :]
     result = ocr_lib.ocr(crop)
     detections = result[0] if result else []
-    shifted = []
-    for item in detections or ():
-        if item and len(item) >= 2 and item[0]:
-            shifted.append(([[pt[0], pt[1] + y_offset] for pt in item[0]], item[1]))
-    center, reason = _extract_play_box(shifted, img_w, img_h)
+    center, reason = _extract_play_box(detections, img_w, img_h, y_offset=y_offset)
     if center is None:
         return None, rect, reason
     rect_w, rect_h = right - left, bottom - top
@@ -725,7 +754,8 @@ def _make_process_provider(process_iter):
 
 
 def kill_official_launchers(*, game_path=None, launcher_root=None, target_session=None, bound_game=None,
-                            process_iter=None, session_of=None, self_pid=None, cancelled=None):
+                            process_iter=None, session_of=None, self_pid=None, cancelled=None,
+                            include_started=False):
     """仅强制结束与已绑定安装路径及会话归属一致的官方启动器进程；归属不明则跳过。"""
     is_cancelled = (lambda: False) if cancelled is None else cancelled
     if is_cancelled():
@@ -773,7 +803,7 @@ def kill_official_launchers(*, game_path=None, launcher_root=None, target_sessio
             low_name = name.strip().casefold()
             if low_name not in _LAUNCHER_MAIN_EXES and low_name not in _LAUNCHER_HELPER_EXES:
                 continue
-            if _in_own_process_tree(proc, self_pid, error_types):
+            if not include_started and _in_own_process_tree(proc, self_pid, error_types):
                 continue
             proc_session = session_of(pid)
             if not _valid_session_id(proc_session) or proc_session != target_session:
@@ -967,6 +997,7 @@ def control_labels(control, automation, api):
 CHECK_WINDOW = '若窗口已可见，请运行 ok-sp.exe --tools，点「连接自检（只读）」检查窗口和权限。'
 
 # 等待期间的状态与说明。{} 处填按钮当前文字。
+GAME_EXITED = '游戏自己退出了。先不开助手单独进一次游戏，进去后把分辨率改成 16:9，再开助手'
 STATES = {
     'region': '当前启动器与保存的游戏安装目录不符。请手动打开目标客户端后重新连接。',
     'missing': '没有发现白银之城官方启动器。请确认 TapTap 已登录并打开了启动器，或手动打开启动器。',
@@ -985,7 +1016,7 @@ STATES = {
     'unread_ui': '暂时读不到启动器界面。请手动点击「开始游戏」。',
     'recent': '刚才已经点击过「开始游戏」，稍后再检查启动器。',
     'running': '游戏进程已启动，但还没有出现可用的游戏窗口。若游戏已最小化，请还原。' + CHECK_WINDOW,
-    'closed': '游戏启动后又关闭了。没有重复点击，请查看启动器的提示，处理后重新点击开始。',
+    'closed': GAME_EXITED,
     'invoked': '已点击「开始游戏」，但没有出现游戏窗口。没有重复点击，请查看启动器的提示。',
     'uncertain': '已尝试点击「开始游戏」，但无法确认结果，也没有出现游戏窗口。没有重复点击，请查看启动器。',
 }
@@ -1005,7 +1036,7 @@ class LauncherPlay:
         self.state, self.label = 'missing', ''
         self._outcome = ''
         self._signed = {}
-        self._ran = False  # 点击后出现过游戏进程
+        self._ran = False  # 等待窗口时出现过游戏进程
         self._seen = None
         self._next_poll = not_before
         self._activate_attempts = 0
@@ -1171,9 +1202,9 @@ class LauncherPlay:
         self._next_poll = now + 1.0
         try:
             if _game_process_present():
-                self._ran = self.attempted
+                self._ran = True
                 return self._wait('running')
-            if self.attempted:
+            if self._ran or self.attempted:
                 return self._wait('closed' if self._ran else self._outcome)
             target = self.find()
             if expected is not None and target != expected:
@@ -1227,10 +1258,16 @@ class LauncherPlay:
             return True
         return False
 
+    def _has_modal(self, root, automation, api):
+        modal = automation.CreatePropertyCondition(api.UIA_WindowIsModalPropertyId, True)
+        return bool(root.FindFirst(api.TreeScope_Descendants, modal))
+
     def _inspect(self, automation, api, target, stop):
         root = automation.ElementFromHandle(target.hwnd)
         if not root or root.CurrentProcessId != target.pid:
             return self._wait('unread_ui')
+        if self._has_modal(root, automation, api):
+            return self._wait('popup')
         controls = play_controls(root, automation, api)
         if _global_launcher(target.exe) and not any(
                 c.CurrentControlType == api.UIA_ButtonControlTypeId for c in controls):
@@ -1265,8 +1302,9 @@ class LauncherPlay:
             if not self._ready(root, button, automation, api, target, custom=True):
                 return None
             status, rect = launcher_button_status(button, automation, api)
-            if status != PLAY_LABEL:
-                return self._wait('no_button')
+            if _norm_launcher_label(status) != PLAY_LABEL:
+                # 「更新」「下载 45%」等状态按 label 等待，不落入 OCR 兜底
+                return self._wait('label', ' '.join(status.split())[:20]) if status.strip() else self._wait('no_button')
             return launcher_button_center(rect)
 
         point = position()
@@ -1298,11 +1336,12 @@ class LauncherPlay:
         return buttons[0] if self._ready(root, buttons[0], automation, api, target) else None
 
     def _says_play(self, control, automation, api):
+        """全部文字规范化（NFKC、去空白和零宽字符）后都是「开始游戏」才算就绪；任何其他文字都按 label 等待。"""
         own, inner = control_labels(control, automation, api)
-        labels = {own, *inner} - {''}
-        if labels == {PLAY_LABEL}:
+        labels = [s for s in (own, *inner) if _norm_launcher_label(s)]
+        if labels and {_norm_launcher_label(s) for s in labels} == {PLAY_LABEL}:
             return True
-        other = ' '.join(sorted(labels - {PLAY_LABEL}))
+        other = ' '.join(sorted({s for s in labels if _norm_launcher_label(s) != PLAY_LABEL}))
         if other:
             self._wait('label', ' '.join(other.split())[:20])
         else:
@@ -1310,10 +1349,9 @@ class LauncherPlay:
         return False
 
     def _ready(self, root, button, automation, api, target, *, custom=False):
-        modal = automation.CreatePropertyCondition(api.UIA_WindowIsModalPropertyId, True)
         if not self._says_play(button, automation, api):
             pass
-        elif root.FindFirst(api.TreeScope_Descendants, modal):
+        elif self._has_modal(root, automation, api):
             self._wait('popup')
         elif (button.CurrentProcessId != target.pid
               or (not custom and button.CurrentControlType != api.UIA_ButtonControlTypeId)):

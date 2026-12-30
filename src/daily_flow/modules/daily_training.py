@@ -5,6 +5,7 @@ from src.daily_flow import battle_mode, consumption_plan as consumption, reward_
 from src.daily_flow.actions import check_task_runtime
 from src.daily_flow.contracts import EvidenceLevel, ModuleResult, ModuleStatus
 from src.daily_flow.frame_gate import FrameGate, read_frame
+from src.daily_flow.loading import Loading, loading_percent
 from src.daily_flow.modules import training_goal, training_nav, training_return, training_run
 from src.daily_flow.window_retry import INTERRUPTIONS
 from src.resolution import supported_size
@@ -13,8 +14,9 @@ from src.resolution import supported_size
 def _back_in_world(task, native, lease, gateway):
     # 退出历练后可能留在沙漏旁。只读新帧，绝不补按 Esc 或 F。
     gate = FrameGate()
+    loader, seen = Loading(task), 0
     stable = 0
-    for _ in range(12):
+    while seen < 12:
         lease.assert_valid()
         check_task_runtime(task)
         gateway.journal.assert_clear()
@@ -25,12 +27,28 @@ def _back_in_world(task, native, lease, gateway):
                 or task.executor.method.hwnd_window is not native.hwnd_window
                 or native.hwnd_window.hwnd != native.target):
             return False
+        if gate.resumed:
+            stable = 0
+        if loader.wait(loading_percent(frame, task)):
+            stable = 0
+            continue
+        seen += 1
         stable = stable+1 if task.in_world(frame) else 0
         if stable >= 2:
             native.check()
             return True
         task.sleep(.12)
     return False
+
+
+def _first_skip(result, error, page, goal):
+    """退回已确认页面不代表已完成首场。保留精力不足等原有收尾规则。"""
+    if str(error) == TODO_LOCKED or (goal and not goal.target):
+        return result(ModuleStatus.SKIPPED_NO_WORK, str(error), home=page == 'world', menu=page == 'menu')
+    status = ModuleStatus.UNCONFIRMED if error.page_timeout else ModuleStatus.COMPLETED
+    outcome = result(status, f'本次历练未执行：{error}', home=page == 'world', menu=page == 'menu')
+    outcome.navigation_only = error.page_timeout
+    return outcome
 
 
 def _plan_back_guard(task, *, mode, entries=None, targets=None):
@@ -232,6 +250,8 @@ class DailyTraining(_Training):
         except RuntimeError as error:
             if gateway.journal.has_pending():
                 return result(ModuleStatus.UNCERTAIN, '历练领取结果不明，已保留待核记录')
+            if isinstance(error, training_return.ReturnStopped):
+                return result(ModuleStatus.NOT_RETURNED, str(error))
             return result(ModuleStatus.FAILED, str(error))
         finally:
             task._training_gateway = None
@@ -348,11 +368,7 @@ class DailyTrainingAll(_Training):
                     if page not in ('world', 'menu'):
                         return result(ModuleStatus.NOT_RETURNED, f'{error}，未确认返回，停止后续日常')
                     if group_index == 0:
-                        if str(error) == TODO_LOCKED or (self.goal and not self.goal.target):
-                            return result(ModuleStatus.SKIPPED_NO_WORK, str(error),
-                                          home=page == 'world', menu=page == 'menu')
-                        return result(ModuleStatus.COMPLETED, f'本次历练未执行：{error}',
-                                      home=page == 'world', menu=page == 'menu')
+                        return _first_skip(result, error, page, self.goal)
                     return result(ModuleStatus.PARTIAL,
                                   f'完成前 {group_index} 组后停止：{target}本轮未入场：{error}',
                                   home=page == 'world', menu=page == 'menu')
@@ -393,6 +409,8 @@ class DailyTrainingAll(_Training):
             task.info_set('历练停止', f'{type(error).__name__}: {error}')
             if gateway.journal.has_pending():
                 return result(ModuleStatus.UNCERTAIN, '历练领取结果不明，已保留待核记录')
+            if isinstance(error, training_return.ReturnStopped):
+                return result(ModuleStatus.NOT_RETURNED, str(error))
             return result(ModuleStatus.FAILED, str(error))
         finally:
             task._training_gateway = None
@@ -473,11 +491,7 @@ class DailyTrainingCount(_Training):
                     if page not in ('world', 'menu'):
                         return result(ModuleStatus.NOT_RETURNED, f'{error}，未确认返回，停止后续日常')
                     if len(self.receipts) == 1:
-                        if str(error) == TODO_LOCKED or (self.goal and not self.goal.target):
-                            return result(ModuleStatus.SKIPPED_NO_WORK, str(error),
-                                          home=page == 'world', menu=page == 'menu')
-                        return result(ModuleStatus.COMPLETED, f'本次历练未执行：{error}',
-                                      home=page == 'world', menu=page == 'menu')
+                        return _first_skip(result, error, page, self.goal)
                     return result(ModuleStatus.PARTIAL,
                                   f'完成前 {len(self.receipts) - 1} 个副本后停止：{target}未入场：{error}',
                                   home=page == 'world', menu=page == 'menu')
@@ -503,6 +517,8 @@ class DailyTrainingCount(_Training):
             task.info_set('历练停止', f'{type(error).__name__}: {error}')
             if gateway.journal.has_pending():
                 return result(ModuleStatus.UNCERTAIN, '历练领取结果不明，已保留待核记录')
+            if isinstance(error, training_return.ReturnStopped):
+                return result(ModuleStatus.NOT_RETURNED, str(error))
             return result(ModuleStatus.FAILED, str(error))
         finally:
             task._training_gateway = None

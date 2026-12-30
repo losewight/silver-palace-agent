@@ -161,7 +161,7 @@ class FakeGame:
                 raise RuntimeError('游戏窗口失去前台')
             settings()
 
-        def sample(reward=False, *, leaving=False):
+        def sample(reward=False, *, leaving=False, landing=False):
             guard()
             page = self.state.page
             if page == 'indirect':
@@ -209,9 +209,14 @@ class FakeGame:
         if self.hook:
             self.hook(self, name)
 
-    def keys(self, keys, seconds, guard):
+    def keys(self, keys, seconds, guard, release_when=None):
         guard()
-        self.case.assertEqual(seconds, .06 if keys == ('f',) else .12)
+        if self.state.page == 'gate_walk':
+            self.case.assertTrue(callable(release_when))
+            self.case.assertEqual(keys, ('w',))
+            self.case.assertLessEqual(seconds, 18*.12)
+        else:
+            self.case.assertEqual(seconds, .06 if keys == ('f',) else .12)
         self.moves.append((self.target, keys[0]))
         self.state = {'gate_walk': Scene('open_prompt'),
                       'open_prompt': Scene('enter', (1675, 987), self.energy, 4),
@@ -220,6 +225,8 @@ class FakeGame:
                       }[self.state.page]
         if self.hook:
             self.hook(self, keys[0])
+        if release_when:
+            self.case.assertTrue(release_when())
 
     def esc(self, guard):
         guard()
@@ -311,6 +318,59 @@ class QueueRunTests(unittest.TestCase):
         self.assertEqual(self.count('esc'), 2)  # 每项从大世界开主菜单一次
         self.assertFalse(self.journal.has_pending())
         self.assertEqual(self.game.energy, 240-120)
+
+    def second_settlement(self, *, got=True):
+        """第二项带入余额。结算页只命中背景 HUD，标题、获得和退出均需读字。"""
+        import numpy as np
+        from src import resolution
+        from src.daily import Word
+
+        game = FakeGame(self)
+        original = game.open_session
+        frame = np.zeros((1080, 1920, 3), np.uint8)
+        marks = {'hud_h': (335, 54), 'hud_alt': (1838, 104)}
+        text = [('历练成功', 960, 242), ('退出历练', 706, 988)]
+        if got:
+            text.append(('获得', 959, 285))
+
+        def words(task, image, box):
+            x, y, r, b = box
+            return [Word(t, u/1920, v/1080) for t, u, v in text if x <= u < r and y <= v < b]
+
+        def session(*args, **kwargs):
+            active = original(*args, **kwargs)
+            if game.target == B:
+                read = active.sample
+
+                def sample(reward=False, *, prefer_result=False, **options):
+                    view = read(reward, **options)
+                    if view.page != 'result':
+                        self.assertFalse(prefer_result)
+                        return view
+                    return tr.recognize(frame, self.task, lambda name, *a: marks.get(name),
+                                        in_run=reward, target=B, prefer_result=prefer_result)
+                active.sample = sample
+            return active
+
+        game.open_session = session
+        with patch.object(resolution, '_LAST_SOURCE', [(3840, 2160)]), patch.object(tr, '_read', words):
+            self.run_queue([item(A, 1), item(B, 1)], game=game, budget=60,
+                           before_run=lambda task: setattr(task, 'ocr', lambda **kw: []))
+
+    def test_second_item_settlement_ocr_precedes_translucent_hud(self):
+        self.second_settlement()
+        self.assertEqual(self.game.claims, {A: 1, B: 1})
+        self.assertEqual(self.report.verified, 2)
+        self.assertEqual(self.count('training_result', B), 1)
+        self.assertFalse(self.journal.has_pending())
+
+    def test_second_item_missing_got_keeps_pending_and_does_not_repeat(self):
+        with self.assertRaisesRegex(RuntimeError, '未确认历练下一步'):
+            self.second_settlement(got=False)
+        self.assertEqual(self.game.claims, {A: 1, B: 1})
+        self.assertEqual(self.report.verified, 1)
+        self.assertEqual(self.count('training_result', B), 0)
+        self.assertTrue(self.journal.has_pending())
 
     def test_skipped_first_item_passes_its_budget_to_the_next(self):
         # PR #77 对照：总预算 30 只够一场，计划给后项 0 场；首项不可直达并安全返回后，预算递补到后项。
@@ -485,8 +545,8 @@ class QueueRunTests(unittest.TestCase):
             if game.target == A and action == 'training_result':
                 game.energy -= 10  # 期间另有花费：预计值够、列表实际读数不够预留
         cases = (
-            ('入场前未确认精力与授权', dict(hook=at(B, 'enter', lambda g: Scene('enter', (1675, 987), g.energy-7, 4)))),
-            ('切换难度前精力或授权不足', dict(hook=at(B, 'enter', lambda g: Scene('difficulty', (300, 500), g.energy-7, 5)))),
+            ('未进入', dict(hook=at(B, 'enter', lambda g: Scene('enter', (1675, 987), g.energy-7, 4)))),
+            ('未切换难度', dict(hook=at(B, 'enter', lambda g: Scene('difficulty', (300, 500), g.energy-7, 5)))),
             ('选中难度与最高已解锁档不符', dict(hook=at(B, 'enter', lambda g: Scene('difficulty', (300, 500), g.energy, 5)))),
             ('传送后未找到「资金筹集」的入口或开启提示', dict(hook=at(B, 'gate_walk', lambda g: Scene('unknown')))),
             ('本地历练或战斗模板不完整', dict(missing_templates={B})),
@@ -853,6 +913,7 @@ class DailyWordingTests(unittest.TestCase):
                     self.assertRaises(kind) as caught:
                 tr.execute(task, native, Mock(), journal, sample, lambda: None, direct_only=True)
             self.assertEqual(type(caught.exception), kind)
+            self.assertEqual(caught.exception.page_timeout, isinstance(after_click, Scene))
 
 
 @unittest.skipIf(tr is None, '需要 NumPy')
@@ -870,7 +931,7 @@ class QueueSessionTests(unittest.TestCase):
         settings = Mock()
         with patch.object(tr.FrameGate, 'accept', lambda self, f, *a, **k: f), \
                 patch.object(tr, 'check_key_runtime'), \
-                patch.object(tr, 'recognize', return_value=Scene('open_prompt')), \
+                patch.object(tr, 'recognize', return_value=Scene('open_prompt')) as recognize, \
                 patch.object(training_nav, 'navigation_scene', return_value=Scene('world')), \
                 acquire_window_lease() as lease:
             session = tr.open_session(task, native, lease, target=B, settings=settings, navigable=True)
@@ -878,6 +939,11 @@ class QueueSessionTests(unittest.TestCase):
             self.assertEqual(session.sample(leaving=True).page, 'world')
             plain = tr.open_session(task, native, lease, target=B, settings=settings)
             self.assertEqual(plain.sample(leaving=True).page, 'open_prompt')
+            self.assertFalse(recognize.call_args.kwargs['landing'])
+            session.sample(landing=True)
+            self.assertTrue(recognize.call_args.kwargs['landing'])
+            session.sample(leaving=True)
+            self.assertFalse(recognize.call_args.kwargs['landing'])
         self.assertTrue(settings.call_count >= 6)  # 每次取帧前后都核对设置
 
 

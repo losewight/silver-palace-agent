@@ -10,11 +10,11 @@ from src.daily_flow import axis as data, axis_advice, axis_record
 from src.daily_flow.axis import EMPTY, KINDS, Axis, AxisError, make
 
 TITLE = '打轴'
-SECTIONS = (('opening', '启动', '开场只打一遍，可以留空'), ('loop', '循环', '启动打完后一直重复'))
+SECTIONS = (('opening', '启动', '开场只打一遍，可以留空'), ('loop', '循环', '启动后重复，留空时「程序打」接着普攻'))
 PALETTE = ('skill', 'hold_skill', 'ultimate', 'finish', 'attack', 'charge', 'hold', 'release', 'gauge', 'dodge', 'wait')
 HINTS = {'switch': '切到这个人', 'skill': '按一下 E', 'hold_skill': '按住 E', 'ultimate': '按一下 Q',
          'ambush': '等满环再切人，程序打按普通切人处理', 'finish': f'看到红圈按一下 {KINDS["finish"].label}',
-         'attack': '普攻一段时间', 'charge': '按住左键', 'gauge': '一直普攻，直到左下角圆盘变成金色',
+         'attack': '普攻一段时间', 'charge': '按住左键，松开打出重击', 'gauge': '一直普攻，直到左下角圆盘变成金色',
          'hold': '按住左键，切人时别松手', 'release': '松开左键，打出重击',
          'dodge': '按一下 Shift', 'wait': '什么都不按'}
 
@@ -234,8 +234,9 @@ def build_page(store=None, parent=None):
             top.addWidget(Label('录一遍或点格子编轴。到「实时辅助」打开打轴，选自己打或程序打。', 'secondary', word_wrap=True))
             self.help_text = Label('拖动格子换位置，点两格之间连起来，紧跟上一步按。问号表示没亮就跳过，黄点是备注。\n'
                                    '普攻次数选「自动」沿用游戏模式，填数字就按次数连点。时间可写两位小数，加减每次 0.05 秒。\n'
-                                   '处决等红圈，奇袭等满环，程序打按普通切人处理。按住普攻后只能切人、奇袭或等待，段末前要松开。\n'
-                                   '经典模式松手出重击，化解和闪避要自己按。简化模式按住会连招。', 'secondary', word_wrap=True)
+                                   '防御后默认从头打这一串普攻。填「第几下起算数」，点够了就接着打。\n'
+                                   '处决等红圈，奇袭技等满环，程序打按普通切人处理。按住普攻后只能切人、用奇袭技或等待，段末前要松开。\n'
+                                   '经典模式松手出重击，化解和轴外的闪避要自己按。简化模式按住会连招。', 'secondary', word_wrap=True)
             self.help_text.hide()
             self.help_button.clicked.connect(lambda: self.help_text.setVisible(self.help_text.isHidden()))
             top.addWidget(self.help_text)
@@ -425,6 +426,14 @@ def build_page(store=None, parent=None):
             row = QHBoxLayout()
             row.setSpacing(8)
             detail.addLayout(row)
+            self.counts_label = Label('第几下起算数', 'secondary')
+            self.counts_label.setToolTip('从这串普攻的第一下算。简化模式请同时填次数。')
+            self.counts = NumberBox(0, 0, 9000)
+            self.counts.spin_box.setSpecialValueText('打完')
+            self.counts.setFixedWidth(126)
+            self.counts.valueChanged.connect(lambda value: self._set(counts=value))
+            row.addWidget(self.counts_label)
+            row.addWidget(self.counts)
             row.addWidget(Label('备注', 'secondary'))
             self.note = QLineEdit()
             self.note.setPlaceholderText('最多 20 个字，例如「等黄圈再按」')
@@ -514,12 +523,8 @@ def build_page(store=None, parent=None):
             self.checked, self.problem = self.draft, raw.problem
             self.whole = '' if raw.repeats else self.draft.name
             self.record_note.setText(note+('已找到循环。' if raw.repeats else axis_record.NO_LOOP))
-            try:
-                self.reload(self.draft.name)
-            except OSError:  # 读不出原来的选择，只展示草稿。
-                self.open(self.draft.name, use=False)
-                return
-            self.change()
+            if self.reload(self.draft.name):
+                self.change()
 
         def mark_loop(self):
             note = self.record_note.text().partition(axis_record.NO_LOOP)[0]
@@ -541,7 +546,7 @@ def build_page(store=None, parent=None):
             self.show_timing()
             self.clock.start(1000)
             # 工坊另存的轴直接写进同一个目录。回到这页时补进列表，正在用的那条不变（#378）。
-            if [self.names.itemText(i) for i in range(self.names.count())] != self.options():
+            if not self.isEnabled() or [self.names.itemText(i) for i in range(self.names.count())] != self.options():
                 self.reload(self.draft.name if self.draft and self.axis is self.draft else '')
 
         def hideEvent(self, event):
@@ -554,16 +559,27 @@ def build_page(store=None, parent=None):
             self.scroll.verticalScrollBar().setValue(0)
 
         def reload(self, name=''):
+            try:
+                self.active = axis_local.selected(self.store)
+            except (OSError, ValueError):
+                self.active = ''
+                self.setEnabled(False)
+                if self.draft:
+                    self.open(self.draft.name, use=False)
+                else:
+                    self.show_axis(None, '请先检查工坊备份和打轴文件权限，再重新打开这页。')
+                return False
+            self.setEnabled(True)
             names = self.options()
             self._loading = True
             self.names.clear()
             self.names.addItems(names)
             self._loading = False
-            self.active = axis_local.selected(self.store)
             if names:
                 self.open(name or self.active or names[0], use=False)
             else:
                 self.show_axis(None)
+            return True
 
         def open(self, name, *, use=True):
             draft = self.draft and self.draft.name == name
@@ -595,7 +611,7 @@ def build_page(store=None, parent=None):
         def refresh(self, problem=''):
             found = self.axis
             viewing = bool(found and found.name != self.active)
-            self.mode.setText('查看中' if viewing else '正在用')
+            self.mode.setText('查看中' if viewing else '正在用' if self.active else '未选用')
             problems = data.check(found) if found else []
             ready = bool(found and not problems and found is not self.draft)
             self.use_button.setVisible(viewing)
@@ -640,9 +656,10 @@ def build_page(store=None, parent=None):
                 self.detail_name.setText('选中：' + (data.describe(step, found.team) if step.switches else info.name))
                 for widget in (self.seconds_label, self.seconds):
                     widget.setVisible(bool(info.longest))
-                for widget in (self.taps_label, self.taps):
+                for widget in (self.taps_label, self.taps, self.counts_label, self.counts):
                     widget.setVisible(step.kind == 'attack')
                 self.taps.setValue(step.taps)
+                self.counts.setValue(step.counts)
                 for widget in (self.optional_label, self.optional):
                     widget.setVisible(info.lit)
                 if info.longest:
@@ -762,7 +779,7 @@ def build_page(store=None, parent=None):
         def set_team(self):
             if self._loading or self.axis is None:
                 return
-            team = [data.official(box.currentText()) or EMPTY for box in self.people]
+            team = [data.team_name(box.currentText()) or EMPTY for box in self.people]
             while team and team[-1] == EMPTY:
                 team.pop()
             if tuple(team) != self.axis.team:

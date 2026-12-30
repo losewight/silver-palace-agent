@@ -26,6 +26,24 @@ class LogOverlayTests(unittest.TestCase):
             with self.subTest(text=text):
                 self.assertEqual(lo.translate('DailyUnifiedTask', text), expected)
 
+    def test_helper_opened_before_the_game_is_not_an_error(self):
+        """先开助手、后开游戏时框架会报一条英文错误，进了游戏小窗里还留着红字。"""
+        self.assertEqual(lo.translate('DeviceManager', 'cant find a usable windows capture ', logging.ERROR),
+                         (lo.INFO, '还没截到游戏画面。没开游戏时都会这样，开好后自动连上'))
+        self.assertEqual(lo.translate('DeviceManager', 'adb connection lost', logging.ERROR), (lo.BAD, '出错：adb connection lost'))
+        for build, expected in (
+                (18363, (lo.BAD, '系统太旧，请更新：需要 Windows 10 2004（19041）或更新的版本，现在是 18363')),
+                (19041, (lo.INFO, '还没截到游戏画面。没开游戏时都会这样，开好后自动连上')),
+                (22631, (lo.INFO, '还没截到游戏画面。没开游戏时都会这样，开好后自动连上')),
+        ):
+            stub = SimpleNamespace(WINDOWS_BUILD_NUMBER=build)
+            with self.subTest(build=build), patch.dict(
+                    sys.modules, {'ok': SimpleNamespace(util=SimpleNamespace(win32_window=stub)),
+                                  'ok.util': SimpleNamespace(win32_window=stub),
+                                  'ok.util.win32_window': stub}):
+                self.assertEqual(lo.translate('DeviceManager', 'cant find a usable windows capture ', logging.ERROR),
+                                 expected)
+
     def test_hotel_progress_keeps_the_search_but_hides_the_readings(self):
         for status in ('等待房间进度', '等待页面稳定，第 9/12 间', '等待页面稳定，第 9/12 间，难度 II'):
             self.assertEqual(lo.translate('HotelTask', 'info_set 旅馆复核 ' + status), (lo.INFO, '旅馆复核：' + status))
@@ -106,6 +124,12 @@ class LogOverlayTests(unittest.TestCase):
             executor.trigger_tasks = [pump, assist]
             self.assertTrue(assisting())
             self.assertIsNone(keys.next_task())
+            # 开着实时辅助时，刚停下的单项任务能接着做，一键日常不会被长按带起来
+            for task, expected in ((SimpleNamespace(name='旅馆'), True), (daily, False)):
+                keys.last = task
+                self.assertEqual(keys.next_task() is task, expected)
+            assist.enabled = False
+            self.assertIs(keys.next_task(), daily)
 
     def test_alert_box_fits_any_window_shape(self):
         for w, h in ((1920, 1080), (1920, 1200), (2880, 1800), (3440, 1440), (3840, 2160), (1280, 800), (1024, 768),
@@ -139,9 +163,10 @@ class AlertTests(unittest.TestCase):
             GetWindowThreadProcessId=lambda h: (1, os.getpid() if h == self.OURS else 1))))
         self.enterContext(patch.object(lo.time, 'monotonic', lambda: self.now))
         self.enterContext(patch.object(lo, '_alert', ((), 0.)))
-        self.enterContext(patch('src.overlay_keys.running_task', return_value=None))
+        self.running = self.enterContext(patch('src.overlay_keys.running_task', return_value=None))
         self.enterContext(patch('src.overlay_keys.assisting', return_value=False))
-        keys = SimpleNamespace(opening=lambda: False, next_name=lambda: '一键日常')
+        keys = self.keys = Hotkeys(Mock(), lambda: self.switch)
+        keys.next_name = lambda: '一键日常'
         self.widget = lo._build_widget(lambda: self.GAME, lambda: self.switch, keys)
         self.widget.timer.stop()
         self.addCleanup(self.widget.deleteLater)
@@ -149,6 +174,31 @@ class AlertTests(unittest.TestCase):
     def look(self):
         self.widget.follow()
         return self.widget.isVisible()
+
+    def test_f10_header(self):
+        self.assertLessEqual(self.widget.timer.interval() + 40, 200)
+        self.running.return_value = object()
+        self.assertEqual(self.widget._hint()[1][0][1], '按 F10 停止')
+        self.keys.asked = self.now - 1
+        self.keys.stop_feedback = (self.now, None)
+        self.assertFalse(self.look())
+        self.switch = True
+        self.client = (1920, 1080)
+        self.assertTrue(self.look())
+        self.assertEqual(self.widget._hint()[0], '正在停下…')
+        self.now += 2
+        self.assertEqual(self.widget._hint()[0], '正在停下…')
+        self.running.return_value = None
+        self.keys.stop_feedback = (self.now - 2, self.now)
+        self.assertFalse(self.keys.opening())
+        self.assertEqual(self.widget._hint()[0], '已停止')
+        self.now += 2
+        self.assertEqual(self.widget._hint()[1][0][1], '长按 F10 开始')
+        self.keys.logic.since = self.now
+        self.now += .3
+        self.assertIn('%', self.widget._hint()[0])
+        self.now += .31
+        self.assertEqual(self.widget._hint()[0], '松开即可开始')
 
     def test_shown_although_the_switch_is_off_and_gone_when_it_expires(self):
         self.assertFalse(self.look())

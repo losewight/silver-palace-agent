@@ -6,6 +6,8 @@ from types import SimpleNamespace
 from typing import NamedTuple
 
 import numpy as np
+from src.daily_flow import battle_mode
+from src.daily_flow.mode_prompt import dialog_buttons
 from src.daily_flow.modules import fight_icon, finisher, qte
 from src.daily_flow.window_retry import WindowRetry, WindowTemporarilyBlocked
 from src.resolution import supported_size
@@ -14,32 +16,16 @@ HUD_NEEDS = tuple('combat_' + k for k in (
     'clock', 'objective', 'boss', 'e_key', 'guard_hint', 'shift', 'lock_hint',
 ))
 NEEDS = HUD_NEEDS + ('combat_e_lit', 'combat_q_key', 'combat_q_lit', 'combat_q_alt')
-_Y, _X = np.ogrid[-45:46, -45:46]
-_RADIUS = _X**2 + _Y**2
-_RING = (_RADIUS > 35**2) & (_RADIUS < 44**2)
 RECEIPT_WINDOW = .8
 RECAST_AFTER = 3.  # 实时辅助：按过 Q/E 后图标一直亮着，至少隔这么久才再按
 SECOND_LOOK = .25  # 看到中央提示后，隔这么久以内的下一眼只核对提示本身
 HUD_SECONDS = 25  # 外层会复核的战斗：这么久看不到战斗画面，或看得到却出不了招，就交回
 SLOW_FRAMES = 3  # 连续这么多次两帧间隔超过 PROMPT_PAIR 才提示取帧过慢，单次卡顿不提示
-# 这次间隔不超过上次的 1.5 倍才算持续偏慢（平均帧距上下浮动两成，最大恰为 1.2/0.8）；明显更长的是断帧，须重新确认。
+MODE_SWITCH_FRAMES = 3  # 限时/无计时目标类型须连续这么多帧一致变化才中止，避免倒计时单帧漏认误停
+# 取帧间隔在基准的 1.5 倍以内算持续偏慢，明显更长的须重新确认。
 STEADY_RATIO = 1.5
 DONE_MARKS = ('objective_done', 'objective_done_1', 'objective_done_2',
               'objective_done_3', 'objective_done_4', 'objective_done_5')
-
-
-def _ultimate_lit(frame, dx, dy):
-    x, y = 1694+dx, 975+dy
-    icon = frame[y-45:y+46, x-45:x+46, :3].astype(np.int16)
-    # 本角色 Q 在演出后会更换图案。须同时命中模板、白色主体及分布在多侧的外环。
-    if np.count_nonzero(icon[18:72, 18:72].min(axis=2) > 180) < 260:
-        return False
-    b, g, r = (icon[:, :, i] for i in range(3))
-    orange = _RING & (r > 207) & (r-g > 44) & (g-b > 16)
-    if np.count_nonzero(orange) < 120:
-        return False
-    return sum(np.count_nonzero(orange[a:a+45, b:b+45]) >= 12
-               for a in (0, 46) for b in (0, 46)) >= 3
 
 
 _FAR_Y, _FAR_X = np.ogrid[-68:69, -68:69]
@@ -64,6 +50,32 @@ def _patch(frame, x, y, r):
     return frame[np.ix_(rows, cols)][:, :, :3].astype(np.float32)
 
 
+def _icon(frame, x, y, r):
+    h, w = frame.shape[:2]
+    if r <= x < w-r and r <= y < h-r:
+        return frame[y-r:y+r+1, x-r:x+r+1, :3].astype(np.float32)
+    return _patch(frame, x, y, r)
+
+
+def _darkest(icon):
+    return np.minimum(np.minimum(icon[:, :, 0], icon[:, :, 1]), icon[:, :, 2])
+
+
+def _ring_bins(a, b):
+    mask = (_FAR >= a) & (_FAR < b)
+    sectors = _SECTOR[mask]
+    return mask, sectors, np.bincount(sectors, minlength=16)
+
+
+_HALO = _ring_bins(43, 50)
+_OUTER = _ring_bins(61, 67)
+
+
+def _ring_mean(image, bins):
+    mask, sectors, counts = bins
+    return np.bincount(sectors, image[mask], minlength=16)/counts
+
+
 def any_ultimate(frame, dx, dy):
     """任何角色的 Q 是否可放：圆盘填满颜色、图案亮白，外面有一整圈比周围更亮的光环。返回 (可放, 确认不可放)。
 
@@ -71,8 +83,9 @@ def any_ultimate(frame, dx, dy):
     实测六个以上角色 529 张：可放时光环比外侧亮 22 以上，不可放最多 7；4K、2K、1K 相同。
     汀思黎的光环颜色很淡，草地上几乎看不出颜色，亮到 22 就不再看颜色。
     库拉蒂的图案线条细，纯白只有 130～210 个点，所以也看比圆盘底色亮 60 以上的点，她有 350 个以上。"""
-    icon = _patch(frame, 1694+dx, 975+dy, 68)
-    high, low = icon.max(2), icon.min(2)
+    icon = _icon(frame, 1694+dx, 975+dy, 68)
+    high = np.maximum(np.maximum(icon[:, :, 0], icon[:, :, 1]), icon[:, :, 2])
+    low = _darkest(icon)
     color = high-low
     glow = float(np.percentile(
         np.bincount(_ULT_SEC_IN, high[_ULT_IN], 16) / _ULT_CNT_IN
@@ -97,12 +110,12 @@ def any_skill(frame, dx, dy):
     背景里的一道光也会这么亮，但盖不住整个图标：把圆盘分成八块，取第三暗的一块。亮着时它是键帽字的
     1.29 倍以上、比圆盘边缘亮 58 以上；灰图标最接近的一张是 1.24 倍、亮 38。"""
     import cv2
-    low = _patch(frame, 1805+dx, 882+dy, 40).min(2)
+    low = _darkest(_icon(frame, 1805+dx, 882+dy, 40))
     soft = cv2.blur(low, (3, 3))
     edge = float(np.percentile(low[_SKILL_EDGE], 75))
     inner = soft[_SKILL_INNER]
     light = float(np.partition(inner, inner.size - 150)[-150:].mean())
-    key = _patch(frame, 1768+dx, 898+dy, 8).min(2).ravel()
+    key = _darkest(_icon(frame, 1768+dx, 898+dy, 8)).ravel()
     letter = float(np.partition(key, key.size - 40)[-40:].mean())
     cap = float(np.partition(key, key.size // 2)[key.size // 2])
     strokes = []
@@ -337,12 +350,15 @@ class Player:
         """化解、闪避两项是否开启。"""
         return tuple(self.options(task).get(OPTIONAL[name]) is True for name in ('parry', 'dodge'))
 
-    def _second_look(self, task, hit, now):
+    def _second_look(self, frame, task, hit, now):
         """上一眼刚完整确认过战斗和一种中央提示：这一眼只核对两种提示，不重读整屏，好尽快响应。
 
-        每次完整确认后只用一次；提示变了或没了就照常读整屏。和衔接的帧一样不读技能。"""
+        每次完整确认后只用一次；提示变了、出现弹窗或没了就照常读整屏。和衔接的帧一样不读技能。"""
         last, self.prompted = self.prompted, None
         if not last or not 0 < now - last[0] <= SECOND_LOOK:
+            return None
+        if (frame is None or len(frame.shape) != 3 or frame.shape[:2] != (1080, 1920)
+                or frame.shape[2] < 3 or dialog_buttons(frame)):
             return None
         state, (parry, dodge) = last[1], self._switches(task)
         seen = _readable(lambda: (bool(parry and center_parry(hit)), bool(dodge and center_dodge(hit))))
@@ -355,7 +371,7 @@ class Player:
         self.reject, self.clock, self._clock_checked = '', False, False
         if now is None:
             return self._read(frame, task, hit, None)
-        again = self._second_look(task, hit, now)
+        again = self._second_look(frame, task, hit, now)
         if again:
             self.last_step, self.clock = now, again['timed']
             return again
@@ -432,6 +448,8 @@ class Player:
         if (frame is None or len(frame.shape) != 3 or frame.shape[:2] != (1080, 1920)
                 or frame.shape[2] < 3):
             return unknown('画面尺寸')
+        if dialog_buttons(frame):
+            return unknown('弹窗')
 
         def find(name, x, y, r, b, threshold):
             return hit('combat_'+name, x, y, r, b, threshold=threshold)
@@ -533,24 +551,11 @@ class Player:
         if bridged:
             return dict(state, ultimate_ready=False, skill_ready=False,
                         ultimate_dim=False, skill_dim=False)
-        if self.untimed or self.quick:  # 玩家可能用任何角色
-            options = self.options(task)
-            ultimate, ultimate_dim = any_ultimate(frame, dx, dy) if self.untimed or options.get('大招 Q') is True else (False, False)
-            skill, skill_dim = any_skill(frame, dx, dy) if self.untimed or options.get('技能 E') is True else (False, False)
-            return dict(state, ultimate_ready=ultimate, skill_ready=skill,
-                        ultimate_dim=ultimate_dim, skill_dim=skill_dim, recast=self.untimed)
-        e = right('e_lit', (1775, 834, 1844, 909), .77)
-        lit = frame[845+dy:899+dy, 1781+dx:1835+dx, :3].min(axis=2) > 180
-        white = np.count_nonzero(lit)
-        skill = bool(e and white > 220)
-        # 图标漏检不等于冷却。较低阈值只用于交叉确认暗态，不能触发输入。
-        skill_dim = bool(white <= 160 and (e or right('e_lit', (1775, 834, 1844, 909), .62)))
-        alternate = right('q_alt', (1656, 922, 1738, 1019), .76)
-        ultimate = bool(not alternate and _ultimate_lit(frame, dx, dy)
-                        and right('q_key', (1639, 951, 1683, 1003), .76)
-                        and right('q_lit', (1656, 922, 1738, 1019), .84))
+        options = self.options(task)
+        ultimate, ultimate_dim = any_ultimate(frame, dx, dy) if self.untimed or options.get('大招 Q') is True else (False, False)
+        skill, skill_dim = any_skill(frame, dx, dy) if self.untimed or options.get('技能 E') is True else (False, False)
         return dict(state, ultimate_ready=ultimate, skill_ready=skill,
-                    skill_dim=skill_dim, ultimate_dim=bool(alternate))
+                    ultimate_dim=ultimate_dim, skill_dim=skill_dim, recast=self.untimed)
 
 
 ATTACK = '左键长按普攻'
@@ -660,9 +665,10 @@ class Decision:
                         for k, (seen, answered, _, ended, back) in self.prompts.items() if answered}
         self.sighted = {k: seen-offline for k, seen in self.sighted.items()}
         # 已响应的提示一直看得到就仍是同一段：续记时间，但不在这类画面上响应，也不为没响应过的提示留证据。
-        for flag in sighted:
-            if self._current(flag, now):
-                self._prompt(flag, {flag: True}, now, True)
+        if now is not None:
+            for flag in sighted:
+                if self._current(flag, now):
+                    self._prompt(flag, {flag: True}, now, True)
 
     def _current(self, flag, now):
         """未作废的记录。"""
@@ -874,15 +880,18 @@ def _controller(native, guard, on_attempt=None, *, own_left=False):
         native._wait_keys_clear(guard)
     else:
         native.clickable()
-    if getattr(native, 'is_child_session', False):
-        def child_controller(button):
+    # 子会话和后台都由驱动选择输入设备，不能碰宿主桌面的鼠标。
+    child = getattr(native, 'is_child_session', False)
+    if child or getattr(native, 'is_background', False):
+        def driver_controller(button):
             pair = native._key_controller(button)
             guard()
             if on_attempt:
                 on_attempt()
             return pair
-        native.manual_keys_pressed()
-        return child_controller
+        if child:
+            native.manual_keys_pressed()
+        return driver_controller
     import win32api, win32gui
     _check_manual_skills(guard)
     def controller(button):
@@ -1136,7 +1145,7 @@ def run_combat(task, native, lease, journal, *, player=None, allow_manual_skills
     untimed 也接无倒计时战斗。开战前等 45 秒，开战后等 resume_wait 秒；lost_after 同时指定两段时长。
     开战后画面不明时，wait_reason(hit) 返回等候理由就从当前帧重新计时，仍不出招。
     只有轮到普攻时才调用 choose_attack(frame, state, now)，返回 Attack 或 None（停手）。
-    提供 sender 时，由 choose_attack 给它安排按键。其他动作前先清空计划并松键。
+    提供 sender 时，由 choose_attack 给它安排按键。其他动作前先松键，防御键松开后通知它续打。
     watch(state, now) 每张画面认完后调用，state['frame'] 为本帧，只供读取，不影响出招。
     on_mode(simple, timed) 只在简化模式判断有变化时通知。"""
     from time import monotonic as clock
@@ -1155,10 +1164,13 @@ def run_combat(task, native, lease, journal, *, player=None, allow_manual_skills
     last_pair = last_seen = last_clock = monotonic()
     stale_frames = capture_gaps = slow_frames = 0
     last_frame, last_spacing = None, 0
+    recent_spacings = ()
+    attacking = False
     next_handoff_check = 0
     entered = False
     queued_layout = None
     first_mode = None
+    mode_switches = 0
     total = 0
     parries = dodges = finishes = 0
     shown_prompts = dict(decision.segments)
@@ -1167,6 +1179,7 @@ def run_combat(task, native, lease, journal, *, player=None, allow_manual_skills
     cleared = 0
     full = None  # 倒计时消失后，上一帧读到的「10/10」
     fight_began = mode_note = None
+    check_simple = getattr(native, 'identity', None) and not battle_mode.simple_seen(task, native)
     slow_shown = qte_turn = False
 
     def guard():
@@ -1216,7 +1229,8 @@ def run_combat(task, native, lease, journal, *, player=None, allow_manual_skills
         last_frame = None  # 主动等待不是取帧变慢：恢复后首帧间隔记 0，从头测量
 
     attack_hold = AttackHold()
-    previous_frame = recognition_start = None
+    gate.repeat_error = '重复的画面对象，停止输入'
+    recognition_start = None
 
     def let_go():
         if sender is not None:
@@ -1224,12 +1238,9 @@ def run_combat(task, native, lease, journal, *, player=None, allow_manual_skills
         attack_hold.stop()
 
     def capture():
-        nonlocal previous_frame, recognition_start
+        nonlocal recognition_start
         raw = task.next_frame()
         recognition_start = monotonic()
-        if raw is not None and raw is previous_frame:
-            raise RuntimeError('重复的画面对象，停止输入')
-        previous_frame = raw
         return raw
 
     last_report = None
@@ -1251,6 +1262,7 @@ def run_combat(task, native, lease, journal, *, player=None, allow_manual_skills
             attack_hold.check()
             frame = read_frame(gate, task, native, guard, capture=capture, release=let_go)
             if recovered != recoveries():  # 也包括在 QTE 持键期间等过重连
+                recognition_start = monotonic()
                 if player is not None:
                     player.reset_recognition()
                 decision.interrupt(offline=offline()-lost_before)
@@ -1258,7 +1270,7 @@ def run_combat(task, native, lease, journal, *, player=None, allow_manual_skills
                 evidence.finish()           # 断线前放出的技能没法再核对，记为不明，次数照旧累计
                 journal.assert_clear()      # 重连恢复后绕过短 TTL 缓存做一次即时核验
                 full = last_frame = None
-                cleared = 0
+                cleared = mode_switches = 0
             guard()
             if (frame.shape[:2] != (1080, 1920) or not supported_size(native.size)
                     or task.executor.method.hwnd_window is not native.hwnd_window
@@ -1299,14 +1311,15 @@ def run_combat(task, native, lease, journal, *, player=None, allow_manual_skills
                 slow_shown = True
                 task.info_set('取帧过慢', f'两帧相隔约 {spacing:.2f} 秒，格挡和闪避会偏慢；' + (
                     f'超过 {frame_limit} 秒时{rules.place}不出招' if handoff else '普攻会断续'))
-            if handoff and state['page'] == 'combat' and now - recognition_start > frame_limit:
+            if state['page'] == 'combat' and now - recognition_start > frame_limit:
                 # OCR 冷启动或阻塞期间画面已过期。松键，重新等待相邻新帧。
                 let_go()
                 decision.interrupt()
+                last_frame = None
                 stale_frames += 1
                 if stale_frames == 1:
                     task.info_set(rules.place+'战斗识别耗时', f'{now-recognition_start:.3f} 秒，已松键等待新帧')
-                if now - last_pair > HUD_SECONDS:
+                if handoff and now - last_pair > HUD_SECONDS:
                     return rules.gave_up
                 task.sleep(.02)
                 continue
@@ -1331,13 +1344,32 @@ def run_combat(task, native, lease, journal, *, player=None, allow_manual_skills
             # 外层会复核的玩法每次超限都重新确认。
             # 其他入口与上次间隔相近时属于持续偏慢，不是断帧：两帧都是新画面，可以互相确认，否则永远不会普攻。
             gap = spacing > frame_limit
-            steady = not handoff and spacing <= last_spacing*STEADY_RATIO
+            steady = not handoff and spacing <= min(last_spacing*STEADY_RATIO, frame_limit*3)
+            # 连续慢帧有时一长一短。只在延续普通左键时参考最近几次间隔，最多按帧时限的 1.5 倍算。
+            if (gap and not steady and not handoff and attacking and slow_frames >= SLOW_FRAMES
+                    and not any(state.get(k) for k in ('parry', 'dodge', 'finish'))
+                    and not any(state.get(k) and options.get(v) for k, v in SkillEvidence.FLAGS.items())):
+                steady = spacing <= min(frame_limit, max(recent_spacings))*STEADY_RATIO
+            recent_spacings = (*recent_spacings, spacing)[-SLOW_FRAMES:] if slow_frames else ()
             last_spacing = spacing
             if entered and gap:
                 if state['page'] == 'combat' and decision.previous is not None:
                     capture_gaps += 1
                 if not steady:
                     decision.interrupt()
+            if (entered and not untimed and state['page'] == 'combat'
+                    and state.get('timed') != first_mode):
+                # 倒计时单帧漏认不算换了目标：连续 MODE_SWITCH_FRAMES 帧才停。期间松键、不出招，也不算看到了战斗。
+                mode_switches += 1
+                if mode_switches >= MODE_SWITCH_FRAMES:
+                    return '战斗目标类型发生变化，停止当前场次'
+                let_go()
+                decision.interrupt()
+                if handoff and now - last_pair > HUD_SECONDS:
+                    return rules.gave_up
+                task.sleep(.02)
+                continue
+            mode_switches = 0
             if handoff and state['page'] == 'combat':
                 # 单帧持续可见也可能始终无法派发。仅同布局的相邻新帧续期。
                 previous = decision.previous
@@ -1365,6 +1397,7 @@ def run_combat(task, native, lease, journal, *, player=None, allow_manual_skills
                 if sender is not None:
                     queued_layout = state['layout'], state['timed']
                     action = None
+            attacking = action == 'attack'
             custom = isinstance(action, Attack)
             button = action.key if custom and action.hold else 'left' if action == 'attack' else None
             if not button or button != attack_hold.button:
@@ -1375,15 +1408,17 @@ def run_combat(task, native, lease, journal, *, player=None, allow_manual_skills
                     task.info_set('状态', state.get('label', '限时战斗'))
                 elif untimed and state.get('timed') != first_mode:
                     first_mode = state.get('timed')  # 倒计时偶尔漏认或晚出现，仍是同一场
-                elif first_mode != state.get('timed'):
-                    return '战斗目标类型发生变化，停止当前场次'
                 entered = True
                 cleared = 0
+                if not untimed and check_simple and fight_icon.simple_mode(frame):
+                    battle_mode.simple_seen(task, native, seen=True)
+                    check_simple = False
                 if untimed and mode_note != 'on':
                     # 边打边看，不等待：看到就记下；战斗中改不了这项设置，没看到也只提醒。
                     fight_began = fight_began or now
                     previous_mode = mode_note
                     if fight_icon.simple_mode(frame):
+                        battle_mode.simple_seen(task, native, seen=True)
                         mode_note = 'on'
                         task.info_set('操作模式', '简化模式已开启')
                     elif mode_note is None and now-fight_began > MODE_WAIT:
@@ -1448,6 +1483,8 @@ def run_combat(task, native, lease, journal, *, player=None, allow_manual_skills
                         started = attack_hold.start(native, guard)
                     else:
                         send_action(native, action, guard, on_attempt=attempted)
+                        if sender is not None and action in OPTIONAL:
+                            sender.defended()
                 except CursorCovered as error:
                     decision.not_sent(action)
                     wait_cover(error)

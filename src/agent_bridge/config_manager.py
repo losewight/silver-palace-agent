@@ -661,6 +661,8 @@ _TASK_PENDING_SCOPES: dict[str, tuple[str, ...]] = {
     'BountyTask': (),
     'StreetHuntTask': ('street',),
     'GatherTask': ('daily',),
+    'HerdTask': ('daily',),
+    'WorkshopRouteTask': ('daily',),
     'AutoEstateTask': ('estate',),
     'EstateTask': ('estate',),
 }

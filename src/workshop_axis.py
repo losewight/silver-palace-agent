@@ -7,9 +7,7 @@
 data 只有 text 一项，文字格式同 src/daily_flow/axis.py，必须是完整、能开打的轴。
 另存时按预览里的内容重新写一份，原文里的注释等预览看不到的内容不会存下来。
 """
-from contextlib import ExitStack
 from dataclasses import replace
-from hashlib import sha256
 import json
 import re
 from tempfile import TemporaryDirectory
@@ -19,6 +17,7 @@ from src import axis_local, workshop_installed as installed
 from src.daily_flow import axis as data
 
 KIND, SCHEMA, EXTENDED = 'axis', 1, 2
+SCHEMAS = SCHEMA, EXTENDED
 MAX_TEXT = 8000    # 字符数。一条轴通常几百字
 MAX_LINES = 120
 MAX_STEPS = 200
@@ -56,11 +55,15 @@ def line(axis, index):
     return data.how(step, axis.team, holding=axis.holding(index)) + marks + ('  备注：' + step.note if step.note else '')
 
 
+def empty_section(start):
+    return '没有循环，只打启动' if start else '没有开场动作，直接进入循环'
+
+
 def describe(axis):
     team = '  '.join(f'{i}号 {name}' for i, name in enumerate(axis.team, 1))
     lines = [f'战斗轴「{axis.name}」', f'队伍：{team}']
     for title, steps, start in (('启动（只打一遍）', axis.opening, 0), ('循环', axis.loop, len(axis.opening))):
-        lines += ['', f'{title} · {len(steps)} 步' if steps else '没有开场动作，直接进入循环']
+        lines += ['', f'{title} · {len(steps)} 步' if steps else empty_section(start)]
         lines += [f'{i+1}. {line(axis, start+i)}' for i in range(len(steps))]
     return '\n'.join(lines)
 
@@ -70,7 +73,8 @@ def preview(payload):
 
 
 def public_notice(axis):
-    notice = '投稿后，名称、队伍、每一步动作和备注都会公开。\n目前网页只收插件，可以先保存战斗轴文件。'
+    notice = ('审核通过后，名称、队伍、每一步动作和备注都会公开。\n'
+              '保存 JSON 后，请在工坊网页用 GitHub 登录，选择导出的文件并提交审核。')
     if any(re.search(r'账号|帐号|微信|电话|邮箱|QQ|UID|@|\d{5,}|[\\/]', s.note, re.I)
            for s in axis.steps):
         notice += '\n备注里可能有账号、号码或文件路径，请先检查，删掉私人信息。'
@@ -108,25 +112,41 @@ def export(axis):
     payload = {'text': data.dump(axis)}
     if read(payload) != axis:
         raise ValueError('导出的内容和原轴不一致，请检查名称和动作。')
-    extended = any(step.taps or step.note or step.kind in ('finish', 'ambush', 'hold', 'release')
+    extended = any(step.counts or step.taps or step.note or step.kind in ('finish', 'ambush', 'hold', 'release')
                    or step.seconds != round(step.seconds, 1) for step in axis.steps)
-    doc = {'kind': KIND, 'schema': EXTENDED if extended else SCHEMA, 'data': payload}
+    doc = {'kind': KIND, 'schema': EXTENDED if extended or not axis.loop else SCHEMA, 'data': payload}
     return json.dumps(doc, ensure_ascii=False, separators=(',', ':')).encode('utf8')
 
 
+def locate_many(store, local_ids):
+    """只检查本批安装记录，未关联的本地轴不参与重复判断。"""
+    names = dict.fromkeys(local_ids, '')
+    if names:
+        for name in store.names():
+            local_id = axis_local.identity(store.folder / (name+'.axis'))
+            if local_id in names:
+                if names[local_id]:
+                    raise installed.RecordError('找到多份相同编号的轴，请先在打轴里核对。')
+                names[local_id] = name
+    return names
+
+
 def locate(store, local_id):
-    names = [name for name in store.names() if axis_local.identity(store.folder / (name+'.axis')) == local_id]
-    if len(names) > 1:
-        raise installed.RecordError('找到多份相同编号的轴，请先在打轴里核对。')
-    return names[0] if names else ''
+    return locate_many(store, (local_id,))[local_id]
 
 
 def install(payload, origin, item, store=None):
     """只接收客户端刚核验的版本。先在同一磁盘试存，确认能读回再放进打轴。"""
-    if item.kind != KIND or item.schema not in (SCHEMA, EXTENDED) or not item.compatible or item.status != 'published':
+    if item.kind != KIND or item.schema not in SCHEMAS or not item.compatible or item.status != 'published':
         raise ValueError('该版本不可下载')
     axis = read(payload)
     store = store or data.Store()
+    with axis_local.lock:
+        axis_local.recover(store)
+        return _install(axis, origin, item, store)
+
+
+def _install(axis, origin, item, store):
     path = store.folder.parent / 'workshop' / 'installed.json'
     records = installed.load(path)
     previous = [r for r in records if (r.origin, r.code) == (origin, item.code)]
@@ -144,30 +164,31 @@ def install(payload, origin, item, store=None):
     name = store.free(axis.name[:MAX_NAME-len(suffix)] + suffix)
     local_id = uuid4().hex
     store.folder.mkdir(parents=True, exist_ok=True)
-    with TemporaryDirectory(dir=store.folder, ignore_cleanup_errors=True) as folder, ExitStack() as undo:
-        stage = type(store)(folder)
-        name = save({'text': data.dump(replace(axis, name=name))}, stage)
-        if stage.load(name) != replace(axis, name=name):
-            raise ValueError('保存的动作和预览不一致')
-        source = stage.folder / (name+'.axis')
-        axis_local.mark(source, local_id)
-        digest = sha256(source.read_bytes()).hexdigest()
-        records.append(installed.Record.create(origin, item, local_id, digest))
-
-        # 先固定原来按排序默认选中的轴。首次安装时空记录表示还没选用。
-        choice = store.folder / store.USING
-        before = axis_local.selected(store)
-        if not choice.exists() or choice.read_text('utf-8').strip() != before:
-            axis_local.choose(store, before, stage, undo)
-
-        target = store.folder / source.name
-        axis_local.publish(source, target)
-
-        @undo.callback
-        def remove_copy():
-            if target.exists() and axis_local.identity(target) == local_id:
-                target.unlink()
-
-        installed.save(path, records)
-        undo.pop_all()
+    content = prepared(store, axis, name, local_id)
+    name = store._file(name).stem
+    records.append(installed.Record.create(origin, item, local_id, content))
+    changes = choice_change(store, axis_local.selected(store))
+    changes.append((name+'.axis', None, content))
+    axis_local.commit(store, records, changes)
     return name, local_id
+
+
+def prepared(store, axis, name, local_id):
+    with TemporaryDirectory(dir=store.folder, ignore_cleanup_errors=True) as folder:
+        stage = type(store)(folder)
+        saved = save({'text': data.dump(replace(axis, name=name))}, stage)
+        if stage.load(saved) != replace(axis, name=saved):
+            raise ValueError('保存的动作和预览不一致')
+        source = stage.folder / (saved+'.axis')
+        axis_local.mark(source, local_id)
+        return source.read_bytes()
+
+
+def choice_change(store, name):
+    old = axis_local.contents(store.folder / store.USING)
+    if old is not None and old.decode('utf-8').strip() == name:
+        return []
+    with TemporaryDirectory(dir=store.folder, ignore_cleanup_errors=True) as folder:
+        stage = type(store)(folder)
+        stage.use(name)
+        return [(store.USING, old, (stage.folder / store.USING).read_bytes())]

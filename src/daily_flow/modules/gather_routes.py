@@ -1,9 +1,10 @@
 """只保存自己走过的采集路线。面向巡逻点，以传送落点为原点，单位米。"""
 from datetime import datetime
 import json
-from math import dist, isfinite
+from math import dist, floor, isfinite
 import re
 
+from src.atomic_io import atomic_write_bytes
 from src.daily_flow.modules.street_ui import SPOTS
 
 FILE = 'gather-routes.json'
@@ -19,14 +20,53 @@ def now():
 
 def clean(points):
     """走回一米内就剪掉中间那一圈。拾取和空格前后的路分开剪，保留两端。"""
+    # 按 1 米网格建索引：保留下来的点两两相距超过 1 米，同一格及周围 3×3 格里
+    # 至多十几个候选。仍取满足距离<=1 的最小下标，与逐点回扫的剪法完全一致。
     kept, start = [], 0
+    cells = None
+
+    def key_of(pos):
+        return floor(pos[0]), floor(pos[1])
+
     for point in points:
-        for i in range(start, len(kept)-1):
-            if dist(kept[i]['位置'], point['位置']) <= 1:
-                del kept[i+1:]
-                break
+        pos = point['位置']
+        best = None
+        last = len(kept) - 1  # 只查 [start, len(kept)-2]，末点不参与剪枝
+        if last - start <= 64:  # 短段直接回扫，比查网格常数更小；网格到长段才建
+            for i in range(start, last):
+                if dist(kept[i]['位置'], pos) <= 1:
+                    best = i
+                    break
+        else:
+            if cells is None:
+                cells = {}
+                for i in range(start, len(kept)):  # 含末点，截断时要能从索引里删掉它
+                    cells.setdefault(key_of(kept[i]['位置']), []).append(i)
+            x, y = key_of(pos)
+            # 浮点舍入会让 dist<=1 的点落在相距 2 的格子里（如 -1e-17 与 1.0），
+            # 邻域取 5×5 覆盖到 ±2 格，既不移动网格边界也不放宽 1 米判定。
+            for dx in (-2, -1, 0, 1, 2):
+                for dy in (-2, -1, 0, 1, 2):
+                    for i in cells.get((x + dx, y + dy), ()):
+                        if start <= i < last and (best is None or i < best) and dist(kept[i]['位置'], pos) <= 1:
+                            best = i
+        if best is not None:
+            if cells is not None:
+                for i in range(best + 1, len(kept)):
+                    cell = key_of(kept[i]['位置'])
+                    bucket = cells[cell]
+                    if bucket[-1] == i:
+                        bucket.pop()
+                    else:
+                        bucket.remove(i)
+                    if not bucket:
+                        del cells[cell]
+            del kept[best + 1:]
         if point.get('拾取') or '空格' in point:
             start = len(kept)
+            cells = None  # 新的一段从空索引开始重建，旧段下标不再参与扫描
+        if cells is not None:
+            cells.setdefault(key_of(pos), []).append(len(kept))
         kept.append(point)
     return kept
 
@@ -101,14 +141,46 @@ class Routes:
 
     def save(self):
         data = dict(版本=1, 位置说明='从落点面向巡逻点，依次为向右、向前的米数', 路线=self.saved, 上次走完=self.last)
-        tmp = self.path.with_suffix('.tmp')
         try:
-            self.path.parent.mkdir(parents=True, exist_ok=True)
             if (self.path.read_bytes() if self.path.exists() else None) != self.raw:
                 raise RuntimeError('采集路线文件已变动，已保留原文件')
             raw = json.dumps(data, ensure_ascii=False, indent=2).encode('utf-8')
-            tmp.write_bytes(raw)
-            tmp.replace(self.path)
+            atomic_write_bytes(self.path, raw)
             self.raw = raw
         except OSError as error:
             raise RuntimeError('无法保存采集路线，已保留原文件') from error
+
+
+def import_patrol(source, destination):
+    """合并玩家选中的巡逻路线包，不导入他人的运行记录，不覆盖同名路线。"""
+    if not source.is_file() or source.stat().st_size > 32*1024*1024:
+        raise ValueError('请选用不超过 32 MB 的巡逻点路线文件')
+    incoming = Routes(source)
+    current = Routes(destination)
+    added = []
+    for name, road in incoming.saved.items():
+        if road in current.saved.values():
+            continue
+        label = name
+        n = 2
+        while label in current.all or label in current.last:
+            label = f'{name}（{n}）'
+            n += 1
+        current.saved[label] = road
+        added.append(label)
+    if added:
+        current.save()
+    return added
+
+
+def export_patrol(source, names, destination):
+    if not names:
+        raise ValueError('请先勾选要导出的巡逻点路线')
+    if destination.exists():
+        raise ValueError('请使用新文件名，避免覆盖已有文件')
+    original = Routes(source)
+    if any(name not in original.saved for name in names):
+        raise ValueError('请只勾选已保存的巡逻点路线')
+    package = Routes(destination)
+    package.saved = {name:original.saved[name] for name in names}
+    package.save()

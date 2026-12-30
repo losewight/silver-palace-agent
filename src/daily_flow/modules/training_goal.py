@@ -10,7 +10,7 @@ import numpy as np
 from src.daily_flow.reconnect import monotonic
 from src.daily_flow.frame_gate import FrameGate, read_frame
 from src.daily_flow.modules import training_return
-from src.daily_flow.modules.training_catalog import category
+from src.daily_flow.modules.training_catalog import category, has_heading, match_label, norm_text, price_30
 from src.daily_flow.modules.training_options import GOAL, ONLY
 from src.daily_flow.modules.training_run import TargetUnavailable, TrainingSkip, open_session, unique_hit
 from src.daily_flow.modules.training_targets import EXERCISE, TARGETS
@@ -25,7 +25,8 @@ PRICES = (1370, 385, 1420, 866)  # 从花形图标右边读，避免把图标当
 ONLY_LABEL = (1240, 298, 1572, 336)
 ONLY_POINT = (1619, 316)
 KNOB_OFF, KNOB_ON = 1600, 1638   # 圆点关在左、开在右
-SCROLL_CAP = 8   # 每次两格，约一行多
+SCROLL_CAP = 8   # 最多往下翻几次
+STEP, MAX_TICKS = 250, 16   # 一次往下挪多少像素（列表露出四百，一行一百四，前后总有一整行是重的），最多滚几格
 
 
 class NoGoal(TrainingSkip):
@@ -75,7 +76,21 @@ class Goal:
 
 
 def _joined(task, frame, box):
-    return ''.join(w.text.strip().replace(' ', '') for w in _read(task, frame, box))
+    return ''.join(norm_text(w.text) for w in sorted(_read(task, frame, box) or (), key=lambda w: w.x))
+
+
+def _read_boxes(task, frame):
+    if not callable(getattr(task, 'ocr', None)):
+        return None
+    return lambda box: [(norm_text(w.text), round(w.x*1920), round(w.y*1080))
+                        for w in _read(task, frame, box) or ()]
+
+
+def _match_target(text):
+    if text in TARGETS:
+        return text
+    matched = [name for name in TARGETS if match_label(text, name)]
+    return matched[0] if len(matched) == 1 else None
 
 
 def read_only(frame):
@@ -91,17 +106,23 @@ def read_only(frame):
 
 
 def read_goal(frame, task, hit):
-    if not hit('training_heading', 560, 182, 784, 290, .90) or hit('training_notice', 878, 360, 1046, 476, .86):
+    shape = getattr(frame, 'shape', ())
+    if len(shape) != 3 or shape[:2] != (1080, 1920) or shape[2] < 3:
         return Goal()
-    if _joined(task, frame, (545, 298, 770, 336)) != TITLE:
-        if _joined(task, frame, (296, 308, 406, 344)) == TAB:
+    if not has_heading(frame, hit, _read_boxes(task, frame)) or hit('training_notice', 878, 360, 1046, 476, .86):
+        return Goal()
+    if not match_label(_joined(task, frame, (545, 298, 770, 336)), TITLE):
+        if match_label(_joined(task, frame, (296, 308, 406, 344)), TAB):
             return Goal('other', (352, 326))
         return Goal()
-    words = [(w.text.strip().replace(' ', ''), round(w.x*1920), round(w.y*1080)) for w in _read(task, frame, LIST)]
-    prices = [round(w.y*1080) for w in _read(task, frame, PRICES) if w.text.strip() == '30']
-    rows = tuple(sorted(((text, y) for text, x, y in words
-                         if text in TARGETS and x < 800 and sum(abs(y-p) < 20 for p in prices) == 1),
-                        key=lambda row: row[1]))
+    words = [(norm_text(w.text), round(w.x*1920), round(w.y*1080)) for w in _read(task, frame, LIST) or ()]
+    price_words = [(norm_text(w.text), round(w.x*1920), round(w.y*1080)) for w in _read(task, frame, PRICES) or ()]
+    rows = []
+    for text, x, y in words:
+        name = _match_target(text) if x < 800 else None
+        if name and price_30((t, px, py) for t, px, py in price_words if t and abs(y - py) < 20):
+            rows.append((name, y))
+    rows = tuple(sorted(rows, key=lambda row: row[1]))
     texts = tuple((text, y) for text, x, y in words if len(re.findall('[\u4e00-\u9fff]', text)) > 2)  # 花纹会被读成字母
     only = read_only(frame) if '当前危情等级' in _joined(task, frame, ONLY_LABEL) else None
     return Goal('goal', None, rows, texts, only)
@@ -113,6 +134,18 @@ def _same(a, b):
     return key(a) == key(b) and all(abs(p[1]-q[1]) <= 6 for p, q in zip(a.texts, b.texts))
 
 
+def ticks(sent, before, after):
+    """滚轮一格挪多少随分辨率变，4K 下只有二十像素。照上次滚的格数和几行字实际挪的距离，算下次滚几格。"""
+    def rows(texts):
+        names = [text for text, _ in texts]
+        return {text: y for text, y in texts if names.count(text) == 1}
+    before, after = rows(before), rows(after)
+    moves = sorted(before[text]-after[text] for text in before.keys() & after.keys())
+    if not moves or (move := moves[len(moves)//2]) <= 0:
+        return sent
+    return max(1, min(MAX_TICKS, round(STEP*sent/move)))
+
+
 def _check(task):
     if task.config.get(GOAL) is not True:
         raise RuntimeError('「按培养目标选副本」已关闭，本轮停止')
@@ -120,7 +153,7 @@ def _check(task):
 
 def leave(task, native, lease, journal, target):
     """所选副本不能直达时退回大世界或主菜单，不追踪、不跑图。"""
-    gateway = SimpleNamespace(journal=journal, expired=lambda: False)  # 返回自带 8 秒上限
+    gateway = SimpleNamespace(journal=journal, expired=lambda: False)  # 返回每步自带 8 秒上限
     page = training_return.back(task, native, lease, gateway, target, keep_menu=True, settings=lambda: _check(task))
     return page in ('world', 'menu')
 
@@ -159,14 +192,15 @@ def choose(task, native, lease, journal, prepare, skipped=()):
         return read_goal(frame, task, hit)
 
     def on_page():
-        _, hit = grab()
-        return bool(hit('training_heading', 560, 182, 784, 290, .90))
+        frame, hit = grab()
+        return (has_heading(frame, hit, _read_boxes(task, frame))
+                and not hit('training_notice', 878, 360, 1046, 476, .86))
 
     def stable(pages):
         until, last = monotonic()+8, None
         while monotonic() < until:
             now = view()
-            if now.page in pages and last is not None and _same(now, last):
+            if not gate.resumed and now.page in pages and last is not None and _same(now, last):
                 return now
             last = now
             task.sleep(.1)
@@ -190,7 +224,7 @@ def choose(task, native, lease, journal, prepare, skipped=()):
         current = stable({'goal'})
     if current.only is not want:
         raise TrainingSkip(f'没能把游戏里的「{ONLY}」{"打开" if want else "关闭"}')
-    seen = []
+    seen, step = [], 2      # 先滚两格，看挪了多少
     for index in range(SCROLL_CAP+1):
         names = [text for text, _ in current.rows if text not in skipped]
         if names:
@@ -198,13 +232,13 @@ def choose(task, native, lease, journal, prepare, skipped=()):
             task.info_set(RESULT, f'{category(name)} · {name}')
             return name
         seen += [text for text, _ in current.texts if text not in seen]
-        if index == SCROLL_CAP or native.goal_scroll(session.guard, 2, on_page) != 2:
+        if index == SCROLL_CAP or native.goal_scroll(session.guard, step, on_page) != step:
             break
         task.sleep(.6)
         after = stable({'goal'})
         if _same(after, current):
             break  # 已到底
-        current = after
+        current, step = after, ticks(step, current.texts, after.texts)
     raise NoGoal('培养目标列表里没有能自动打的副本' + (
         f'（{"、".join(skipped)} 还不能快速移动，需先在游戏里走到一次）' if skipped
         else f'（读到：{"、".join(seen)[:80]}）' if seen else ''))

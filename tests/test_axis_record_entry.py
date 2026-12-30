@@ -81,6 +81,15 @@ class Setup(Case):
 
 
 class EntryTests(Setup):
+    def test_wheel_keeps_the_named_detective(self):
+        wheel = SimpleNamespace(members=('detective-muninn',))
+        reader = SimpleNamespace(recognize_wheel=lambda *a, **k: wheel)
+        self.enterContext(patch.object(module.team_wheel, '_people', lambda: reader))
+        raw, _ = self.task.start_recording(('海基',), self.controller)
+        self.task.run()
+        self.task.stop_recording()
+        self.assertEqual(raw.team[0], '海基')
+
     def test_recorded_dark_skill_skips_without_extra_attacks_in_round_two(self):
         raw = self.start()
         start = self.now
@@ -200,6 +209,23 @@ class EntryTests(Setup):
         self.assertNotIn('e', [key for _, key, _ in raw.keys])
         watcher.stop.assert_called_once()
 
+    def test_old_watcher_cannot_press_or_release_in_next_recording(self):
+        with patch.object(module.axis_keys, 'Watch', side_effect=[MagicMock(), MagicMock()]) as watch:
+            self.start()
+            old_press, old_release = watch.call_args.args
+            old_press('lmb', self.now)
+            self.task.stop_recording()
+            self.now += 1.
+            raw = self.start()
+            press, release = watch.call_args.args
+        press('lmb', self.now)
+        old_release('lmb', self.now+.05)
+        old_press('e', self.now+.1)
+        release('lmb', self.now+.5)
+        self.task.stop_recording(self.now+.6)
+        self.assertEqual(raw.keys, [(self.now, 'lmb', True), (self.now+.5, 'lmb', False)])
+        self.assertEqual(steps(raw.order()), [('switch', 1), ('charge', .5)])
+
     def test_switch_in_a_cutscene_is_confirmed_on_return(self):
         raw = self.start()
         self.state['page'] = 'unknown'
@@ -272,6 +298,11 @@ class PageTests(Setup):
         self.page.show()
         self.addCleanup(self.page.deleteLater)
         self.addCleanup(self.page.hide)
+
+    def test_editing_the_team_keeps_huginn_for_the_overlay(self):
+        self.page.people[0].setCurrentText('海基')
+        self.page.set_team()
+        self.assertEqual(self.page.axis.team[0], '海基')
 
     def test_hidden_timer_preserves_draft_and_selection_after_three_conflicts(self):
         page = self.page
@@ -438,6 +469,11 @@ class PageTests(Setup):
         page.taps.setValue(0)
         self.assertEqual(self.store.load(page.axis.name).loop[1].taps, 0)
         self.assertEqual(page.taps.spin_box.text(), '自动')
+        self.assertTrue(page.counts.isVisible())
+        page.counts.setValue(3)
+        self.assertEqual(self.store.load(page.axis.name).loop[1].counts, 3)
+        page.add(axis.make('skill'))
+        self.assertTrue(page.counts.isHidden())
 
     def test_strip_shows_both_the_count_and_duration(self):
         from PySide6.QtCore import QRectF

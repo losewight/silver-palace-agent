@@ -18,7 +18,8 @@ from src.look.motion import LIGHT, PAGE, POP, Spring, clock, cut
 from src.look.patching import restore
 from src.look.shell import SMOOTH
 from src.workshop_cloud import Work
-from src.workshop_page import AXES, SORT, STATUS, TITLE, VIEWS, VOTES, WARNING, format_description
+from src.workshop_page import AXES, ROUTE, SORT, STATUS, TITLE, VIEWS, VOTES, WARNING, format_description
+from src.workshop_route_dialog import INSTALL_HINT, INSTALL_ROUTE
 
 EDGE, GAP = 30, 16
 RADIUS = glass.KIND['card'][0]
@@ -537,8 +538,28 @@ class Message(QWidget):
             glass.plate(p, box, 'panel', self.devicePixelRatioF())
 
 
+class LocalCard(QWidget):
+    def __init__(self, row):
+        super().__init__()
+        self.row = row
+
+    def paintEvent(self, event):
+        with QPainter(self) as p:
+            p.setRenderHints(SMOOTH)
+            p.setClipPath(glass.shape(QRectF(self.rect()), RADIUS))
+            glass.plate(p, QRectF(self.rect()), 'card', self.devicePixelRatioF())
+            box = QRectF(16, 16, 128, self.height()-32)
+            p.setClipPath(glass.shape(box, 18))
+            hills(p, box, self.row.work, '战斗轴', self.row.kind)
+
+
 class Gallery:
     size = 12
+    local_card = LocalCard
+
+    @staticmethod
+    def local_button(label, primary):
+        return Pill('go' if primary else 'glass', label)
 
     def __init__(self, page, manage, website):
         self.page, self.sheet, self.installing, self.tag = page, None, None, ''
@@ -571,7 +592,7 @@ class Gallery:
         head.addWidget(self.more)
         page.share = button('go', '分享作品', lambda: website('?share=1'), 'plus')
         head.addWidget(page.share)
-        tools = row(12)
+        self.tools = tools = row(12)
         page.view = Views([text for text, _ in VIEWS], height=42)
         page.view.set_current(0, False)
         page.view.picked.connect(page.fetch)
@@ -580,7 +601,7 @@ class Gallery:
         page.search.textChanged.connect(page.filter)
         page.search.returnPressed.connect(page.find)
         tools.addWidget(page.search, 1)
-        filters = row()
+        self.filters = filters = row()
         self.clear = Chip('', lambda: self.filter_tag(''))
         self.clear.hide()
         filters.addWidget(self.clear)
@@ -615,6 +636,7 @@ class Gallery:
         page.content = Grid()
         page.scroll = scroll(page.content)
         outer.addWidget(page.scroll, 1)
+        page.library_area(outer)
         self.footer = QWidget()
         footer = QHBoxLayout(self.footer)
         footer.setContentsMargins(EDGE, 10, EDGE, 0)
@@ -625,6 +647,7 @@ class Gallery:
         footer.addWidget(page.count, 1)
         page.prev = button('soft', '上一页', lambda: page.filter(offset=page.offset-self.size), 'back')
         page.next = button('soft', '下一页', lambda: page.filter(offset=page.offset+self.size), 'next')
+        footer.addWidget(button('soft','路线库',page.route_library))
         footer.addWidget(page.prev)
         footer.addWidget(page.next)
         outer.addWidget(self.footer)
@@ -632,6 +655,14 @@ class Gallery:
         self.timer = QTimer(self.body, interval=1000)
         self.timer.timeout.connect(self.tick)
         restore(page, self.undo)
+
+    def library_mode(self, visible):
+        self.loaded()
+        self.message.hide()
+        self.footer.setVisible(not visible)
+        self.clear.setVisible(not visible and bool(self.tag))
+        self.tools.setAlignment(self.page.view, Qt.AlignLeft if visible else Qt.Alignment())
+        (self.tools if visible else self.filters).addWidget(self.page.refresh, 0, Qt.AlignRight)
 
     def add_card(self):
         cards = self.page.content.cards
@@ -668,6 +699,7 @@ class Gallery:
         page.gallery = None
         page.original()
         page.reset_tab()
+        page.count_updates(page.entries)
         page.categories()
         page.info.setText(WARNING)
         page.rebuild()
@@ -750,7 +782,7 @@ class Gallery:
 
     def offline(self):
         self.loaded()
-        self.page.info.setText('暂时连不上工坊，仍可查看已有作品。')
+        self.page.info.setText('连不上工坊，下面只是助手里已有的作品。有的网络打不开工坊，换个网络或开代理后再点「重试」。')
         self.retry.show()
         self.page.content.count = len(self.page.rows)
         self.page.content.place()
@@ -782,7 +814,9 @@ class Gallery:
             self.tick()
         else:
             self.timer.stop()
-            if self.page.view.current:
+            if self.page.tab == 'installed':
+                self.page.library_mode(True)
+            elif self.page.view.current:
                 self.request_login()
             else:
                 if self.page.rows:
@@ -1078,6 +1112,12 @@ class Details(QWidget):
         line.addStretch()
         if not cloud or item.is_plugin:
             line.addWidget(Label(WARNING, 'secondary'))
+        self.save_only = None
+        if cloud and (item.kind, item.schema) == ROUTE:
+            self.save_only = button('soft', '仅保存', lambda: page.save_data(self.item, self.route_saver))
+            self.save_only.setToolTip('只保存到路线库，不改变已选路线')
+            self.save_only.hide()
+            line.addWidget(self.save_only)
         self.action = Primary('go')
         self.action.clicked.connect(self.activate)
         line.addWidget(self.action)
@@ -1208,6 +1248,8 @@ class Details(QWidget):
             mark = 'next' if self.run else 'bang'
         self.action.set(label, mark)
         self.action.setEnabled(bool(self.run) and not value)
+        if self.save_only:
+            self.save_only.setEnabled(not value and not self.save_only.isHidden())
 
     def activate(self):
         self.running = True
@@ -1226,7 +1268,12 @@ class Details(QWidget):
             self.preview_content = words(value, 'body')
             self.preview_box.addWidget(self.preview_content)
             self.reveal(self.preview_content)
-        if saver:
+        if saver and self.save_only:
+            self.route_saver = saver
+            self.save_only.show()
+            self.action.setToolTip(INSTALL_HINT)
+            self.label, self.run = INSTALL_ROUTE, lambda: self.gallery.page.save_data(self.item, saver, use_route=True)
+        elif saver:
             self.action.setToolTip('只添加副本，稍后可在打轴里选用')
             self.label, self.run = saver[0], lambda: self.gallery.page.save_data(self.item, saver)
         else:
@@ -1234,7 +1281,10 @@ class Details(QWidget):
         self.busy(False)
 
     def saved(self, go, visit):
-        self.install_notice.hide()
+        if (self.item.kind, self.item.schema) in AXES:
+            self.install_notice.hide()
+        if self.save_only:
+            self.save_only.hide()
         self.action.setToolTip('查看刚安装的副本')
         self.label, self.run = go, visit
         self.busy(False)

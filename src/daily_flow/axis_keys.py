@@ -10,7 +10,7 @@ except ImportError:
     win32api = None
     win32con = None
 
-from src.daily_flow.axis import KINDS
+from src.daily_flow.axis import DEFENCE, KINDS
 from src.daily_flow.player_input import PlayerInput
 
 KEYS = {key: ord(key) for key in '1234'}
@@ -84,9 +84,12 @@ class Hands(PlayerInput):
 
     按过的键连同时刻留着，让开时补记。自动战斗和自动剧情用的 PlayerInput 照旧。"""
     NAMES = {('mouse', 1) if name == 'lmb' else ('key', code): name for name, code in KEYS.items()}
+    NAMES.update({('mouse', 4): 'rmb', ('key', 0xa0): 'shift', ('key', 0xa1): 'shift'})
 
-    def __init__(self):
+    def __init__(self, track=None, reaction=None):
         super().__init__()
+        self.track, self.reaction = track, reaction
+        self.defending = set()
         self.keys = deque(maxlen=20)  # 玩家的：(键, 是不是按下, 时刻)
         self.sent = {}                # 助手自己按出去的：键 -> 最近一次的时刻
         self.took = False
@@ -100,9 +103,18 @@ class Hands(PlayerInput):
 
     def _press(self, key, down, now):
         name = self.NAMES.get(key)
+        step = self.track and self.track.step  # 只读一次：发送线程可能正好走完启动的最后一格，再读就没有下一格了
+        # 已接管时，前一个键可能刚好走到闪避格，交给提醒按顺序补记。
+        planned = name == 'shift' and (self.took or step and step.kind == 'dodge')
+        if name in DEFENCE and (key in self.defending or not planned):
+            held = bool(self.defending)
+            (self.defending.add if down else self.defending.discard)(key)
+            if held != bool(self.defending) and (react := self.reaction):
+                react(bool(self.defending))
+            return
         if name and down != (key in self.held):  # 按住时系统会反复报告按下，只算一次
             self.keys.append((name, down, now))
-            self.took |= down and name not in ('shift', 'lmb')
+            self.took |= down and name != 'lmb'
         super()._press(key, down, now)
 
     def acting(self, now=None):

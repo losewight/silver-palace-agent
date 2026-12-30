@@ -10,5 +10,6 @@
 - [运行快照与变更日志](maintenance_log.md)：按需阅读——活跃验证快照与最近 15 条维护日志。
 - [决策与实验](decisions.md)：已定的取舍、失败的做法及证据。
 - [任务记录](../tasks/README.md)：上游历史任务卡（默认 `.rgignore` 排除检索）。
+- [工坊采集路线](../tasks/community-route-recording/HANDOFF.md)：传送、录制、回放的实测边界与失败恢复。
 
 新增主题只在能省去重复调查时添加，一个主题一行；过时的条目直接删除。

@@ -2,9 +2,11 @@
 import json
 import re
 from time import perf_counter_ns
+from unicodedata import normalize
 from uuid import uuid4
 
 from src.daily_flow.frame_gate import _same_capture
+from src.template_scale import compare_scales
 from src.daily_flow.ocr import blank_hint, read_region_words
 from src.daily_flow.modules.vine_rules import (
     HAND_COUNTS, HAND_TEXTS, SHORT_HANDS, MASKED, RANKS, VALUES, choose, score, thrown_gone,
@@ -16,7 +18,7 @@ from src.daily_flow.modules.vine_recog import (
 )
 from src.daily_flow.modules.vine_prompt import BLANK, CLUE, GOAL, PROMPT_POINT, START, lettering_confirmed
 from src.daily_flow.modules.vine_roles import (
-    ROLES, assess_carousel, chapter_from_carousel, chapter_from_stage, carousel_progress, role_from_rules,
+    ROLES, assess_carousel, chapter_from_carousel, chapter_from_stage, carousel_progress, is_locked_hint, role_from_rules,
 )
 from src.daily_flow.modules.vine_shop_goods import shop_page
 from src.daily_flow.modules.vine_speed import TableSpeed
@@ -50,20 +52,51 @@ NEEDS = tuple('vine_' + k for k in (
     *('d'+str(i) for i in range(5)), *(p+str(i) for p in 'pa' for i in range(1, 5))))
 
 
+def _leading_digit(hit, prefix, region, found, threshold):
+    # unique_hit 只返回中心。仅同一位置的两个候选可复核，按 .02 向上探到次名落选，
+    # 再要求第一名至少多 .06。不同位置、分数接近或同时落选都算冲突。
+    if len(found) != 2:
+        return None
+    # 20×27 模板补偿缩放后宽高可各差两像素，加上中心取整，同一字的中心会略有偏移。
+    (x, y), (u, v) = found.values()
+    if max(abs(x-u), abs(y-v)) > 2:
+        return None
+    for level in range(round(threshold * 100) + 2, 95, 2):
+        ahead = [n for n in found if hit(prefix+str(n), *region, threshold=level/100, strict=True)]
+        if not ahead:
+            return None
+        if len(ahead) == 1:
+            n = ahead[0]
+            if hit(prefix+str(n), *region, threshold=(level+6)/100, strict=True):
+                return n
+            return None
+
+
+@compare_scales()
 def _one(hit, keys, prefix, region, threshold):
-    def read(**relax):
-        found = [v for v in keys if hit(prefix+str(v), *region, threshold=threshold, **relax)]
-        # 未选牌的最后一次出牌。旧模板有光标重叠，另用同格无遮挡的“1”复核。
-        # 新旧模板命中同一数字只计一次；与 2～4 同时命中仍拒绝该帧。
-        clear_threshold = .80 if (relax.get('relax') or getattr(hit, 'read_relax', False)) else .94
-        if prefix == 'p' and 1 not in found and hit('p1_clear', 1235, 673, 1265, 710, threshold=clear_threshold):
-            found.append(1)
-        return found[0] if len(found) == 1 else None
-    value = read()
-    # 已提交后的等待复核档位只在原阈值读不出唯一数字时再试，不能把原阈值下唯一的读数变成冲突。
-    if value is None and getattr(hit, 'counter_relax', False):
-        value = read(relax=True)
-    return value
+    # 每次只读当前帧，从原门槛逐档查到本次允许的下限。已有命中（包括冲突）就不再放宽。
+    passes = min(3, hit.read_pass) if getattr(hit, 'read_relax', False) else 0
+    for i in range(passes + 1):
+        limit = max(.72, threshold - .02*i)
+        found = {}
+        for n in keys:
+            point = hit(prefix+str(n), *region, threshold=limit, strict=True)
+            if point:
+                found[n] = point
+        # 无光标的 1 使用独立小框，不能拿它与整块模板比较分数。
+        clear_threshold = .80 if i or (passes and found) else .94
+        if prefix == 'p' and 1 not in found and hit(
+                'p1_clear', 1235, 673, 1265, 710, threshold=clear_threshold):
+            return None if found else 1
+        if len(found) == 1:
+            return next(iter(found))
+        if found:
+            return _leading_digit(hit, prefix, region, found, limit)
+    if getattr(hit, 'counter_relax', False):
+        found = {n for n in keys if hit(prefix+str(n), *region, threshold=threshold, relax=True)}
+        if prefix == 'p' and hit('p1_clear', 1235, 673, 1265, 710, threshold=.80):
+            found.add(1)
+        return next(iter(found)) if len(found) == 1 else None
 
 
 def _any_counter_hit(match, keys, prefix, region, threshold):
@@ -90,13 +123,27 @@ def _plays_left(match, active):
     return _one(match, range(1, 5), 'a' if active else 'p', (1228, 657, 1275, 726), .78)
 
 
+def _ocr_text(words):
+    return ''.join(
+        ''.join(normalize('NFKC', v.name).split())
+        for v in (words or ())
+        if isinstance(getattr(v, 'name', None), str)
+    )
+
+
 def _text(frame, task, box):
-    if task is None or not hasattr(task, 'ocr'):
+    ocr = getattr(task, 'ocr', None)
+    if not callable(ocr) or not hasattr(frame, '__array_interface__'):
+        return ''
+    shape = getattr(frame, 'shape', None)
+    if shape is None or len(shape) != 3 or shape[2] < 3:
+        return ''
+    x, y, r, b = box
+    if not (0 <= x < r <= shape[1] and 0 <= y < b <= shape[0]):
         return ''
     import cv2
-    x, y, r, b = box
     crop = cv2.resize(frame[y:b, x:r, :3], None, fx=2, fy=2)
-    return ''.join(v.name for v in task.ocr(frame=crop, threshold=.82, log=False, screenshot=False)).replace(' ', '')
+    return _ocr_text(ocr(frame=crop, threshold=.82, log=False, screenshot=False))
 
 
 def _pile(text):
@@ -121,16 +168,20 @@ def _bright_prompt(frame, task):
 
 def _button_count(frame, task, box, label, keys):
     """半透明弃牌/出牌按钮叠在 3D 荷官动态背景前时，模板会因背景变动掉分；仅在模板未命中时用完整文案 OCR 兜底。"""
-    if task is None or not hasattr(task, 'ocr') or not hasattr(frame, '__array_interface__'):
+    ocr = getattr(task, 'ocr', None)
+    if not callable(ocr) or not hasattr(frame, '__array_interface__'):
         return None
-    if getattr(frame, 'shape', None) is None or frame.shape[:2] != (1080, 1920):
+    shape = getattr(frame, 'shape', None)
+    if shape is None or len(shape) != 3 or shape[:2] != (1080, 1920) or shape[2] < 3:
+        return None
+    x, y, r, b = box
+    if not (0 <= x < r <= shape[1] and 0 <= y < b <= shape[0]):
         return None
     m = re.fullmatch(rf'{label}[(（]([0-9])[)）]', _text(frame, task, box))
     if not m:
         import cv2
-        x, y, r, b = box
         crop = cv2.resize(frame[y:b, x:r, :3], None, fx=3, fy=3, interpolation=cv2.INTER_CUBIC)
-        text = ''.join(v.name for v in task.ocr(frame=crop, threshold=.82, log=False, screenshot=False)).replace(' ', '')
+        text = _ocr_text(ocr(frame=crop, threshold=.82, log=False, screenshot=False))
         m = re.fullmatch(rf'{label}[(（]([0-9])[)）]', text)
     return int(m[1]) if m and int(m[1]) in keys else None
 
@@ -155,20 +206,31 @@ def _checked_buttons(frame, task, match, active):
         return discards, plays
 
 
+OBSERVE_BANNER_BOX = (1462, 96, 1758, 146)
+OBSERVE_CONTINUE_BOX = (1515, 166, 1710, 196)
+OBSERVE_TUTORIAL_TEXT = '点击此处可以观察竞秘者'
+OBSERVE_CONTINUE_TEXT = '点击任意处继续'
+OBSERVE_TUTORIAL_POINT = (960, 540)
+OBSERVE_TUTORIAL_LABEL = '观察竞秘者引导'
+
+
+def _gold_mask(frame, x, y, r, b):
+    patch = frame[y:b, x:r, :3].astype('int16')
+    blue, green, red = (patch[:, :, i] for i in range(3))
+    return (red > 165) & (green > 125) & (red-blue > 22)
+
+
 def tutorial_title(frame, task):
     """只识别红藤教学页的外框、标题和单个确认键，忽略框内演示内容。"""
-    if task is None or not hasattr(task, 'ocr') or not hasattr(frame, '__array_interface__'):
+    shape = getattr(frame, 'shape', ())
+    if (task is None or not hasattr(task, 'ocr') or not hasattr(frame, '__array_interface__')
+            or len(shape) != 3 or shape[:2] != (1080, 1920) or shape[2] < 3):
         return ''
-    def gold(x, y, r, b):
-        patch = frame[y:b, x:r, :3].astype('int16')
-        blue, green, red = (patch[:, :, i] for i in range(3))
-        return (red > 165) & (green > 125) & (red-blue > 22)
-
-    if (gold(825, 990, 1095, 1030).mean() < .55
-            or gold(534, 199, 1386, 211).any(axis=0).mean() < .78
-            or gold(535, 698, 1385, 710).any(axis=0).mean() < .78
-            or gold(515, 226, 530, 684).any(axis=1).mean() < .78
-            or gold(1390, 222, 1406, 682).any(axis=1).mean() < .78):
+    if (_gold_mask(frame, 825, 990, 1095, 1030).mean() < .55
+            or _gold_mask(frame, 534, 199, 1386, 211).any(axis=0).mean() < .78
+            or _gold_mask(frame, 535, 698, 1385, 710).any(axis=0).mean() < .78
+            or _gold_mask(frame, 515, 226, 530, 684).any(axis=1).mean() < .78
+            or _gold_mask(frame, 1390, 222, 1406, 682).any(axis=1).mean() < .78):
         return ''
     title = _text(frame, task, (537, 148, 1010, 203))
     if title.startswith('红藤秘弈') and _text(frame, task, (896, 976, 1025, 1048)) == '确定':
@@ -176,8 +238,24 @@ def tutorial_title(frame, task):
     return ''
 
 
+def observe_tutorial(frame, task):
+    """红藤牌桌首次出现的「观察竞秘者」聚光引导：须同时核实右上金边深底横幅与两句引导语。"""
+    shape = getattr(frame, 'shape', ())
+    if (task is None or not hasattr(task, 'ocr') or not hasattr(frame, '__array_interface__')
+            or len(shape) != 3 or shape[:2] != (1080, 1920) or shape[2] < 3):
+        return ''
+    if (_gold_mask(frame, 1465, 85, 1735, 98).any(axis=0).mean() < .78
+            or _gold_mask(frame, 1465, 145, 1755, 158).any(axis=0).mean() < .78
+            or (frame[97:146, 1475:1735, :3].max(axis=2) < 55).mean() < .50):
+        return ''
+    if (_text(frame, task, OBSERVE_BANNER_BOX) == OBSERVE_TUTORIAL_TEXT
+            and _text(frame, task, OBSERVE_CONTINUE_BOX) == OBSERVE_CONTINUE_TEXT):
+        return OBSERVE_TUTORIAL_LABEL
+    return ''
+
+
 def skip_to_next(task):
-    config = getattr(task, 'config', {})
+    config = getattr(task, 'config', None) or {}
     count = config.get('领取次数')
     return (type(count) is int and count == 0 and config.get('通关后进入下一关') is True
             and config.get('当前关为末关') is False)
@@ -188,7 +266,7 @@ BATCH_SELECT_OPTION = '快速连选多张牌'
 
 
 def continue_paid(task):
-    config = getattr(task, 'config', {})
+    config = getattr(task, 'config', None) or {}
     count = config.get('领取次数')
     return (type(count) is int and count > 0 and config.get(PAID_ADVANCE_OPTION) is True
             and config.get('通关后进入下一关') is True and config.get('当前关为末关') is False)
@@ -208,7 +286,7 @@ def free_retry(state, retries, limit):
 
 def _multi_reason(task):
     """领取次数为 0 时，多份预览不跳过的原因。"""
-    config = getattr(task, 'config', {})
+    config = getattr(task, 'config', None) or {}
     if config.get('当前关为末关') is True:
         return '领取次数为 0 且已标记末关，未领取也未跳过'
     return '领取次数为 0 且未开启「通关后进入下一关」，未领取也未跳过'
@@ -262,6 +340,12 @@ def _result(frame, task, hit, *, repeat=False, skipped=False, old_loss=False):
             # 点左按钮内部偏右的空白，避免光标在落位复核时盖住按钮文字。
             if action == 'skip_exit' and skip_to_next(task) and not skipped:
                 return {'page': 'exit_win', 'label': '跳过并退出，前往下一关', 'click': (735, 989)}
+            if action == 'skip_exit' and repeat and not skipped and not paid_exit:
+                # 三按钮预览页只认中间的「重新挑战」，右侧仍是付费领奖。
+                again = hit('again', 848, 948, 1090, 1025, threshold=.84)
+                if not again or not (900 <= again[0] <= 1020 and 955 <= again[1] <= 1020):
+                    return {'page': 'transition'}
+                return {'page': 'result', 'won': True, 'again': again, 'next': None, 'last': True, 'repeat': True}
             if action == 'skip' and not paid_exit and not skipped:
                 return {'page':'skip_reward', 'label':'跳过行程奖励', 'click':(799,989),
                         **({'repeat': True} if repeat else {}),
@@ -281,7 +365,7 @@ def _result(frame, task, hit, *, repeat=False, skipped=False, old_loss=False):
             return {'page':'transition', 'exit_block':why[0]} if why else {'page':'transition'}
         # 「选中/总数」的第一个数是当前选中份数，游戏可能预先选满（15/15）。领取次数大于 0 时由
         # vine_reward.claim_once 按剩余授权核对份数和费用；这里只处理不领奖又不跳过的情况。
-        amount = not getattr(task, 'config', {}).get('领取次数') and re.fullmatch(r'([1-9]\d*)/([1-9]\d*)', _text(frame, task, (889, 573, 1035, 628)))
+        amount = not (getattr(task, 'config', None) or {}).get('领取次数') and re.fullmatch(r'([1-9]\d*)/([1-9]\d*)', _text(frame, task, (889, 573, 1035, 628)))
         if (amount and int(amount[1]) > 1
                 and _text(frame, task, (1155, 962, 1286, 1017)) == '领取奖励'):
             from src.daily_flow.modules.vine_skip import FEE, parse_preview
@@ -294,8 +378,8 @@ def _result(frame, task, hit, *, repeat=False, skipped=False, old_loss=False):
         again = hit('again', 848, 948, 1090, 1025, threshold=.84)
     elif not cost and hit('exit_free', 595, 948, 811, 1020):
         again = hit('again2', 1090, 948, 1374, 1025, threshold=.84)
-    # 旧败局的多份奖励会让费用模板失配。只补认三按钮中间的免费重开。
-    if (old_loss and not again and exit_button
+    # 败局多份奖励会让消耗:5 模板失配。只补认三按钮中间的免费重新挑战，绝不给右侧领取按钮。
+    if (lost and not again and exit_button
             and _text(frame, task, (850, 960, 1090, 1017)) == '重新挑战'
             and _text(frame, task, (1210, 957, 1402, 1020)) == '领取奖励'):
         again = (974, 988)
@@ -320,6 +404,12 @@ def entry_gap(where, item, detail, **extra):
     return {'page': 'unknown', 'unconfirmed': item, 'where': where, 'detail': detail, **extra}
 
 
+def _stage_progress_ok(text):
+    """续局页「当前进度」模板漏检时的 OCR 核验：认「当前进度」或「当前进度:a/b」(a<=b)。"""
+    m = re.fullmatch(r'当前进度(?:[:：]?([1-9][0-9]?)[/／]([1-9][0-9]?))?', text)
+    return bool(m and (m[1] is None or int(m[1]) <= int(m[2])))
+
+
 def _stage(frame, match, chapter=None, *, rules_text=False, task=None):
     """只用下方的开始、继续或等待结算时的单按钮。续局左侧的提前结算不能点。
 
@@ -334,7 +424,13 @@ def _stage(frame, match, chapter=None, *, rules_text=False, task=None):
     resume = match('stage_resume', 1692, 950, 1861, 1031, threshold=.86)
     begin = match('stage_begin', 1587, 950, 1750, 1031, threshold=.81)
     anchored = rules or (foreign and rules_text)
-    waiting = _text(frame, task, (1590, 897, 1746, 944)) == '等待结算'
+    progress_text = _text(frame, task, (1590, 897, 1746, 944))
+    waiting = progress_text == '等待结算'
+    if not progress and not waiting:
+        progress = _stage_progress_ok(progress_text) or (
+            bool(resume and finish and not begin)
+            and _stage_progress_ok(_text(frame, task, (1570, 886, 1785, 949)))
+        )
     if waiting:
         if (not anchored or begin or resume or progress or finish
                 or _text(frame, task, (1587, 966, 1750, 1012)) != '结算'):
@@ -347,9 +443,7 @@ def _stage(frame, match, chapter=None, *, rules_text=False, task=None):
         label, point = '结算', (1667, 988)
     elif anchored and resume and progress and finish and not begin:
         label, point = '继续游戏', resume
-    elif (begin and not (resume or progress or finish)
-          and (anchored or match('stage_rules', *rule_box, threshold=.85))):
-        # 只放宽免费新开局；原有新帧确认、按钮位置和亮度检查仍生效。
+    elif anchored and begin and not (resume or progress or finish):
         label, point = '开始竞秘', begin
     elif not anchored and (begin or resume):
         return entry_gap('stage', '角色', '关卡页房间效果规则未读到')
@@ -551,6 +645,12 @@ class Player:
                 self.record.receipt(self.strategy, hand['plays']-1, hand['discards'], None)
         self._submitted = self._receipt = self._receipt_frame = None
 
+    def resume_after_pause(self, seconds):
+        # 保留已提交的牌和操作，连续帧证据从窗口恢复后重新积累。
+        self._receipt = self._receipt_frame = None
+        self._shop_seen = False
+        self._challenge_seen = self._multi_seen = self._target_probe = None
+
     def new_round(self):
         """换到新回合：清空上一手的点选、决策和回合读数。本程序点了「回合开始」或商店的下一回合，
         以及玩家自己点掉提示后读到新回合，都走这里。已提交的出牌或弃牌不在此清除，由回执处理。"""
@@ -685,7 +785,7 @@ class Player:
             self._emit_audit('receipt', old, after=scores,
                              reason='stable_same_target' if old['scores'] and scores else 'score_unavailable')
             self.confirm_hand(old)
-            if self.record:
+            if self.record and scores:
                 self.record.receipt(self.strategy, plays, discards, scores[0])
             self._submitted = None
         if short:
@@ -745,7 +845,7 @@ class Player:
     def _step(self, frame, task, hit):
         self._audit_log = getattr(getattr(task, 'logger', None), 'info', None)
         if self._key is None:
-            policy = getattr(task, 'config', {}).get(POLICY_OPTION, LOCAL_POLICY)
+            policy = (getattr(task, 'config', None) or {}).get(POLICY_OPTION, LOCAL_POLICY)
             self.strategy.policy = policy if policy in POLICIES else LOCAL_POLICY
             if self.chapter:
                 self.strategy.role = self.chapter[0]
@@ -770,16 +870,20 @@ class Player:
             return hit('vine_'+name, *box, threshold=threshold)
         match.counter_relax = bool(self.counter_pass)
         match.read_relax = bool(self.read_pass)
+        match.read_pass = self.read_pass
 
         if match('notice', 870, 355, 1050, 469, threshold=.86):
             return {'page': 'stuck', 'label': '出现确认提示，未继续红藤操作，请手动核对'}
         title = tutorial_title(frame, task)
+        guide = '' if title else observe_tutorial(frame, task)
         if self.retry_won is not None:
-            if title:
+            if title or guide:
                 return {'page': 'stuck', 'label': '出现确认提示，未继续红藤操作，请手动核对'}
             return _paid_retry(frame, task, match, self.retry_won, self.retry_moved)
         if title:
             return {'page': 'tutorial', 'click': (960, 1010), 'label': title+' · 确定'}
+        if guide:
+            return {'page': 'tutorial', 'click': OBSERVE_TUTORIAL_POINT, 'label': guide}
         old_loss = self.settling == 'loss_summary'
         if (match('items', 837, 353, 1082, 465, threshold=.84)
                 or old_loss and _text(frame, task, (883, 371, 1040, 456)) == '获得道具'):
@@ -893,8 +997,13 @@ class Player:
             if role is not None:
                 status_primary = _text(frame, task, (1500, 972, 1840, 1016))
                 status_text = status_primary or _text(frame, task, (1627, 976, 1760, 1010))
+                if not status_text and not (btn_ok and bright):
+                    # 锁定条件可能显示在按钮内。此处读数不能用来确认进度或续局。
+                    locked_text = _text(frame, task, (1490, 910, 1850, 985))
+                    if is_locked_hint(locked_text):
+                        status_text = locked_text
                 # 仅在无 OCR 离线模板单测中保留红蔷薇既有兼容入口；实机与全部 6 角色统一评估。
-                if role == 1 and rose_hit and not status_text and (task is None or not hasattr(task, 'ocr')):
+                if role == 1 and rose_hit and not status_text and not callable(getattr(task, 'ocr', None)):
                     if btn_ok and bright:
                         return {'page': 'challenge', 'click': point, 'chapter': (1, 8),
                                 'chapter_progress': None, 'role_unlocked': True,
@@ -1067,7 +1176,7 @@ class Player:
         key = cards, discards, plays, scores, tuple(sorted(self.levels.items())), short
         if key != self._key:
             needed = scores[1] - scores[0] if scores else None
-            first = self.record and self.strategy.target is None
+            first = bool(self.record and scores and self.strategy.target is None)
             self.strategy.target = scores[1] if scores else None
             if self.strategy.round is None:
                 self.strategy.round = read_round(_text(frame, task, ROUND_BOX))

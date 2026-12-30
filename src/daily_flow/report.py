@@ -2,12 +2,12 @@
 from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime
 import json
-import os
 from pathlib import Path
 import re
 import secrets
 import tempfile
 
+from src.atomic_io import atomic_write_json
 from src.daily_flow.menu import TODO_LOCKED
 from src.daily import DONE, UNKNOWN, Item, Observation
 from src.daily_flow.contracts import ModuleResult, ModuleStatus
@@ -40,7 +40,9 @@ RESULT_COUNTS = '结果统计'
 _REASON_LIMIT = 80
 _OPERATION = re.compile(r'操作=([A-Za-z0-9_.-]+:[A-Za-z0-9_.-]+)')
 _TIME = re.compile(r'时间=(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2})?(?:[+-]\d{2}:\d{2}|Z)?)')
-_RECORD = re.compile(r'(?:待核文件=|记录文件 )(\S+?)(?:（|\s|$)')
+_RECORD = re.compile(
+    r'(?:待核文件=|记录文件 )([^\r\n（；·]+?)(?=\s+(?:操作=|时间=|无法读取|格式异常|（|·)|（|；|·|\s*$)'
+)
 _FILE_NAME = re.compile(r'[A-Za-z0-9_.-]+')
 PENDING_ROW = '上轮操作待核验'
 
@@ -67,7 +69,7 @@ def _safe_parts(text: str) -> list[str]:
     if created:
         parts.append('时间 ' + created.group(1))
     if record:
-        name = re.split(r'[\\/]', record.group(1))[-1]
+        name = re.split(r'[\\/]', record.group(1).strip())[-1]
         if _FILE_NAME.fullmatch(name):
             parts.append('记录文件 ' + name)
     return parts
@@ -176,6 +178,8 @@ def result_rows(report: 'DailyReport') -> list[tuple[str, str]]:
             locked.append(module.display_name())
             continue
         value = f'{label}：{reason}' if reason and show_reason(module) else label
+        if report.waiting_review and module.status in (ModuleStatus.SKIPPED_PENDING, ModuleStatus.UNCERTAIN):
+            value = f'{label}，{REVIEW_LATER}'
         rows.append((RESULT_PREFIX + module.display_name(), value))
     if locked:
         rows.append((RESULT_PREFIX + '、'.join(locked), '已跳过：' + TODO_LOCKED))
@@ -194,6 +198,7 @@ def format_results(report: 'DailyReport') -> str:
 
 # ---- 统一失败提示（#149）：首行、逐项提示和可复制的脱敏详情 ----
 HEADLINE = '结论'
+REVIEW_LATER = '记录保留，下次运行时自动核对'
 TASK = '一键日常'
 _RESUMED = re.compile(r'「(?P<title>[^」]*)」被打断（(?P<reason>.*)），窗口恢复后从该项继续（第 (?P<n>\d+) 次）。', re.S)
 _BARE_ERROR = re.compile(r'(?:初始化停止：)?[A-Za-z_][A-Za-z0-9_.]*')
@@ -239,6 +244,8 @@ def module_failure(report: 'DailyReport', module: ModuleResult) -> Failure:
     first = f'{Kind.FOCUS.value}：{_reasons(resumed)}' if resumed else ''
 
     def made(kind, reason, action='', step=title, **fields):
+        if report.waiting_review and status is ModuleStatus.UNCERTAIN:
+            action = REVIEW_LATER
         return Failure(TASK, step, kind, reason, action, **{'retries': retries, 'first': first, **fields})
 
     if status is ModuleStatus.COMPLETED:
@@ -278,7 +285,8 @@ def module_failure(report: 'DailyReport', module: ModuleResult) -> Failure:
         return made(stop[0], stop[1])
     if cause is not None:
         step = f'{title}（{cause.step}）' if cause.step else title
-        return made(cause.kind, cause.reason, cause.action, step, retries='；'.join(filter(None, (cause.retries, retries))))
+        action = getattr(module, 'child_suggestion', '') or cause.action
+        return made(cause.kind, cause.reason, action, step, retries='；'.join(filter(None, (cause.retries, retries))))
     if not note.strip() or safe_note(note).startswith('运行异常（') or _BARE_ERROR.fullmatch(
             note.split('，')[0].strip()):
         return made(Kind.UNKNOWN, display_reason(module) if note.strip() else '没有给出原因')
@@ -352,7 +360,7 @@ def report_failure(report: 'DailyReport') -> Failure:
         reason = report.lock_note
         if halted:
             reason += f'。后续已停止（{halted.step}，{halted.first or halted.reason}）'
-        return Failure(TASK, '待核验', Kind.UNCLEAR, reason, PENDING_ACTION,
+        return Failure(TASK, '待核验', Kind.UNCLEAR, reason, '这次不用手动归档' if report.waiting_review else PENDING_ACTION,
                        record=next(iter(report.locks)) if len(report.locks) == 1 else None, pending=True)
     chosen = (halted or next((item for item in started if item.pending), None)
               or next((item for item in started if item.kind is not Kind.PARTIAL), None) or next(iter(started), None))
@@ -456,6 +464,14 @@ class DailyReport:
     initial_locks: dict | None = field(default=None, kw_only=True, repr=False)
     lock_note: str = ''
     pending_hint: str = ''
+    rechecked: bool = False
+    waiting_review: bool = False
+    unconfirmed_modules: list[str] = field(default_factory=list, kw_only=True)
+
+    def mark_unconfirmed(self, module_id):
+        """本轮有未确认提交已留档：保留结果，不再补领同一模块。"""
+        if module_id not in self.unconfirmed_modules:
+            self.unconfirmed_modules.append(module_id)
 
     def locked(self, records, continued=False):
         self.pending = True
@@ -466,6 +482,12 @@ class DailyReport:
         self.lock_note += '，其他项目已继续执行' if continued else ''
         self.notes.append(self.lock_note + '。请在游戏内核对，再到「待核验记录」逐笔归档。')
 
+    def review_later(self):
+        """所有记录都能自动核对时，替换刚才 locked 写的人工归档提示。"""
+        self.waiting_review = True
+        self.lock_note += '。' + REVIEW_LATER
+        self.notes[-1] = self.lock_note + '。'
+
     @classmethod
     def create(cls) -> 'DailyReport':
         return cls(run_id=secrets.token_hex(4), started_at=_now())
@@ -475,6 +497,21 @@ class DailyReport:
         self.finished_at = _now()
         return self
 
+    def reconcile_completion(self) -> bool:
+        """只收紧整轮完成状态：构建期跳过与追加项目可能在编排器汇总之后写入。"""
+        if self.overall_status != 'completed':
+            return False
+        modules = final_modules(self.modules)
+        if not modules:
+            self.finish('no_work')
+        elif self.unconfirmed_modules or any(
+                module.status not in (ModuleStatus.COMPLETED, ModuleStatus.SKIPPED_NO_WORK,
+                                      ModuleStatus.SKIPPED_COOLDOWN) for module in modules):
+            self.finish('partial')
+        else:
+            return False
+        return True
+
     def summary(self) -> str:
         home = ('是' if self.returned_home else '否（停在主菜单）' if self.returned_menu else
                 '否' if self.returned_home is False else '未确认')
@@ -482,6 +519,8 @@ class DailyReport:
                   'no_work': '无启用项目', 'busy': '已有任务在运行', 'uncertain': '结果待核验',
                   'not_returned': '未确认返回', 'failed': '有模块失败', 'unconfirmed': '结果未确认',
                   'timed_out': '总超时'}.get(self.overall_status, self.overall_status)
+        if self.rechecked:
+            status += ' · 已核对上次记录'
         return (f'一键日常 · {status} · 动作 {self.action_count} / '
                 f'已核验 {self.verified_count} · 返回主界面 {home}')
 
@@ -539,25 +578,10 @@ class DailyReport:
 
     def save(self, directory: Path | str | None = None, *, keep: int = 60) -> Path:
         folder = Path(directory or 'reports/daily')
-        folder.mkdir(parents=True, exist_ok=True)
         safe_id = re.sub(r'[^0-9A-Za-z_.-]+', '_', self.run_id) or 'run'
         date = self.started_at[:10]
         target = folder / f'{date}-{safe_id}.json'
-        payload = json.dumps(self.saved_dict(), ensure_ascii=False, indent=2).encode('utf8')
-        fd, tmp_name = tempfile.mkstemp(prefix='.daily_', suffix='.tmp', dir=str(folder))
-        tmp = Path(tmp_name)
-        try:
-            with os.fdopen(fd, 'wb') as stream:
-                stream.write(payload)
-                stream.flush()
-                os.fsync(stream.fileno())
-            os.replace(tmp, target)
-        except BaseException:
-            try:
-                tmp.unlink(missing_ok=True)
-            except OSError:
-                pass
-            raise
+        atomic_write_json(target, self.saved_dict(), ensure_ascii=False, indent=2, fsync=True)
         if keep is not None and keep >= 0:
             try:
                 prune_daily_reports(folder, keep=keep, protect=target)

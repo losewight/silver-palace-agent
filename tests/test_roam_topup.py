@@ -94,6 +94,11 @@ class TopupTests(unittest.TestCase):
         self.assertEqual((self.settings['抓几个就停'], self.settings['领取次数']), (1, 0))
         self.assertIn('80 → 120，抓了一个狼人', line)
 
+    def test_unconfirmed_roam_does_not_start_same_round_topup(self):
+        self.report.mark_unconfirmed('roam')
+        self.assertIn('足迹本轮结果未确认', self.play(80, [W]))
+        self.assertEqual(self.calls, [])
+
     def test_one_hotel(self):
         self.play(50, [W, H], (130, [W]))
         self.assertEqual(self.calls, [HOTEL, '领'])
@@ -329,6 +334,68 @@ class TopupTests(unittest.TestCase):
         ocr.ocr.side_effect = [lines([E.name, '进度 60/150', '+60', '前往']),
                                lines([H.name, '进度1/1', '+80', ''])]
         self.assertEqual(roam_list.read_rows(frame, ocr), (E, Item(H.name, '1/1 · 足迹 +80', DONE, DONE, '任务')))
+
+    def test_roam_list_syncs_colon_dash_plus_and_rejects_contradictory_rows(self):
+        import numpy as np
+        frame = np.zeros((1080, 1920, 3), dtype='uint8')
+        frame[336:395, 1250] = 255
+        frame[504:563, 1250] = 90
+        for x, dy in ((1480, 20), (1510, 40), (1570, 0), (1600, -30)):
+            frame[533+dy-3:533+dy+4, x-3:x+4] = 60
+
+        def lines(values):
+            return [[(text, .99) for text in values]]
+
+        ocr = MagicMock()
+        # 全角冒号、花纹横线 -+20 归一化为 +20，确保下游 roam_topup.step() 可直接匹配。
+        ocr.ocr.side_effect = [lines(['累计消耗 150 点精力', '进度：60/150', '-+60', '前往']),
+                               lines(['通关1次希尔伯特旅馆。', '进度:1/1', '－＋80', ''])]
+        parsed = roam_list.read_rows(frame, ocr)
+        self.assertEqual(parsed, (
+            Item('累计消耗150点精力', '60/150 · 足迹 +60', '前往', TODO, '任务'),
+            Item('通关1次希尔伯特旅馆。', '1/1 · 足迹 +80', DONE, DONE, '任务'),
+        ))
+        self.assertEqual(top.step(parsed[0]), top.Step(ENERGY, 90, 60))
+
+        # 反例：非法的加分/进度、满进度但按钮冲突（领取/前往）、异常 OCR 返回都必须拒绝。
+        for bad in (
+            lines([E.name, '进度:60/150', '-60', '前往']),
+            lines([E.name, '进度:60/150', '--+60', '前往']),
+            lines([E.name, '进度:60/150', '+0', '前往']),
+            lines([E.name, '进度:60/150', '+1000', '前往']),
+            lines([E.name, '进度:2/1', '+20', '前往']),
+            lines([E.name, '进度:0/0', '+20', '前往']),
+            [], None, [None], [[('only_two', .99), ('items', .99)]],
+        ):
+            ocr.ocr.side_effect = [bad, lines([H.name, '进度1/1', '+80', '领取'])]
+            self.assertEqual(roam_list.read_rows(frame, ocr), (), bad)
+
+    def test_topup_name_normalization_keeps_spending_and_goal_redlines(self):
+        # 允许空格、全角数字、末尾标点和旅馆书名号，step 与 _suggestion 同步。
+        for name, val, expected in (
+            ('揭发并击败敌人 1 次', '0/1 · 足迹 +40', top.Step(WOLF, 1, 40)),
+            ('通关 1 次希尔伯特旅馆。', '0/1 · 足迹 +80', top.Step(HOTEL, 1, 80)),
+            ('通关1次「希尔伯特旅馆」', '0/1 · 足迹 +80', top.Step(HOTEL, 1, 80)),
+            ('累计消耗 10 点空闲行程', '0/10 · 足迹 +30', top.Step(IDLE, 10, 30)),
+            ('累计消耗１５０点精力', '60/150 · 足迹 +60', top.Step(ENERGY, 90, 60)),
+        ):
+            self.assertEqual(top.step(row(name, val)), expected, name)
+            self.assertIsNotNone(top._suggestion(name), name)
+
+        # 红线：绝不做非锚定子串匹配，绝不误匹配其他货币或目标数不一致的任务。
+        for bad_name, val in (
+            ('累计消耗10点空闲行程并购买礼包', '0/10 · 足迹 +30'),
+            ('不通关1次希尔伯特旅馆', '0/1 · 足迹 +80'),
+            ('活动：累计消耗150点精力', '60/150 · 足迹 +60'),
+            ('累计消耗150点玛那', '0/150 · 足迹 +40'),
+            ('累计消耗10点古董币', '0/10 · 足迹 +40'),
+            ('累计消耗100点活跃', '0/100 · 足迹 +40'),
+            ('累计消耗150精力药', '0/150 · 足迹 +40'),
+            ('揭发并击败敌人1次', '0/2 · 足迹 +40'),
+        ):
+            self.assertIsNone(top.step(row(bad_name, val)), bad_name)
+            if bad_name != '揭发并击败敌人1次':
+                self.assertIsNone(top._suggestion(bad_name), bad_name)
 
     def test_preset_digest_and_preview(self):
         self.assertFalse(top.DEFAULTS[top.ENABLED_KEY])
@@ -578,6 +645,127 @@ class TopupTests(unittest.TestCase):
             person.return_value.__enter__.return_value.any_input = False
             roam_list.scan(reader, 50, lambda rows: False)
         self.assertAlmostEqual(sum(slept), roam_list.SETTLE_CAP, places=6)
+
+    def test_topup_failure_surfaces_real_reason_and_advice_in_roam_headline(self):
+        from src.daily_flow import minimap_lock
+        from src.daily_flow.failure import Failure, known_cause
+        from src.daily_flow.report import report_failure, result_rows
+        from src.daily_flow.roam_topup import advise_from_observation
+
+        roam_note = ('还差 30 足迹，可见区域没有可领取的项目，已查到末尾，初始 0，足迹 70，'
+                     '距 100 档还差 30，礼盒已领 3/5，已回到主菜单，继续下一项')
+        for raw, expect_reason, expect_advice in (
+            (minimap_lock.STOP, '未确认小地图锁定状态', '锁定玩家视角'),
+            (minimap_lock.MANUAL, '小地图已锁定方向', '锁定玩家视角'),
+        ):
+            with self.subTest(raw=raw[:10]):
+                cause = known_cause(raw)
+                self.report = DailyReport.create().finish('partial')
+                self.report.modules.append(ModuleResult('roam', ModuleStatus.PARTIAL, '城中漫游/足迹', note=roam_note))
+                outcome = Failure('自动刷狼人（实验）', '启动阶段', cause.kind, cause.reason, cause.action)
+                with patch.object(type(self.saved[0]), 'run', lambda task: setattr(task, 'outcome', outcome)):
+                    self.play(70, [W])
+                top_fail = report_failure(self.report)
+                headline = top_fail.headline()
+                obs = self.report.to_observation()
+                self.assertEqual(obs.headline, headline)
+                self.assertIn(f'还差 30 足迹，刷狼人没做成：{expect_reason}', headline)
+                self.assertIn(expect_advice, top_fail.suggestion())
+                self.assertNotIn('可见区域没有可领取的项目', headline)
+                self.assertNotIn('手动完成任务', top_fail.suggestion())
+                row_text = dict(result_rows(self.report))['结果 · 城中漫游/足迹']
+                self.assertIn(f'还差 30 足迹，刷狼人没做成：{expect_reason}', row_text)
+                self.assertLessEqual(len(row_text.partition('：')[2]), 80)
+                adv = advise_from_observation(obs)
+                self.assertTrue(adv.confirmed)
+                self.assertEqual((adv.current_points, adv.deficit), (70, 30))
+                self.assertNotIn('child_suggestion', self.report.as_dict()['modules'][0])
+
+        # 子任务已被改写过的展示原因也要保留子任务自己的建议。
+        self.report = DailyReport.create().finish('partial')
+        self.report.modules.append(ModuleResult('roam', ModuleStatus.PARTIAL, '城中漫游/足迹', note=roam_note))
+        hotel_fail = Failure('希尔伯特旅馆', '启动阶段', Kind.NOT_SUBMITTED, '难度 1 还没有配队',
+                             '打开「旅馆自动选人」；或在登记页选中这一档，点「配置阵容」配好队伍后再启动')
+        with patch.object(type(self.saved[1]), 'run', lambda task: setattr(task, 'outcome', hotel_fail)):
+            self.play(50, [H])
+        top_fail = report_failure(self.report)
+        self.assertIn('还差 50 足迹，打旅馆没做成：难度 1 还没有配队', top_fail.headline())
+        self.assertIn('打开「旅馆自动选人」', top_fail.suggestion())
+
+        # 补满前被设置/列表/缺补法拦住、或超长原因遵守现有 80 字上限。
+        self.config.update({ENERGY: True, training.ALLOW: False})
+        self.report = DailyReport.create().finish('partial')
+        self.report.modules.append(ModuleResult('roam', ModuleStatus.PARTIAL, '城中漫游/足迹', note=roam_note))
+        self.play(60, [E])
+        top_fail = report_failure(self.report)
+        self.assertIn('还差 40 足迹，补做历练没做成：未打开「允许消耗精力领奖」', top_fail.headline())
+        self.assertIn('允许消耗精力领奖', top_fail.suggestion())
+
+        self.report = DailyReport.create().finish('partial')
+        self.report.modules.append(ModuleResult('roam', ModuleStatus.PARTIAL, '城中漫游/足迹', note=roam_note))
+        self.play(70, [])
+        top_fail = report_failure(self.report)
+        self.assertIn('还差 30 足迹，足迹补满没做成：任务列表没读清', top_fail.headline())
+        self.assertIn('城中漫游', top_fail.suggestion())
+
+        self.report = DailyReport.create().finish('partial')
+        self.report.modules.append(ModuleResult('roam', ModuleStatus.PARTIAL, '城中漫游/足迹', note=roam_note))
+        self.play(70, [row('收取邮件', '0/1 · 足迹 +30')])
+        top_fail = report_failure(self.report)
+        self.assertIn('还差 30 足迹，足迹补满没做成：没有允许的补法', top_fail.headline())
+        self.assertIn('足迹自动补满', top_fail.suggestion())
+
+        long_reason = '，'.join(['小地图定位校验超时', '画面一直没有稳定下来'] * 5)
+        long_fail = Failure('自动刷狼人（实验）', '启动阶段', Kind.TIMEOUT, long_reason, '回到大世界后再启动')
+        self.report = DailyReport.create().finish('partial')
+        self.report.modules.append(ModuleResult('roam', ModuleStatus.PARTIAL, '城中漫游/足迹', note=roam_note))
+        with patch.object(type(self.saved[0]), 'run', lambda task: setattr(task, 'outcome', long_fail)):
+            self.play(70, [W])
+        top_fail = report_failure(self.report)
+        brief_reason = top_fail.brief().partition('：')[2]
+        self.assertEqual(len(brief_reason), 80)
+        self.assertTrue(brief_reason.endswith('…'))
+        self.assertIn(long_reason, self.report.to_observation().detail)
+        self.assertLessEqual(len(dict(result_rows(self.report))['结果 · 城中漫游/足迹'].partition('：')[2]), 80)
+
+    def test_roam_headline_unchanged_when_topup_disabled_succeeded_or_unneeded(self):
+        from src.daily_flow.report import report_failure
+
+        roam_note = ('还差 30 足迹，可见区域没有可领取的项目，已查到末尾，初始 0，足迹 70，'
+                     '距 100 档还差 30，礼盒已领 3/5，已回到主菜单，继续下一项')
+        # 1. 没开补满：保持原样
+        no_topup = DailyReport.create().finish('partial')
+        no_topup.modules.append(ModuleResult('roam', ModuleStatus.PARTIAL, '城中漫游/足迹', note=roam_note))
+        self.assertEqual(
+            report_failure(no_topup).headline(),
+            '一键日常 · 城中漫游/足迹｜部分完成：还差 30 足迹，可见区域没有可领取的项目，已查到末尾｜建议：需要时手动完成任务补足足迹',
+        )
+
+        # 2. 补满做成了：roam 变为已完成，保持原样
+        self.report = DailyReport.create().finish('partial')
+        self.report.modules.append(ModuleResult('roam', ModuleStatus.PARTIAL, '城中漫游/足迹', note=roam_note))
+
+        def claim_done(config, report, *, topup, roam_only):
+            self.claim(config, report, topup=topup, roam_only=roam_only)
+            report.modules.append(ModuleResult('roam', ModuleStatus.COMPLETED, '城中漫游/足迹',
+                                               note='初始 70，足迹 110，已达 100 档，礼盒已领 5/5'))
+
+        self.daily.claim_again = claim_done
+        self.play(70, [W], (110, []))
+        self.assertEqual(
+            report_failure(self.report).headline(),
+            '一键日常 · 本轮结束｜已核验：已核验 1 项，无可领或冷却中 0 项｜建议：无需操作',
+        )
+
+        # 3. 补满根本不用做（已达 100）：保持原样
+        self.report = DailyReport.create().finish('completed')
+        self.report.modules.append(ModuleResult('roam', ModuleStatus.COMPLETED, '城中漫游/足迹',
+                                                note='初始 0，足迹 100，已达 100 档，礼盒已领 5/5'))
+        self.assertEqual(self.play(100, [W]), '')
+        self.assertEqual(
+            report_failure(self.report).headline(),
+            '一键日常 · 本轮结束｜已核验：已核验 1 项，无可领或冷却中 0 项｜建议：无需操作',
+        )
 
 
 if __name__ == '__main__':

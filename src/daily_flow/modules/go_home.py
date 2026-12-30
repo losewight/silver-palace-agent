@@ -4,8 +4,9 @@
 咖啡和红藤的结算页（点左边的「退出」，不碰「重新挑战」和要花行程的「领取奖励」）、「是否退出咖啡工坊？」（点「退出」）。
 每一步都要连着两张新画面认出来才动，画面换了才算这一步做成。认不出就停下，不连着盲按 Esc，也不点别的按钮。"""
 from src.daily_flow.daily_catalog import UNCLAIMED
+from src.daily_flow.loading import loading_percent
 from src.daily_flow.modules import coffee_business
-from src.daily_flow.modules.bounty import BountyRun
+from src.daily_flow.page_run import PageRun
 from src.daily_flow.modules.esc_retry import settled_after_retry
 from src.daily_flow.modules.hotel_entry import _ocr_boxes, _text
 from src.daily_flow.modules.hotel_free import CORNER, HEADER, _button
@@ -13,7 +14,7 @@ from src.daily_flow.modules.reward_types import HOME, MENU, Target
 from src.daily_flow.window_retry import INTERRUPTIONS, hard_stop
 
 PAGES = 6       # 旅馆的层级页 → 大厅 → 大世界，两三页就到；再多就是在原地打转
-LOADING = 25    # 走出旅馆、咖啡店要读盘，最多等这么多秒
+LOADING = 25    # 不含已认出的加载画面
 BUTTONS = 430, 955, 1500, 1024      # 结算页最下面那一排按钮
 TRAINING_HEADER = 830, 185, 1100, 335  # 常规历练结算页顶部「历练成功 / 获得」
 RESULT = '结算页'
@@ -48,13 +49,13 @@ def training_result_exit(frame, task):
     return None
 
 
-class HomeRun(BountyRun):
-    """等画面、点击和窗口短暂失焦的处理都沿用自动悬赏的做法。"""
+class HomeRun(PageRun):
+    """等画面、点击和窗口恢复使用公共能力，不加载悬赏和地图导航。"""
     NAME, KEY = '退回大世界', 'home'
 
     def __init__(self, task, native, lease, journal, leave=True):
         """leave：停在结算页时要不要点「退出」。没领的奖励退出后就没了，上一个任务没有正常结束时留给用户处理。"""
-        super().__init__(task, native, lease, journal, None)
+        super().__init__(task, native, lease, journal)
         self.leave, self.exit = leave, None     # exit：结算页上「退出」在哪
 
     def _menu_second(self, frame):
@@ -137,6 +138,10 @@ def obstructed(frame, task):
     return any(key in text for text, _ in read(frame, task, (350, 155, 1570, 915)) for key in blocked)
 
 
+PASS = '侦探行令'
+PASS_TABS = PASS + '行录', PASS + '纪事', PASS + '动机预览'  # 左上角两行字连着读出来
+
+
 def full_page(frame, task):
     from src.daily_flow.template_match import Feature, unique_hit
 
@@ -149,7 +154,9 @@ def full_page(frame, task):
     if len(matched) > 1:
         return None
     title = matched[0] if matched else _text(frame, task, HEADER)
-    if title not in ('履迹', '成就', '邮件', '同谋'):
+    if title in PASS_TABS:
+        title = PASS
+    if title not in ('履迹', '成就', '邮件', '同谋', PASS):
         if '商' in title or '交换' in title or _text(frame, task, (770, 215, 900, 275)) != '赠礼':
             return None
         title = '同谋'
@@ -158,7 +165,7 @@ def full_page(frame, task):
 
 
 class DailyHome(HomeRun):
-    """一键日常只退已确认的整页。沿用当前租约，不点弹窗或结算按钮。"""
+    """一键日常只退已确认的整页或点击已核对的返回目标。沿用当前租约，不点结算按钮。"""
 
     def __init__(self, task, native, lease, journal, check):
         super().__init__(task, native, lease, journal, leave=False)
@@ -188,37 +195,54 @@ class DailyHome(HomeRun):
         for presses in range(5):
             if here in (HOME, MENU):
                 break
-            fresh = self.place(self.frame())
+            frame = self.frame()
+            fresh = None if loading_percent(frame, self.task) else self.place(frame)
             if fresh != here or self.gate.resumed:
                 raise RuntimeError('返回前页面变化，本次未发送。')
-            if isinstance(fresh, Target):
+            if isinstance(fresh, Target) and fresh.point != CORNER:
                 self.native.send_reward_point(fresh.key, fresh.point, self.guard)
+                self.sent = True
                 here = self.wait(lambda frame: self.task.main_page(frame, 'detective'), LOADING, '没有退回大世界')
                 break
             if presses == 4:
                 raise RuntimeError('退了几页还没有回到大世界')
+            if isinstance(fresh, Target):
+                self.click('back', CORNER)
+                self.sent = True
+                here = self.wait(lambda frame: at if (at := self.place(frame)) != fresh else None, LOADING)
+                if not here:  # 没看清点击结果，不能交给首项再点一次。
+                    raise hard_stop('没有退回大世界')
+                continue
             if here == previous:
                 self.retried = True
             previous = here
             self.native.send_reward_esc(self.guard)
+            self.sent = True
             # 等过场，只有原页仍能连续确认才允许再按。
             self.task.sleep(1.5)
-            here = self.wait(self.place, LOADING, '没有退回大世界')
+            loader = self._loading()
+            here = self.wait(self.place, LOADING, '没有退回大世界', loader=loader)
+            if loader.spent and here == previous:
+                raise RuntimeError('没有退回大世界')
         return here
 
     def _settled_page(self):
+        loader = self._loading()
+
         def read():
             self.task.sleep(.15)
             frame = self.frame()
-            return None if self.gate.resumed else self.place(frame)
+            while loader.wait(loading_percent(frame, self.task)):
+                frame = self.frame()
+            return None if self.gate.resumed or loader.delay else self.place(frame)
 
         here = settled_after_retry(read)
         if here not in (HOME, MENU):
-            raise RuntimeError('补按 Esc 后页面未稳定')
+            raise hard_stop('补按 Esc 后页面未稳定')
         return here
 
     def run(self, *, world_only=False):
-        self.retried = False
+        self.sent = self.retried = False
         try:
             here = self._leave_pages()
             if self.retried:
@@ -226,15 +250,19 @@ class DailyHome(HomeRun):
             if not world_only or here == HOME:
                 return here
             frame = self.frame()
-            if self.gate.resumed or self.place(frame) != MENU or obstructed(frame, self.task):
+            if (self.gate.resumed or loading_percent(frame, self.task)
+                    or self.place(frame) != MENU or obstructed(frame, self.task)):
                 raise RuntimeError('返回前页面变化，本次未发送。')
             self.native.send_reward_esc(self.guard)
+            self.sent = True
             self.wait(self.world, LOADING, '没有退回大世界')
             if self.retried and self._settled_page() != HOME:
                 raise RuntimeError('没有退回大世界')
             return HOME
-        except Exception:
-            # 启动时普通退页失败会交给首项自行识别。补按后连发送或取帧出错也不能这样交接。
-            if self.retried and not INTERRUPTIONS.hard_stop:
-                hard_stop('补按 Esc 后页面未稳定')
-            raise
+        except Exception as error:
+            # 还没发出操作才交给首项自己识别，不能让它重复操作。
+            if not self.sent or INTERRUPTIONS.hard_stop or isinstance(error, self.task.stop_exceptions):
+                raise
+            stop = hard_stop('没有退回大世界')
+            self.task.log_warning(f'退页后核验失败：{error}', screenshot=False)
+            raise stop from error

@@ -10,6 +10,11 @@ from src.daily_flow.reconnect import offline
 TICK = .016     # Windows 上带时限的等锁要到下一个时钟刻度才醒，最多晚这么久
 FRESH = .5      # 按键前核对领取记录没有待核验的，这么久以内查过就不再查
 HELD = .45      # 按住的键隔这么久没有新画面就松开。4K 认一张约 0.16 秒，漏认一张也不能让长按断掉
+RESUME = .1     # 防御松键后留给游戏的时间
+
+
+class Cancelled(Exception):
+    """等待玩家松手时，原计划已取消。"""
 
 
 class Timing:
@@ -18,7 +23,7 @@ class Timing:
         self.worst = {}
 
     def late(self, axis, n, delay, reason):
-        if delay <= 1e-7:
+        if delay <= 1e-7 or axis.at(n) is None:
             return
         opening = len(axis.opening)
         cell = f'启动{n+1}' if n < opening else f'循环{(n-opening)%len(axis.loop)+1}'
@@ -55,6 +60,8 @@ class Sender:
         self.cleared = self.late_release = -1e9
         self.before, self.lost = offline(), 0.
         self.closed = False
+        self.defending = False
+        self.released = None
         self.attacks = self.presses = 0
 
     def start(self, guard):
@@ -74,10 +81,26 @@ class Sender:
         """不含断线的时间。断线秒数只有主线程读得到，恢复时由它记下。"""
         return perf_counter()-self.lost
 
+    def reaction(self, down):
+        """玩家按住右键或 Shift 时，立即松键，不等下一帧。"""
+        if down:
+            self.defending = True
+            self.pause()
+        else:
+            self.defended()
+            self.defending = False
+
+    def defended(self):
+        with self.wake:
+            self.released = self.now()
+            self.play.defended()
+
     def reconnected(self):
         """断线时键已松开、计划已清空。从断线前那一刻接着走，领取记录重新核对。"""
         with self.wake:
             self.lost, self.cleared = offline()-self.before, -1e9
+            if self.released is not None:  # 断线时松开的防御键，也换到不含断线的时间上
+                self.released = min(self.released, self.now())
             self.play.reconnected()
 
     def fill(self, seen, simple, clicked, lag=0.):
@@ -85,15 +108,30 @@ class Sender:
             with self.lock:
                 self.check()
                 now = self.now()
+                if self.defending:
+                    return []
                 keys = tuple(self.keys)
-            if self.play.tapping and 'left' not in keys:
+            if self.released is not None:
+                if now-lag < self.released or now-self.released+1e-7 < RESUME:
+                    return []
+                track = self.play.track
+                if (track.step and len(track.axis.team) > 1 and (seen.slot is None or
+                        not track.step.switches and seen.slot != track.axis.slot(track.n))
+                        and not self.play.settled(seen, now)):
+                    return []
+                self.released = None
+            if self.play.down and 'left' not in keys:
                 # 保护计时器已松键，新帧比发送线程先到，按暂停的规则记完这一下。
                 self.play.pause(now)
+            before = self.play.track.step
             events = self.play.plan(seen, now, simple, lag)
+            step = self.play.track.step
             # 点按还没结束时保留原定松键时刻。持续按住的键每帧都要重新确认。
             keep = {e.key for e in events if e.at == now}
+            if before and step is None:
+                keep.clear()  # 切人失败可能跳过松手那格，先松开再普攻。
             for key in keys:
-                if key == 'left' and (clicked or self.play.track.step.taps and not self.play.tapping):
+                if key == 'left' and (clicked or step and step.taps and not self.play.tapping):
                     events.insert(0, Event(now, key, False, self.play.track.n))
                     continue
                 if key in keep:
@@ -105,7 +143,8 @@ class Sender:
                     events.insert(0, Event(now, key, False, self.play.track.n))
             queue = deque(sorted(events, key=lambda e: e.at))
             with self.lock:
-                if keys and not self.until:  # 排键期间已经松手，不能给这份计划续期
+                if self.defending or keys and not self.until:  # 排键期间已经松手，不能给这份计划续期
+                    self.play.pause(self.now())
                     return []
                 self.queue = queue
                 self.until = now+.5
@@ -157,7 +196,13 @@ class Sender:
         self.cleared = self.now()
 
     def _device(self, key):
-        controller = combat._controller(self.native, self.guard, own_left='left' in self.keys)
+        def guard():
+            self.guard()
+            if not self.until:
+                raise Cancelled
+
+        guard.tap_grace = getattr(self.guard, 'tap_grace', 0.)
+        controller = combat._controller(self.native, guard, own_left='left' in self.keys)
         return controller(key)
 
     def _covered(self):
@@ -168,7 +213,10 @@ class Sender:
             return False
         if self.now()-self.cleared > FRESH:
             self._clear()
-        device, code = self._device(key)
+        try:
+            device, code = self._device(key)
+        except Cancelled:
+            return False
         self.guard()
         now = self.now()
         with self.lock:
@@ -207,7 +255,8 @@ class Sender:
             return max(0., min(.025, end-now))
         event = self.queue[0]
         step = self.play.track.step
-        if event.down and event.key == 'left' and step.taps:
+        counted = step and step.taps
+        if event.down and event.key == 'left' and counted:
             # 上一格的左键也可能刚刚才松开，不能紧接着按。
             left = self.late_release + min(.05, step.seconds/step.taps/2) - now
             if left > 1e-7:
@@ -226,14 +275,14 @@ class Sender:
                 self.timing.late(self.play.axis, event.n, delay, '发键晚')
                 if event.key == 'left' and not event.down and not self.play.tapping:
                     # 旧格松晚了，或重排到计次格才补松。按时松开的长按仍照原计划接下一格。
-                    if delay > 1e-7 or step.taps:
+                    if delay > 1e-7 or counted:
                         self.late_release = self.now()
-                elif delay > 1e-7 and event.key == 'left' and step.taps:
+                elif delay > 1e-7 and event.key == 'left' and counted:
                     # 按下和松开之间、松开和下一次按下之间都留足原来的间隔。旧计划不续期。
                     self.play.started += delay
                     self.queue = deque(Event(e.at+delay, e.key, e.down, e.n) for e in self.queue)
-        # 按下返回前计时器可能已经松键。计次普攻仍要记下这一下，暂停后才不会重按。
-        if sent and (self.until or event.key == 'left' and step.taps):
+        # 按下返回前可能已经松键。普攻仍要记下这一下，暂停后才不会重按。
+        if sent and (self.until or event.key == 'left' and step and step.kind == 'attack'):
             self.play.reached(event)
         return 0.
 

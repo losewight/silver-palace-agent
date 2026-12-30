@@ -1,13 +1,14 @@
 # ok-sp 本机二开改动台账（上游升级自查表）
 
 > 从精简后的 [AI_CODEBASE_MANUAL.md](AI_CODEBASE_MANUAL.md) 拆出。
-> **基线说明**：本机最初基于 `ok-sp v0.0.35` 二开，经 `U1` 升至 `upstream/main`（`813e9da` → `b3a540f`），现已通过 `merge 64f97f1` 同步至 `upstream/main @ 3491e58`（`src/config.py:VERSION = 'v0.0.41'`，登记 **11** 个 `MANUAL_TASKS`：`src/task_registry.py:57-67`，新增 `GatherTask`）。本机规则以唯一权威文档 [`.agents/skills/ok-sp-automation/SKILL.md`](../.agents/skills/ok-sp-automation/SKILL.md) 为准，`AGENTS.md` 已改为极简重定向存根。
+> **基线说明**：本机最初基于 `ok-sp v0.0.35` 二开，经 `U1`、`merge 64f97f1` 同步至 `3491e58` 后，现已通过 `merge/upstream-v0043`（经 `upstream-filtered` 选择性合入）同步至 `upstream/main @ 8f2bb10`（`v0.0.43+`，登记 **13** 个 `MANUAL_TASKS`：新增 `HerdTask`、`WorkshopRouteTask`；已排除定时/自启退、UI 改版、后台 `PostMessage`/`WindowPos` 点击、红藤「精算最优」、手机远程、国际服与微信赞赏）。本机规则以唯一权威文档 [`.agents/skills/ok-sp-automation/SKILL.md`](../.agents/skills/ok-sp-automation/SKILL.md) 为准，`AGENTS.md` 已改为极简重定向存根。
 > **新基线默认行为提示**：上游 `#607` 后 `HotelTask` 的 `自动放支援技` 默认 `True`（轮盘连续 2 次未见能量下降该房间自动停用退避），`'大招 Q'`/`'技能 E'` 已开放；上游 `#566` 后 `DailyUnifiedTask` 的 `按培养目标选副本`（`GOAL`）与 `仅显示当前危情等级所需材料`（`ONLY`）默认 `True`。
 > **编号说明**：原台账由 `L3→U` 直接跳到 `L5`，**未单列 `L4` 条目**（历史笔记中曾提及 `L4 修复`，此处保留说明、不补造未核实内容）。
 
 | 编号 | 功能模块 | 日期 | 涉及文件 | 开关 / 行为说明 | 验证测试 |
 | :---: | :--- | :--- | :--- | :--- | :--- |
 | U1 | **上游底座升级 `v0.0.35 → upstream/main (3491e58 / v0.0.41+)`** | 2026-12-26~28 | 全仓底座（标签 `backup/pre-upgrade-20261226` / 合并前 `bf29ba5` 可回滚） | 经 `813e9da`、`b3a540f` 再由 `merge 64f97f1` 合入 `3491e58`（63 commits / 22 冲突 / 新增 `GatherTask`、`hotel_support`、`highscore`、`color_check`、`minimap_lock`、`#618/#625` `vine_shop` `_IN_GAME_SCOPES` 等），`assets/templates.sha256` 380/380 一致 | `test_pr_recheck` 35/35 + 10 处合并修复单测全绿 |
+| U2 | **选择性上游合并 `3491e58 → upstream/main (8f2bb10 / v0.0.43+)`** | 2026-12-30 | 全仓底座（备份 `backup/pre-merge-v0043` / 标签 `backup/pre-merge-v0043-20261230`） | 经 `upstream-filtered` 逆序剔除 27 个排除提交（定时/自启退 #590/#700/#706、UI 改版 #818/#852/#855/#856/#872、后台 `PostMessage`/`WindowPos` #575/#809、红藤「精算最优」#671/#784/#814/#861、手机远程 #680/#775、国际服 #675/#742/#807/#882、微信赞赏 #739 及无关 CI/发布文档）后三方合并，消解 47 个冲突文件（93 块）；合入 `HerdTask`、`WorkshopRouteTask`、探索双帧增强、旅馆三档选牌/双队推荐/教学弹窗/防死循环、历练 #545/#846/#847/#850、待核护栏 #659/#692/#840/#843、`atomic_io`（保留 `fsync=True`）、`PageRun`、`shared_page` 与 `supports_menu` 融合 | 415 模块回归 + 核心自检 114/114 + `test_estate_assist` 75/75 |
 | L1 | Agent Bridge & MCP 集成（历史初版 9 任务，已在 `L10` 扩展为动态内省全部 `MANUAL_TASKS`，当前 **11** 任务） | 2026-12-24~26 | `src/agent_bridge/*`, `main.py` (`--mcp`/`--mcp-port` + `OK_DISABLE_PYAPPIFY=1`), `tests/test_agent_bridge.py`, `tests/test_platform_imports.py` | 待核验预检复用上游 `blocks_all_inputs`/`affects` + `for_module()`；`runner.py` 提供 `archive-pending --confirmed` 与 `wait-run` | `tests.test_agent_bridge` |
 | L3→U | 前台失焦恢复（切至上游安全版，可选开启） | 2026-12-26 | `configs/高级.json`（`"失焦自动抢回焦点": true`） | 改用上游失焦拉回与新帧核对，手动键鼠/光标偏移仍停手；原激进抢占补丁留存于 `backup/pre-upgrade-20261226` | `tests.test_windows_startup_binding` |
 | L5 | 旅馆飞行记录器 & 离线基准（待挂接） | 2026-12-26 | `src/daily_flow/modules/hotel_trace.py`, `tools/hotel_replay_bench.py` | 零冲突保留，后续按需挂接到上游 `hotel_sight`/`hotel_walk` | 待挂接 |

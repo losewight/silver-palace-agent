@@ -32,6 +32,29 @@ class PostDeviceTests(unittest.TestCase):
 
 
 class BackgroundLiveInputTests(unittest.TestCase):
+    def test_combat_mouse_buttons_use_only_the_background_window(self):
+        from src.daily_flow.modules import combat
+        native = object.__new__(estate_live.LiveInput)
+        native.is_background = True
+        native.target, native.size = 100, (1920, 1080)
+        native._post = post = MagicMock()
+        native._wait_keys_clear = MagicMock()
+        native.get_mouse_button = lambda button: button
+        mouse = MagicMock()
+        with (patch.dict('sys.modules', {'pynput': SimpleNamespace(mouse=mouse)}),
+              patch.object(estate_live.win32api, 'GetAsyncKeyState', return_value=0),
+              patch.object(estate_live.win32gui, 'GetCursorPos', return_value=(600, 400)) as cursor,
+              patch.object(estate_live.win32gui, 'ScreenToClient', side_effect=lambda hwnd, pos: pos),
+              patch.object(estate_live.win32gui, 'WindowFromPoint', return_value=100)):
+            for button in ('left', 'right', 'middle'):
+                device, code = combat._controller(native, lambda: None)(button)
+                device.press(code)
+                device.release(code)
+                post.mouse_down.assert_called_with(960, 540, key=button)
+                post.mouse_up.assert_called_with(key=button)
+        mouse.Controller.assert_not_called()
+        cursor.assert_not_called()
+
     def _make_bg_input(self, *, fg_hwnd=999, target_hwnd=100):
         identity = estate_live.Window(target_hwnd, 1234, 1.0, 'C:/SilverPalaceClient-Win64-Shipping.exe',
                                       'SilverPalace', 'UnrealWindow', (1920, 1080))
@@ -53,6 +76,21 @@ class BackgroundLiveInputTests(unittest.TestCase):
             native = estate_live.LiveInput(capture, background=True)
             capture.hwnd_window.visible_monitors.extend([post, native])
         return native, post, identity, capture
+
+    def test_daily_prepare_failure_releases_both_input_monitors(self):
+        from src.tasks import DailyUnifiedTask as daily
+
+        native, _, _, capture = self._make_bg_input()
+        monitors = capture.hwnd_window.visible_monitors
+        other = object()
+        monitors.append(other)
+        task = MagicMock()
+        task.executor.interaction.foreground_input.return_value = native
+        with (patch.object(daily.battle_mode, 'available', return_value=True),
+              patch.object(daily.battle_mode, 'ensure_simple', side_effect=RuntimeError('切换失败')),
+              self.assertRaisesRegex(RuntimeError, '切换失败')):
+            daily.DailyUnifiedTask.prepare_daily(task, MagicMock(), SimpleNamespace(assert_clear=MagicMock()))
+        self.assertEqual(monitors, [other])
 
     def test_background_check_and_clickable_allow_defocused_window(self):
         native, post, identity, _ = self._make_bg_input(fg_hwnd=999, target_hwnd=100)

@@ -6,19 +6,20 @@
 没看到就留待核记录，不重做。"""
 from datetime import datetime, timedelta, timezone
 import re
-from src.daily_flow.reconnect import monotonic, recoveries
+from src.daily_flow.reconnect import monotonic, recoveries, release_on_reconnect
 
 from src.daily_flow.checkpoint_identity import account_mark
+
+from src.daily_flow.journal import file_for_return
 from src.daily_flow.contracts import ActionPlan, EvidenceLevel, ModuleResult, ModuleStatus
-from src.daily_flow.frame_gate import FrameGate, read_frame
+from src.daily_flow.frame_gate import read_frame
 from src.daily_flow.journal import archive_checked_record
-from src.daily_flow.key_runtime import check_key_runtime
 from src.daily_flow.modules import gift_ui as ui
 from src.daily_flow.modules.gift_plan import DAILY_LIMIT, ENABLED, MAX_PEOPLE, alike, budget, purchase, settings
 from src.daily_flow.modules.reward_ui import HOME
 from src.daily_flow.ocr import uid
+from src.daily_flow.page_run import PageSession
 from src.daily_flow.window_retry import INTERRUPTIONS
-from src.resolution import supported_size
 
 COMPANIONS = 'companions'
 BEIJING = timezone(timedelta(hours=8))
@@ -38,17 +39,20 @@ def release(native):
 
 def same(a, b):
     """两帧结果相同。位置允许差几个像素。"""
+    if isinstance(a, ui.Order) and isinstance(b, ui.Order):
+        return (a.name, a.count, a.total) == (b.name, b.count, b.total) and same(a.confirm, b.confirm)
     if all(isinstance(value, tuple) and len(value) == 2 and all(isinstance(n, int) for n in value) for value in (a, b)):
         return max(abs(x - y) for x, y in zip(a, b)) <= 4
     return a == b
 
 
-class GiftRun:
+class GiftRun(PageSession):
     """一轮送礼。每一步都等到画面确认才走下一步；等不到就抛出，由模块报告停在哪里。"""
+    NAME = '送礼'
 
     def __init__(self, task, native, lease, gateway, plan):
-        self.task, self.native, self.lease, self.gateway, self.plan = task, native, lease, gateway, plan
-        self.gate = FrameGate()
+        super().__init__(task, native, lease)
+        self.gateway, self.plan = gateway, plan
         self.given, self.bought, self.spent, self.short = {}, {}, 0, False
         self.refused = {}  # 名字 → 为什么没能去送
         self.missed_talk = False  # 上一个人传送后也没能对话
@@ -56,23 +60,11 @@ class GiftRun:
         self.actions = 0  # 买和送各算一次
         self.cells = {}  # 名字 → 在角色列表的第几格
 
-    def guard(self):
-        self.lease.assert_valid()
-        check_key_runtime(self.task)
-        self.task.check_exit_policy()
-        self.native.check()
+    def _guard_extra(self):
         if self.gateway.expired():
             raise RuntimeError('超过总超时，停止送礼')
         if self.task.config.get(ENABLED) is not True:
             raise RuntimeError('每日送礼已关闭，停止送礼')
-        window = self.task.executor.method.hwnd_window
-        if (not supported_size(self.native.size) or window is not self.native.hwnd_window
-                or window.hwnd != self.native.target):
-            raise RuntimeError('送礼时窗口或客户区变化')
-
-    def frame(self):
-        self.guard()
-        return read_frame(self.gate, self.task, self.native, self.guard)
 
     def previous_counts(self, name, account):
         """仅凭送礼页的次数认不出是谁，重新选人并核对「向某某赠送礼物」的提示。"""
@@ -94,6 +86,12 @@ class GiftRun:
         first = read()
         self.task.sleep(.15)
         second = read()
+        if self.gate.resumed:
+            first = second
+            self.task.sleep(.15)
+            second = read()
+            if self.gate.resumed:
+                return None
         self.guard()
         return first if first == second == (page.today, page.left) else None
 
@@ -172,6 +170,32 @@ class GiftRun:
             if self.wait(lambda frame: self.task.main_page(frame, 'detective'), 8) == HOME:
                 return
         raise RuntimeError('送礼后没有回到大世界')
+
+    def retreat_unverified(self):
+        # 只从连续识别出的已知页面退出，绝不再次确认购买或赠送。
+        def page(frame):
+            return (self.place(frame) or ('gift' if ui.find(frame, self.task, ui.TITLE_AREA, '赠送礼物') else None)
+                    or ('received' if ui.received(frame, self.task) else None)
+                    or ('order' if ui.order(frame, self.task) else None)
+                    or ('shop' if ui.coins(frame, self.task) is not None else None))
+        try:
+            for _ in range(6):
+                here = self.wait(page, 4)
+                if not here or INTERRUPTIONS.hard_stop is not None or INTERRUPTIONS.blocked is not None:
+                    return False
+                # 先确认已知页面，然后才能解除这笔赠送锁；未知页原件仍在原位。
+                if self.gateway.journal.has_pending() and not file_for_return(self.gateway, self.lease):
+                    return False
+                if here == HOME:
+                    return True
+                if here == 'received':
+                    self.click('blank', ui.BLANK)
+                else:
+                    self.back()
+                self.task.sleep(.4)
+        except RuntimeError:
+            pass
+        return False
 
     def retreat(self):
         """中途停下后一页页退回大世界，后面的领足迹才能照常进行。退不回去时返回 False。
@@ -271,27 +295,73 @@ class GiftRun:
         """买一种礼物，返回买完的余额。"""
         task, cost = self.task, good.price*count
 
+        if coins < cost:
+            raise RuntimeError(f'古董币不足，需要 {cost}，只有 {coins}，没有购买')
+
         def form(want):
             def check(frame):
                 order = ui.order(frame, task)
                 right = order and alike(order.name, good.name) and (order.count, order.total) == (want, good.price*want)
                 return order if right else None
             return check
-        order = self.act(lambda: self.click('good', point), form(1), f'没有打开{good.name}的兑换窗口')
+        self.act(lambda: self.click('good', point), form(1), f'没有打开{good.name}的兑换窗口')
         for want in range(2, count+1):
-            order = self.act(lambda: self.click('more', ui.MORE), form(want), '兑换数量没有加上去，没有购买', seconds=2)
+            before = recoveries()
+            for attempt in range(3):
+                self.click('more', ui.MORE)
+                order = self.wait(form(want), 2)
+                if order:
+                    break
+                # 超时可能是画面更新慢。重新核对两帧，只有仍为原数量才能补点。
+                order = self.wait(lambda frame: ui.order(frame, task), 1,
+                                  f'要调到 {want} 件，未能连续读清兑换详情，没有购买')
+                if not alike(order.name, good.name):
+                    raise RuntimeError(f'兑换物品与{good.name}不符，没有购买')
+                if order.total != good.price * order.count:
+                    raise RuntimeError(f'兑换 {order.count} 件，总价 {order.total} 与单价不符，没有购买')
+                if order.count == want:
+                    break
+                if order.count != want - 1 or attempt == 2 or recoveries() != before:
+                    raise RuntimeError(f'要调到 {want} 件，实际读到 {order.count} 件，没有购买')
+        def checked_order(previous=None):
+            current = ui.order(self.frame(), task)
+            expected = f'要买{good.name} {count} 件，总价 {cost}'
+            if not current:
+                raise RuntimeError(f'{expected}，未读清兑换详情，没有购买')
+            actual = f'实际读到{current.name} {current.count} 件，总价 {current.total}'
+            if not alike(current.name, good.name) or (current.count, current.total) != (count, cost):
+                raise RuntimeError(f'{expected}，{actual}，没有购买')
+            if previous and (self.gate.resumed or not same(previous.confirm, current.confirm)):
+                raise RuntimeError(f'{actual}，画面中断或确认按钮位置变化，没有购买')
+            return current
+
         journal = self.gateway.journal
         journal.assert_clear()
+        # 加号可能延迟生效。两帧中任何一帧异常就停，不等它重新变对。
+        first = checked_order()
+        task.sleep(.15)
+        latest = checked_order(first)
         plan = ActionPlan('gift', 'gift_buy', 'gift_shop', 'gift_shop_confirm', f'古董币 {coins} → {coins-cost}',
                           mutating=True)
-        token = journal.begin(plan)
+        token = None
+
+        def before_press():
+            nonlocal token
+            self.guard()
+            if self.native.point is not None:
+                checked_order(latest)
+                self.guard()
+                if token is None:
+                    token = journal.begin(plan)
+
         try:
-            self.click('buy', order.confirm)
+            self.native.click_client('gift_buy', latest.confirm, before_press)
             self.wait(lambda frame: ui.received(frame, task), 10, '没看到「已获得」')
             self.act(lambda: self.click('blank', ui.BLANK), lambda frame: ui.coins(frame, task) == coins-cost,
                      '古董币变化不符')
         except Exception as error:
-            journal.mark_uncertain(token, '购买未核验：' + type(error).__name__)
+            if token is not None:
+                journal.mark_uncertain(token, '购买未核验：' + type(error).__name__)
             raise
         journal.confirm(token, plan.expected_effect)
         self.actions += 1
@@ -307,6 +377,17 @@ class GiftRun:
             raise RuntimeError('连续两人没能对话，停止送礼')
         self.missed_talk = True
         self.open_companions()
+
+    def around(self, talk):
+        """沙盘旁传送落在沙盘这边，人站在对面：斜着绕过右边的桌角，读到「对话」就停。
+
+        别的位置传送后就在人旁边。人不在时走这几步，碰到墙和家具就站住。两个键一直按着；断线或读盘就松开，不再接着走。"""
+        away = lambda frame: not self.task.in_world(frame, 'detective')
+        with release_on_reconnect():
+            self.native.run(('w', 'd'), 1.2, self.guard, lambda: away(self.frame()))
+            if not away(self.frame()):
+                self.native.run(('w', 'a'), 2., self.guard, lambda: talk(frame := self.frame()) is not None or away(frame))
+        return self.wait(talk, 2)
 
     def visit(self, name):
         """从同谋页去送礼。没弹出送礼提示或没能对话时记下原因，回到同谋页，返回 None。"""
@@ -330,7 +411,8 @@ class GiftRun:
             self.say(found)
             return None
         self.click('confirm', found)
-        talk = lambda frame: ui.find(frame, task, ui.OPTIONS_AREA, '对话')
+        # 读字的框有时带上图标，左右会差十来像素。只看在哪一行，不然连着两帧总对不上。
+        talk = lambda frame: (point := ui.find(frame, task, ui.OPTIONS_AREA, '对话')) and (0, point[1])
         end, world_since = monotonic() + 60, None
 
         def arrived(frame):
@@ -345,8 +427,17 @@ class GiftRun:
             if now - world_since >= 10:
                 return HOME
 
-        if self.wait(arrived, 60, f'传送后没看到{name}的互动选项') == HOME:
-            return self.miss_talk(name, f'传送后没看到{name}，可能在做任务')
+        while self.wait(arrived, end - monotonic(), f'传送后没看到{name}的互动选项') == HOME:
+            frame = self.frame()
+            if self.gate.resumed or not task.in_world(frame, 'detective'):
+                world_since = None  # 刚好断线或又在读盘：没有选项不算人不在，回到大世界重新等
+                continue
+            near = [text for text, _ in ui.read(frame, task, ui.OPTIONS_AREA)]
+            if near:
+                return self.miss_talk(name, f'传送后没看到{name}，旁边的选项是「{"、".join(near)}」')
+            if not self.around(talk):
+                return self.miss_talk(name, f'传送后没看到{name}，可能在做任务')
+            break
 
         def selected(frame):
             point = talk(frame)
@@ -647,6 +738,10 @@ class GiftModule:
         except RuntimeError as error:
             done = '；' + run.summary() if run and (run.given or run.bought or run.refused) else ''  # 停下前买了、送了什么，谁没送成
             if gateway.journal.has_pending():
+                if run and getattr(gateway.journal, 'auto_file', False) is True:
+                    home = run.retreat_unverified()
+                    if getattr(gateway.journal, 'filed', False) is True:
+                        return result(ModuleStatus.UNCERTAIN, str(error) + done, home)
                 return result(ModuleStatus.UNCERTAIN, f'购买或送礼结果不明，已保留待核记录；{error}' + done)
             return result(ModuleStatus.FAILED, str(error) + done, run is not None and run.retreat())
         finally:

@@ -1,4 +1,4 @@
-"""日志小窗的快捷键：长按 F10 开启，按 F10 结束，F8 关闭或重新打开小窗。
+"""日志小窗的快捷键：长按 F10 开始，按 F10 停止，F8 关闭或重新打开小窗。
 
 只在游戏或助手窗口位于前台时响应；小窗关着时 F10 只用来停止，不开启任务。没有任务在跑时，开启的是最近用过的那项：某个任务，或实时辅助。
 记住本轮按下的 F10，交给任务自己检查，同时停掉实时辅助，避免任务刚停又被接手。"""
@@ -232,11 +232,18 @@ def running_task():
     return task if task is not None and task in executor.onetime_tasks and task.enabled else None
 
 
-def assists():
-    """已开启的实时辅助。常驻任务里还有隐藏的取帧任务，不算。"""
+def cancel_queue():
+    """按 F10 是要全停：排在后面的任务一起取消，不能刚停下又接着跑下一项。"""
     from ok import og
-    return [t for t in getattr(getattr(og, 'executor', None), 'trigger_tasks', None) or ()
-            if t.enabled and getattr(t, 'live_assist', False)]
+    for task in list(og.executor.onetime_task_queue):
+        task.disable()
+
+
+def assists():
+    """已开启的实时辅助。"""
+    from ok import og
+    from src.start_queue import live_on
+    return live_on(getattr(og, 'executor', None))
 
 
 def assisting():
@@ -252,17 +259,21 @@ class Hotkeys:
         self.enabled = enabled  # 小窗是否打开
         self.last = None        # 最近用过的任务；None 表示实时辅助（没打开任何一项时用一键日常）
         self.stopping = False
+        self.stop_feedback = None  # 仅供小窗显示，不参与按键判断
         self.f10_held = False
         self.asked = 0.         # 上次要求开启的时刻，供小窗立刻显示「正在开启」
         self.quick_logic = QuickToggleLogic()
         self.logic = KeyLogic()
 
     def next_task(self):
-        """长按 F10 会开启的任务；None 表示开启实时辅助。"""
+        """长按 F10 会开启的任务；None 表示开启实时辅助。
+
+        开着实时辅助时，继续的是它们，或刚停下的单项任务，不会去开一键日常。"""
         from ok import og
-        if self.last is not None and getattr(self.last, 'visible', True):
-            return self.last
-        if assists():
+        last, live = self.last, assists()
+        if last is not None and getattr(last, 'visible', True) and not (live and type(last).__name__ == DEFAULT_TASK):
+            return last
+        if live:
             return None
         tasks = getattr(getattr(og, 'executor', None), 'onetime_tasks', None) or ()
         return next((t for t in tasks if type(t).__name__ == DEFAULT_TASK), None)
@@ -281,6 +292,8 @@ class Hotkeys:
 
     def opening(self):
         """按过开启、但任务或实时辅助还没真正跑起来。"""
+        if self.stop_feedback and self.asked <= self.stop_feedback[0]:
+            return False
         return bool(self.asked) and time.monotonic()-self.asked < 10 and running_task() is None and not assisting()
 
     def stop_assists(self):
@@ -299,8 +312,11 @@ class Hotkeys:
         down = [bool(win32api.GetAsyncKeyState(k) & 0x8000) for k in (F10, F8)]
         pressed = down[0] and not self.f10_held
         self.f10_held = down[0]
-        if pressed and task is not None:
-            remember_f10(task, started)
+        if pressed and task is not None and remember_f10(task, started):
+            self.stop_feedback = (time.monotonic(), None)
+            # 冲刺中的 Shift 会过滤普通快捷键，已确认的急停仍须暂停任务退出后恢复的辅助。
+            self.stopping = True
+            cancel_queue()
         if any(win32api.GetAsyncKeyState(k) & 0x8000 for k in
                (win32con.VK_CONTROL, win32con.VK_MENU, win32con.VK_SHIFT, win32con.VK_LWIN)):
             down = [False, False]
@@ -328,7 +344,12 @@ class Hotkeys:
             self.last = None
         action = self.logic.step(time.monotonic(), *down, task is not None or waiting, active())
         if action == 'stop' and (task is not None or active()):  # 切到别的程序时按 F10 不影响实时辅助
+            self.stop_feedback = (time.monotonic(), None)
             self.stopping = True
+        elif self.stop_feedback and task is None and not waiting:
+            requested, finished = self.stop_feedback
+            if finished is None:
+                self.stop_feedback = (requested, time.monotonic())
         self.stop_assists()
         if action == 'start':
             if self.enabled():

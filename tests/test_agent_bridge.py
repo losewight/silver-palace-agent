@@ -299,11 +299,19 @@ class AgentBridgeConfigTests(unittest.TestCase):
     def test_gather_task_catalog_aliases_and_pending_scopes(self):
         from src.agent_bridge.catalog import CANONICAL_TASKS
         from src.agent_bridge.config_manager import _TASK_PENDING_SCOPES, filter_blocking_pending
-        self.assertEqual(len(CANONICAL_TASKS), 11)
+        self.assertEqual(len(CANONICAL_TASKS), 13)
         self.assertIn('GatherTask', CANONICAL_TASKS)
+        self.assertIn('HerdTask', CANONICAL_TASKS)
+        self.assertIn('WorkshopRouteTask', CANONICAL_TASKS)
         for alias in ('gather', 'gathertask', '自动采集', '采集'):
             self.assertEqual(resolve_task_name(alias), 'GatherTask')
+        for alias in ('herd', 'herdtask', '自动刷怪', '刷怪'):
+            self.assertEqual(resolve_task_name(alias), 'HerdTask')
+        for alias in ('workshoproute', 'workshoproutetask', 'route', '独立跑图', '跑图'):
+            self.assertEqual(resolve_task_name(alias), 'WorkshopRouteTask')
         self.assertEqual(_TASK_PENDING_SCOPES['GatherTask'], ('daily',))
+        self.assertEqual(_TASK_PENDING_SCOPES['HerdTask'], ('daily',))
+        self.assertEqual(_TASK_PENDING_SCOPES['WorkshopRouteTask'], ('daily',))
         self.assertEqual(_TASK_PENDING_SCOPES['VineTask'], ('vine',))
         # Archivable vine_shop record does not block VineTask (archived on new game per #618/#625),
         # whereas corrupt/unarchivable record (blocks_all_inputs=True) still blocks.
