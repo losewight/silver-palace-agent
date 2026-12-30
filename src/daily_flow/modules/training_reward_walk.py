@@ -67,7 +67,7 @@ def walk_reward(task, native, sample, guard, measure_turn, search, clock, anchor
     start = last_seen = clock()
     previous = Scene()
     pending = None
-    frame = holds = misses = 0
+    frame = holds = misses = flips = 0
     steered = start-turn_rate.SETTLE
     correction = None
 
@@ -78,7 +78,7 @@ def walk_reward(task, native, sample, guard, measure_turn, search, clock, anchor
             raise RuntimeError('接近目标未完成，未继续移动')
         native.view_turn(units, check)
         search.after_turn('turned', aimed=True)
-        pending = previous, units
+        pending = previous, units, walker.sent.reason == '宝箱在身后，掉头对准'
         previous, anchor = Scene(), None
         task.sleep(turn_rate.SETTLE)
 
@@ -97,7 +97,7 @@ def walk_reward(task, native, sample, guard, measure_turn, search, clock, anchor
         return mw.Intent(mw.LOOK, '重测后重新确认宝箱')
 
     def look(walking=False):
-        nonlocal previous, anchor, last_seen, pending, frame, holds, misses, correction
+        nonlocal previous, anchor, last_seen, pending, frame, holds, misses, flips, correction
         guard()
         now = clock()
         view = sample(True)
@@ -146,21 +146,37 @@ def walk_reward(task, native, sample, guard, measure_turn, search, clock, anchor
                 return wait() if walking else recheck()
             correction = None
         if pending:
-            source, units = pending
+            source, units, was_flip = pending
             pending = None
             wanted = units*turn_rate.TURN.value
             actual = None
             if abs(wanted) <= turn_rate.FURTHEST and source.picture is not None and view.picture is not None:
                 actual = turn_rate.turned(source.picture, view.picture)
-            learned = actual is not None and abs(actual) >= 2 and turn_rate.TURN.learn(units, actual)
+            # 小幅实转（< 5 度）若与已校准比例偏差过大，多为起步惯性或测角噪声，不直接改写 TURN.value。
+            stable_sample = actual is not None and (
+                abs(actual) >= 5 or not turn_rate.TURN.known
+                or (abs(actual) >= 2 and abs(actual-wanted) <= max(2., .35*abs(wanted))))
+            learned = stable_sample and turn_rate.TURN.learn(units, actual)
+            before_angle = bearing(source)
             error = abs(mw.wrap(angle-walker.aim))
-            misses = misses+1 if error >= abs(mw.wrap(bearing(source)-walker.aim))-2 else 0
+            misses = misses+1 if error >= abs(mw.wrap(before_angle-walker.aim))-2 else 0
             measured = f'实转 {actual:+.1f} 度' if actual is not None else '转角未量出'
             task.info_set('历练转向诊断', f'预计转 {wanted:+.1f} 度，{measured}，宝箱还偏 {angle:+.1f} 度')
+            # 第三人称镜头绕角色旋转：实转方向正确但画内宝箱同向更偏，说明宝箱落在角色身后、镜头臂内。
+            # 继续同向微调只会把宝箱越甩越远；有界掉头约 160 度即可把宝箱转到角色正前方。
+            delta = mw.wrap(angle-before_angle)
+            if (not source.reward_edge and not walker.detour and not was_flip and flips < 2
+                    and actual is not None and abs(actual) >= 2.5 and actual*wanted > 0
+                    and delta*actual > 0 and abs(delta) >= 4):
+                flips += 1
+                misses = 0
+                flip = copysign(160., angle)
+                task.info_set('历练导航', f'宝箱疑似在身后镜头臂内，掉头 {flip:+.0f} 度重新对准')
+                return walker._turn(flip, '宝箱在身后，掉头对准')
             if misses >= 3:
                 return mw.stop('转向后宝箱仍未靠近正前方')
-            remaining = mw.wrap(bearing(source)-wanted)
-            off = not source.reward_edge and abs(mw.wrap(angle-remaining)) > 12
+            remaining = mw.wrap(before_angle-wanted)
+            off = not was_flip and not source.reward_edge and abs(mw.wrap(angle-remaining)) > 12
             if not learned and (misses or off) and measure_turn:
                 # 两帧相差超过 35 度就比不出来。放大后可能连方向都变了，原地重测，旧图不再授权。
                 return recheck()

@@ -45,8 +45,8 @@ def _button(frame, hit):
         lit = (frame[975:1000, x:x+80, 1] > dark + level*span).mean()
         if lit <= .80:
             return None, f'快速移动按钮亮区只有{lit:.0%}'
-    # 画面过亮时两侧都可能过线。用中值去掉小窗口放大后字边的亮点，再与按钮高亮处比。
-    peak = np.percentile(cv2.medianBlur(price[:, :, 1], 3), 99.9)
+    # 画面过亮时两侧都可能过线。用中值与 99.5 分位去掉小窗口双三次放大后的字边/图标过冲，再与按钮高亮处比。
+    peak = np.percentile(cv2.medianBlur(price[:, :, 1], 3), 99.5)
     if np.percentile(frame[975:1000, 1425:1820, 1], 99) < .99*peak:
         return None, '快速移动按钮变暗'
     label = frame[971:1003, 1578:1678, :3]

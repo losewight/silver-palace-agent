@@ -24,6 +24,7 @@
 
 | 日期 | 维护者 | 基线版本 | 变更摘要 |
 | :--- | :--- | :--- | :--- |
+| 2026-12-30 | Antigravity | `upstream/main` (`3491e58` / `v0.0.41+`) | 完成 L12 修复并实机验收：`training_targets._button` 改 `p99.5` 消 720p 振铃、`training_return` 解耦地图退出、`walk_reward` 小转角学习护栏+相机臂 160° 掉头、`training_run` 续战前补读防抖、`go_home`/`DailyUnifiedTask`/`training_nav` 纳入常规历练结算页自动退出、`reward_cycle` 进场消抖改为按未就绪帧独立计数并补行令复核日志；实机 `20261230_101652_c6e808` + `20261230_102307_c6b570` 验通结算自动退出（2s）→ 历练 1/1 → 漫游 5/5 → 行令纪事 +200 与行录领奖 |
 | 2026-12-29 | Antigravity | `upstream/main` (`3491e58` / `v0.0.41+`) | 完成 L11 CLI-First 收口：备份并移出外部 `ok-sp` MCP（标签 `backup/pre-cli-first-20261229`），新增 `oksp.ps1`、`dev_client.py`、原子 `run`/`plan`（`--wait`/`--auto-launch`/交互式提权）、`TRAINING_DROPS`、`only_modules`/`skip_modules` 与历练短键、`status` brief、`logs --since/--run-id/--max-chars`、`dev probe` 内联 `log_tail` + `1280px WebP` |
 | 2026-12-28 | Antigravity | `upstream/main` (`3491e58` / `v0.0.41+`) | `docs(ssot)` 文档收口：确立 `.agents/skills/ok-sp-automation/SKILL.md` 为唯一权威文档（覆盖使用与维护），`AGENTS.md`/`CLAUDE.md`/`.github/copilot-instructions.md` 与全局 `.claude` Skill 改为极简存根，`context/*` 去重并同步 11 任务基线 |
 | 2026-12-28 | Antigravity | `upstream/main` (`3491e58` / `v0.0.41+`) | 合并提交 `64f97f1`（`merge/upstream-v0041`）：同步上游 63 commits（22 冲突 / 44 块，新增 `GatherTask` 等），校验模板 380/380 一致、`test_pr_recheck` 35/35 OK，完成 10 处合并缺陷定向修复并记录 3 处既有非合并差异 |
@@ -37,5 +38,4 @@
 | 2026-12-27 | Antigravity + Claude Code | `upstream/main` (`813e9da`) + L1/L5/L6~L9 | 完成 L9 红藤全面提速（`mc_solver` 剪枝快路径、`DeckTracker` 03/06、`快速连选多张牌` 与二倍速）；43 组 `test_vine*`（803 测 0 失败） |
 | 2026-12-27 | Antigravity | `upstream/main` (`813e9da`) + L1/L5/L6~L8 | 完成 L8 旅馆登记页自动回大厅换层级 + `自动续打下一难度` 与边界加固；16 组 499 测全绿；新增 MCP 缓存陷阱提示 |
 | 2026-12-27 | Claude | `upstream/main` (`813e9da`) + L1/L5/L6/L7 | 旅馆三层级推进：窃语与秘辛 I/II（修复 L7 `_tier_title` 窄裁区补读）与摩登时代 I/II 12/12 通关，零体力无待核验 |
-| 2026-12-27 | Claude | `upstream/main` (`813e9da`) + L1/L5/L6 | 实机收尾：06 库拉蒂免费模式 3/3 全通；旅馆辉煌岁月 `最高` 仍为 III（12/12 + 每周报酬），零体力 |
-| 2026-12-26 | Claude | `upstream/main` (`813e9da`) + L1/L5/L6 | L6 实机验证 06 库拉蒂：`thrown_gone(copies=2)` / `_deck_copies()` 通过第 1 关 12/12（`PROMPT_FLOOR` 随后于 `merge 134f325` 恢复 `0.50`）（更早条目见 `git log`） |
+| 2026-12-27 | Claude | `upstream/main` (`813e9da`) + L1/L5/L6 | 实机收尾：06 库拉蒂免费模式 3/3 全通；旅馆辉煌岁月 `最高` 仍为 III（12/12 + 每周报酬），零体力（更早条目见 `git log`） |

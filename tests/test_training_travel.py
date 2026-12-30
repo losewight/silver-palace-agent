@@ -96,6 +96,21 @@ class TravelTest(TestCase):
             with self.subTest(size=size):
                 self.assertEqual(self.read(cv2.convertScaleAbs(self.frame, alpha=.7)).page, 'travel')
 
+    def test_720p_price_ringing_spike_does_not_reject_bright_button(self):
+        self.travel()
+        # 复现 1280×720 实机双三次放大后标价白字/精力图标极少像素过冲至 253+，按钮金底保持 ~242 的场景。
+        self.frame[961:1013, 1420:1838] = 180, 242, 245
+        for name in ('travel', 'direct_left', 'direct_right'):
+            self.plant(name)
+        self.frame[904:909, 1660:1665] = 255, 255, 255
+        self.native.size = (1280, 720)
+        self.assertEqual(self.read(self.frame).page, 'travel')
+        dim = self.frame.copy()
+        dim[960:1014, 1410:1840] = cv2.convertScaleAbs(dim[960:1014, 1410:1840], alpha=.9)
+        view = self.read(dim)
+        self.assertEqual(view.page, 'unknown')
+        self.assertIn('按钮变暗', view.detail)
+
     def test_other_actions_block_even_a_partly_visible_travel_button(self):
         self.travel()
         for name in ('nearby', 'track'):

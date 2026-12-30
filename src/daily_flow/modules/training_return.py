@@ -59,7 +59,12 @@ def recognize(frame, task, features, hit):
             if nearby and track and not hit('training_travel', 1490, 932, 1793, 1035, .84):
                 return 'map', None
             return None
-        return ('map', None) if training_targets.direct(frame, hit) else None
+        if (training_targets.direct(frame, hit)
+                or (hit('training_travel', 1490, 932, 1793, 1035, .84)
+                    and hit('training_direct_left', 1385, 943, 1496, 1040, .78)
+                    and hit('training_direct_right', 1755, 942, 1888, 1040, .78))):
+            return 'map', None
+        return None
 
     if training_run.locked_detail(frame, hit):
         return 'detail', None

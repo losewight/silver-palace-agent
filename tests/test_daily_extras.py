@@ -513,6 +513,59 @@ class HomeTests(unittest.TestCase):
                  patch.object(go_home, '_ocr_boxes', return_value=[(word, at, None) for word, at in words]):
                 self.assertEqual(go_home.leave_button(object(), None), want)
 
+    def test_training_result_exit_requires_all_four_anchors_and_leaves_even_when_leave_false(self):
+        from src.daily_flow.modules import go_home
+        frame = NS(shape=(1080, 1920, 3))
+        ok_buttons = [('退出历练', (705, 989), None), ('再来一次', (1213, 988), None)]
+        ok_headers = [('历练成功', (959, 242), None), ('获得', (959, 286), None)]
+
+        def fake_ocr(f, task, l, t, r, b, **kw):
+            return ok_buttons if (l, t, r, b) == go_home.BUTTONS else ok_headers
+
+        with patch.object(go_home, '_ocr_boxes', side_effect=fake_ocr):
+            self.assertEqual(go_home.training_result_exit(frame, None), (705, 989))
+        self.assertIsNone(go_home.training_result_exit(object(), None))
+
+        for bad_buttons, bad_headers in (
+                ([('退出历练', (705, 989), None)], ok_headers),
+                ([('再来一次', (705, 989), None), ('退出历练', (1213, 988), None)], ok_headers),
+                ([*ok_buttons, ('领取奖励', (1400, 988), None)], ok_headers),
+                (ok_buttons, [('历练成功', (959, 242), None)]),
+                (ok_buttons, [('获得', (959, 286), None)])):
+            with patch.object(go_home, '_ocr_boxes',
+                              side_effect=lambda f, task, l, t, r, b, **kw: bad_buttons if (l, t, r, b) == go_home.BUTTONS else bad_headers):
+                self.assertIsNone(go_home.training_result_exit(frame, None))
+
+        # 常规历练结算页奖励已领取，即使 leave=False 也允许安全点「退出历练」回到大世界。
+        now, sent = [go_home.TRAINING_RESULT], []
+
+        class TrainingHome(go_home.HomeRun):
+            def __init__(self):
+                self.native = NS(send_reward_esc=lambda guard: sent.append('Esc'))
+                self.leave = False
+                self.task, self.exit = None, (705, 989)
+
+            def guard(self):
+                pass
+
+            def click(self, name, point):
+                sent.append((now[0], point))
+                now[0] = go_home.HOME
+
+            def wait(self, check, seconds, missing=None):
+                return check(now[0])
+
+            def act(self, action, still, check, missing, *, seconds=12.):
+                action()
+                return check(now[0])
+
+            def place(self, f):
+                return f
+
+        TrainingHome().run()
+        self.assertEqual(sent, [(go_home.TRAINING_RESULT, (705, 989))])
+        self.assertEqual(now[0], go_home.HOME)
+
     def test_unknown_or_stuck_pages_are_not_clicked_through(self):
         self.assertEqual(self.run_home(None, {}), ([], '没有认出能退回大世界的画面'))
         page = ('close', '咖啡工坊')

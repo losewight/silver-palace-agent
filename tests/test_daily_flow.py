@@ -725,6 +725,16 @@ class DailyUnifiedTaskGuardTests(unittest.TestCase):
                     with self.assertRaises(exc_type):
                         task._leave_known_page(None, None, None)
 
+    def test_leave_known_page_exits_training_result_screen(self):
+        from src.daily_flow.modules import go_home
+        task = self.task_without_init()
+        task.next_frame = lambda: SimpleNamespace(shape=(1080, 1920, 3))
+        runner = SimpleNamespace(place=Mock(return_value=go_home.TRAINING_RESULT), run=Mock())
+        with patch.object(go_home, 'HomeRun', return_value=runner):
+            task._leave_known_page(None, None, None)
+        runner.run.assert_called_once()
+        task.info_set.assert_called_with('自动返回', '检测到 历练结算页，先退出历练回到大世界')
+
     def test_ensure_home_reraises_latched_hard_stop_and_cleans_monitor(self):
         from src.daily_flow.window_retry import INTERRUPTIONS
         INTERRUPTIONS.clear()

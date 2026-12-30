@@ -569,14 +569,58 @@ class TrainingRunTest(unittest.TestCase):
         import numpy as np
         frame=np.zeros((1080,1920,3),np.uint8)
         frame[978:1005,1092:1133,:]=215
-        with patch.object(tr,'read_region_words',side_effect=[('再来一次',),('消耗:', '-30')]):
-            self.assertEqual(tr._retry_cta(frame,self.task),((1214,989),30))
-        with patch.object(tr,'read_region_words',side_effect=[('再来一次',),('消耗:', '60')]):
-            self.assertEqual(tr._retry_cta(frame,self.task),(None,None))
+        for fee in (('消耗:', '-30'), ('消耗:', '·30'), ('消耗:', 'x30'), ('消耗:30',)):
+            with self.subTest(fee=fee), patch.object(tr,'read_region_words',side_effect=[('再来一次',), fee]):
+                self.assertEqual(tr._retry_cta(frame,self.task),((1214,989),30))
+        for bad in (('消耗:', '60'), ('消耗:', '130'), ('消耗:', '230')):
+            with self.subTest(bad=bad), patch.object(tr,'read_region_words',side_effect=[('再来一次',), bad]):
+                self.assertEqual(tr._retry_cta(frame,self.task),(None,None))
         frame[:]=0
         with patch.object(tr,'read_region_words') as read:
             self.assertEqual(tr._retry_cta(frame,self.task),(None,None))
         read.assert_not_called()
+
+    def test_retry_precheck_recovers_single_frame_flicker_and_logs_real_change(self):
+        base = tr.Scene('result', (707, 987), double_badge=True, retry_point=(1214, 989), retry_label_cost=30)
+        jittered = tr.Scene('result', (708, 988), double_badge=True, retry_point=(1214, 989), retry_label_cost=30)
+        self.assertTrue(tr._same_retry_result(base, jittered))
+        self.assertFalse(tr._same_retry_result(base, tr.Scene('result', (707, 987), double_badge=True)))
+
+        # 结算页单帧流光抖动（retry_point 暂丢）后，连续两帧恢复一致即可正常点击「再来一次」。
+        def run_case(after_confirm):
+            self.moves.clear()
+            self.task.info_set.reset_mock()
+            receipt = tr.TrainingReceipt()
+            seq = iter([
+                tr.Scene('battle'), tr.Scene('battle'),
+                tr.Scene('reward_prompt'), tr.Scene('reward_prompt'), tr.Scene('reward_prompt'),
+                tr.Scene('double', (1131, 762), 110, alternate=(1314, 477)),
+                tr.Scene('double', (1131, 762), 110, alternate=(1314, 477)),
+                tr.Scene('double', (1131, 762), 110, alternate=(1314, 477)),
+                base, base,
+                *after_confirm,
+                tr.Scene('battle'), tr.Scene('battle'),
+            ])
+            native = SimpleNamespace(
+                click_client=lambda name, point, check: (check(), self.moves.append(name)),
+                activity_keys=lambda keys, secs, check, **kw: (check(), self.moves.append(keys[0])),
+            )
+            with patch.object(tr.combat, 'run_combat', return_value='done'):
+                return tr.execute(
+                    self.task, native, SimpleNamespace(assert_valid=lambda: None), self.journal,
+                    lambda reward=False: next(seq), lambda: None,
+                    receipt=receipt, expected_energy=110, from_restart=True, retry_next=True, auto_rate=True,
+                )
+
+        msg = run_case([tr.Scene(), jittered, base])
+        self.assertIn('再来一次', msg)
+        self.assertEqual(self.moves.count('training_retry'), 1)
+
+        # 页面真正变化（离开结算页）时立即停止并记录差异，不点击「再来一次」。
+        with self.assertRaisesRegex(RuntimeError, '再来一次按钮或结算页已变化'):
+            run_case([tr.Scene('world')])
+        self.assertEqual(self.moves.count('training_retry'), 0)
+        self.assertTrue(any('结算页续战复核不一致' in str(c) for c in self.task.info_set.call_args_list))
 
     def test_one_round_only_and_no_second_payment(self):
         result = self.play(tr.Scene('list',(872,458),240))

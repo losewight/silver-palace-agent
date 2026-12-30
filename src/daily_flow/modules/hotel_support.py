@@ -45,6 +45,9 @@ def read(frame):
         return len(bars), fill
 
 
+ABSENT_RESET = 2.7  # 超时时轮盘不可读且跨过充能空窗（如 1→0 键帽消失）后再可读，视为上次已消耗
+
+
 class Support:
     """同一房间重新接管时保留顺序和失败次数。只有看到消耗才轮到下一位，换了房间接着上一间轮。"""
 
@@ -53,26 +56,41 @@ class Support:
         self.enabled = config.get(AUTO, True) is True and order in ORDERS
         self.keys = order[0] if order in ORDERS[1:] else before.keys if before else '234'
         self.count = self.misses = 0
-        self.pending = None
+        self.pending = self._gap = None
         self.last = -1.
+
+    def _count_miss(self, task):
+        self.misses += 1
+        if self.misses == 2:
+            self.enabled = False
+            task.log_info('连续两次没看到轮盘能量下降，这间房不再放支援技。')
 
     def observe(self, task, now, reading):
         if self.pending is not None:
             level, fill = self.pending
             if now - self.last > 1.2:
                 self.pending = None
-                self.misses += 1
-                if self.misses == 2:
-                    self.enabled = False
-                    task.log_info('连续两次没看到轮盘能量下降，这间房不再放支援技。')
+                if reading is None:
+                    # 1→0 耗尽时键帽可能同步消失导致 read() 返回 None，先挂起等下一帧可读读数再裁决。
+                    self._gap = (level, fill, self.last)
+                else:
+                    self._count_miss(task)
             elif reading and (reading[0] < level or reading[1] < fill - .25):
                 self.pending = None
                 self.misses = 0
                 self.keys = self.keys[1:] + self.keys[0]
+        elif self._gap is not None and reading is not None:
+            level, fill, sent_at = self._gap
+            self._gap = None
+            if reading[0] < level or reading[1] < fill - .25 or now - sent_at >= ABSENT_RESET:
+                self.misses = 0
+                self.keys = self.keys[1:] + self.keys[0]
+            else:
+                self._count_miss(task)
         if self.enabled and not self.pending and reading and reading[0] and now - self.last >= 1.:
             return self.keys[0]
 
     def sent(self, task, now, reading):
-        self.last, self.pending = now, reading
+        self.last, self.pending, self._gap = now, reading, None
         self.count += 1
         task.info_set('支援技次数', self.count)

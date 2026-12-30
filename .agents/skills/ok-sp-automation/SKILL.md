@@ -40,7 +40,7 @@ description: >-
 | **极简预检（<800B）** | `.\oksp.ps1 status`（含历史报告/错图加 `--full`） |
 | **任务与副本掉落目录** | `.\oksp.ps1 catalog --summary`（含 `training_drops`；单任务 `--task <name> [--verbose]`） |
 | **一键日常 + 清空体力** | `.\oksp.ps1 run daily --all-dungeons 英雄的道路 --spend-energy --timeout 1200` |
-| **日常跳过/仅跑指定模块** | `.\oksp.ps1 run daily --skip estate,assist --all-dungeons 英雄的道路 --spend-energy` / `.\oksp.ps1 run daily --only roam --timeout 180` |
+| **日常跳过/仅跑指定模块** | `.\oksp.ps1 run daily --skip "estate,assist" --all-dungeons 英雄的道路 --spend-energy` / `.\oksp.ps1 run daily --only roam --timeout 180` |
 | **单本固定倍率刷历练** | `.\oksp.ps1 run training --dungeon 英雄的道路 --rate 2x --rounds 4 --spend-energy`（自动算预算 240、关 `use_goal`） |
 | **消费预览 / 硬上限保护** | 加 `--dry-run` 只预检；或加 `--max-energy 240`（超限、有 `warnings` 或无上界 `全部消耗` 计划均直接拦截） |
 | **多步串联（零转义 stdin）** | `'[{"task":"training","overrides":{"dungeon":"英雄的道路","rate":"2x","rounds":4,"spend_energy":true}},{"task":"daily","overrides":{"only_modules":["roam"],"timeout":180}}]' \| .\oksp.ps1 plan --stdin` |
@@ -52,6 +52,7 @@ description: >-
 > **`dev probe` 约定**：`self` 为 `BaseTask`（常用 `self.frame`、`self.ocr()`、`get_task('<task_id>')`，其中 `<task_id>` 取自 `dev tasks`，如 `src.tasks.TrainingTask.TrainingTask`）。**最后一行表达式 `repr` 直接写入 `result`，且 `print()` 日志自动内联在 `log_tail`**（无需再单独 `read_file(run.log)`）；加 `--capture` 同轮顺手保存 `1280px WebP` 并返路径。
 
 **高频任务注意点（`v0.0.41+` 基线）**：
+- `run` 执行 `DailyUnifiedTask` / `TrainingTask` 时，若未显式传 `--spend-energy`（或在 `--set`/`--json` 中指定），默认强制关闭 `允许消耗精力领奖`（防误继承本地配置里的 `true`）；`--dry-run` 仅作预检始终返回退出码 `0`（以 JSON 的 `would_start` 判读是否放行），真实执行触发护栏时返回 `2`。
 - `run` 和 `plan` 未显式传 `--wait-timeout` 时，默认 `900s`；若步骤内显式传了 `--timeout`，会自动抬高为 `max(900, sum(step timeouts) + 120)` 秒（上限 `7200s`）。
 - `DailyUnifiedTask`：`仅显示当前危情等级所需材料` 默认 `True`（**会同步改游戏内设置且结束后不改回**）；传 `all_dungeons`/`dungeon` 时自动关闭 `按培养目标选副本`（`use_goal: false`）。
 - `TrainingTask`：仅支持固定倍率 `1x`/`2x`（不支持 `auto`）；传 `rounds` 且未传 `budget` 时自动按倍率推算预算。

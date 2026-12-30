@@ -312,8 +312,8 @@ class DailyUnifiedTask(BaseSPTask):
             shared.check(self.config)
 
     def _leave_known_page(self, native, lease, journal):
-        """若启动时停在旅馆大厅等已知带标题/叉号的页面，安全退回大世界；未知页或结算页绝不盲按。"""
-        from src.daily_flow.modules.go_home import HomeRun
+        """若启动时停在旅馆大厅等已知带标题/叉号页面，或常规历练已领奖结算页，安全退回大世界；未知页或未领结算页绝不盲按。"""
+        from src.daily_flow.modules.go_home import HomeRun, TRAINING_RESULT
         from src.resolution import normalize_frame
         try:
             frame = normalize_frame(self.next_frame())
@@ -330,12 +330,15 @@ class DailyUnifiedTask(BaseSPTask):
             raise
         except Exception:
             return
-        # 仅当当前明确处于 (button_kind, title) 形式的已知子页面或主菜单第二页时才执行安全返回。
+        # 仅当当前明确处于 (button_kind, title) 形式的已知子页面、主菜单第二页或常规历练已领奖结算页时才执行安全返回。
         if isinstance(place, tuple) and len(place) == 2:
             self.info_set('自动返回', f'检测到 {place[1]}，先退回大世界')
             runner.run()
         elif place == 'reward_menu' and runner._menu_second(frame):
             self.info_set('自动返回', '检测到 主菜单第二页，先退回大世界')
+            runner.run()
+        elif place == TRAINING_RESULT:
+            self.info_set('自动返回', '检测到 历练结算页，先退出历练回到大世界')
             runner.run()
 
     def _ensure_home_before_daily(self, journal):

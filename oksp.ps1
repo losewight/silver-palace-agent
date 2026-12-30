@@ -11,11 +11,19 @@ $prevEnc = $global:OutputEncoding
 $global:OutputEncoding = New-Object System.Text.UTF8Encoding($false)
 $ErrorActionPreference = 'Continue'
 try {
-    $wantsStdin = [bool]($args | Where-Object { $_ -eq '--stdin' -or $_ -eq '-' -or $_ -eq '--json=-' })
+    $cliArgs = @()
+    foreach ($a in $args) {
+        if ($a -is [System.Array]) {
+            $cliArgs += ($a -join ',')
+        } else {
+            $cliArgs += $a
+        }
+    }
+    $wantsStdin = [bool]($cliArgs | Where-Object { $_ -eq '--stdin' -or $_ -eq '-' -or $_ -eq '--json=-' })
     if ($MyInvocation.ExpectingInput -and $wantsStdin) {
-        $input | & $py -X utf8 $runner @args
+        $input | & $py -X utf8 $runner @cliArgs
     } else {
-        & $py -X utf8 $runner @args
+        & $py -X utf8 $runner @cliArgs
     }
     exit $LASTEXITCODE
 } finally {

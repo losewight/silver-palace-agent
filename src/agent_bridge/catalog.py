@@ -5,7 +5,9 @@ each registered MANUAL_TASKS class so upstream merges never cause schema drift.
 """
 from __future__ import annotations
 
+import contextlib
 from copy import deepcopy
+import logging
 import threading
 from typing import Any
 
@@ -264,14 +266,42 @@ def _build_field_schema(key: str, default: Any, ct: dict[str, Any] | None) -> di
     return {'type': 'any', 'default': default}
 
 
+@contextlib.contextmanager
+def _quiet_ok_logger():
+    """Suppress ok-script INFO/DEBUG startup noise during live task schema introspection."""
+    ok_logger = logging.getLogger('ok')
+    tid = threading.get_ident()
+
+    class _ThreadQuietFilter(logging.Filter):
+        def filter(self, record: logging.LogRecord) -> bool:
+            return record.thread != tid or record.levelno >= logging.ERROR
+
+    quiet_filter = _ThreadQuietFilter()
+    added_null: logging.Handler | None = None
+    prev_propagate = ok_logger.propagate
+    if not ok_logger.handlers:
+        # Prevent ok.util.logger._ensure_default_console_logger() from binding a permanent
+        # StreamHandler to the temporarily redirected sys.stdout (sys.stderr).
+        added_null = logging.NullHandler()
+        ok_logger.addHandler(added_null)
+        ok_logger.propagate = False
+    ok_logger.addFilter(quiet_filter)
+    try:
+        yield
+    finally:
+        ok_logger.removeFilter(quiet_filter)
+        if added_null is not None:
+            ok_logger.removeHandler(added_null)
+            ok_logger.propagate = prev_propagate
+
+
 def _introspect_task_schema(canonical: str, *, include_descriptions: bool = False) -> dict[str, Any]:
     """Instantiate a registered task class with stubs to read its live schema (lazy import)."""
-    import contextlib
     import importlib
     import sys
 
     mod_name, cls_name = _TASK_ENTRY_MAP[canonical]
-    with contextlib.redirect_stdout(sys.stderr):
+    with contextlib.redirect_stdout(sys.stderr), _quiet_ok_logger():
         mod = importlib.import_module(mod_name)
         cls = getattr(mod, cls_name)
         instance = cls(_CatalogExecStub(), _CatalogAppStub())

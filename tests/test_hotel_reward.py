@@ -493,6 +493,32 @@ class RoundTests(TestCase):
         self.assertIn(short, message)
         self.assertEqual((actions[-1], self.receipt.left), ('f', False))
 
+    def test_too_little_energy_still_collects_free_rewards(self):
+        """精力不够跳过宝箱后仍不算完整一轮，但退房后的免费奖励（每周报酬/积分兑换）照常检查领取。"""
+        scene, room, case = flows.scene, (12, 12), flows.HotelFlowTests()
+        receipt, real = HotelRound(collect_free=True), hotel.run_hotel
+        short = '精力 59 不够单倍领取的 60，未领取住宿激励'
+        collect = Mock(return_value='积分兑换已领取')
+        with patch.object(hotel, 'run_hotel', lambda *a: real(*a, receipt)), \
+             patch.object(hotel.hotel_free, 'collect', collect), \
+             patch.object(special, 'reward_interact_action', side_effect=lambda f, *a, **k: (
+                 ('领取宝箱奖励', 'f') if f[0] == 'chest' else None)), \
+             patch.object(special, 'checkout_prompt', side_effect=lambda f, *a: f[0] in ('chest', 'check')), \
+             patch.object(special, 'reward_hud_visible', side_effect=lambda f, *a: f[0] == 'chest'), \
+             patch.object(special, 'checkout_action', side_effect=lambda f, *a, **k: f[0] == 'check' and ('退房离店', 'f')), \
+             patch.object(special, 'summary_exit', side_effect=lambda f, *a: f[0] == 'end' and special.SUMMARY_EXIT), \
+             patch.object(hotel.hotel_reward, 'popup', side_effect=lambda f, *a: f[0] == 'popup'), \
+             patch.object(hotel.hotel_reward, 'claim_once', after_popup((None, short))), \
+             patch.object(hotel.hotel_reward, 'decline', return_value=True):
+            message, _ = case.simulate(
+                [scene('start', room, 'I'), scene('battle'), scene('chest', room, 'I'), scene('popup'),
+                 scene('check', room, 'I'), scene('end'), scene('unknown'), scene('register')],
+                config={special.CFG_CLAIM_REWARD: True})
+        collect.assert_called_once()
+        self.assertEqual((receipt.left, receipt.complete, receipt.next_tier), (True, False, None))
+        self.assertIn(short, message)
+        self.assertIn('积分兑换已领取', message)
+
     def test_refused_or_unclear_claim_stops_the_round(self):
         pages = [('battle', None), ('chest', 1), ('popup', None), ('seen', 1), *self.QUIT]
         message, actions = self.play(pages, claimed=(0, '住宿激励的倍率、费用或精力没有核对上，未领取，请手动处理'))

@@ -135,3 +135,19 @@ class ReturnTests(TestCase):
             names.add(name)
             self.assertIsNone(view())
             names.remove(name)
+
+    def test_dimmed_travel_map_still_recognizes_map_for_escape(self):
+        frame = np.full((1080, 1920, 3), 44, dtype=np.uint8)
+        hits = {'training_travel_cost', 'training_travel', 'training_direct_left', 'training_direct_right'}
+
+        def hit(name, *args):
+            return (1620, 986) if name in hits else None
+
+        with patch.object(training_return.training_targets, 'direct', return_value=None):
+            self.assertEqual(training_return.recognize(frame, self.task, None, hit), ('map', None))
+            for missing in ('training_travel', 'training_direct_left', 'training_direct_right'):
+                hits.remove(missing)
+                self.assertIsNone(training_return.recognize(frame, self.task, None, hit))
+                hits.add(missing)
+            hits.add('training_nearby')
+            self.assertIsNone(training_return.recognize(frame, self.task, None, hit))

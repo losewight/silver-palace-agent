@@ -171,7 +171,7 @@ class RewardModule:
         def stable(predicate, budget=12, same=None, equal=matches):
             previous = None
             progress.rechecks, progress.budget = 0, budget
-            matched = other = on_same = 0
+            matched = other = on_same = settling = 0
             for attempt in range(budget):
                 view = sample()
                 if isinstance(read, NativeReader) and read.gate.resumed:
@@ -180,9 +180,13 @@ class RewardModule:
                 if pc:
                     task.info_set('当前页面', view.page)
                 # 进场动画中能先看到侧栏，卡片状态稍后才会稳定。
-                if (pc and attempt < 9 and
-                        ((view.page == EVENTS and view.payload in (('unknown',), ('other',))) or
-                         (self.mode == 'detective' and view.payload[:1] == ('unknown',)))):
+                # 只按实际见到未就绪页的帧数计数（并保留末尾至少 2 帧确认窗口），避免前置加载/过场帧耗尽消抖窗口。
+                is_settling = (
+                    (view.page == EVENTS and view.payload in (('unknown',), ('other',)))
+                    or (self.mode == 'detective' and view.payload[:1] == ('unknown',))
+                )
+                if pc and is_settling and settling < 9 and attempt < budget - 2:
+                    settling += 1
                     previous = None
                 elif predicate(view):
                     matched += 1
@@ -200,6 +204,11 @@ class RewardModule:
                 raise UnstableEvidence(f'{view.payload[0]}页没看清，没有领取')
             if not staged:
                 raise UnstableEvidence('未取得连续一致的页面证据')
+            if callable(getattr(task, 'log_info', None)):
+                task.log_info(
+                    f'detective_unstable matched={matched}/{budget} other={other} on_same={on_same} '
+                    f'last={view.page} payload={view.payload} targets={[(t.key, t.point) for t in view.targets]}'
+                )
             raise UnstableEvidence('预期页面持续出现但读数不稳定' if matched == budget else
                             '预期页面闪现但未连续两帧一致' if matched else
                             '预期页面状态变化，与提交前确认不一致' if other and on_same == other else
@@ -262,6 +271,11 @@ class RewardModule:
                               and not gateway.journal.has_pending())
                     if not unsent:
                         raise
+                    if callable(getattr(task, 'log_info', None)):
+                        task.log_info(
+                            f'detective_presend_diff key={key} before=({before.page},{before.payload},{[(t.key, t.point) for t in before.targets]}) '
+                            f'fresh=({seen[0].page},{seen[0].payload},{[(t.key, t.point) for t in seen[0].targets]})'
+                        )
                     progress.rejected += 1
                     if attempt == retries:
                         raise FlowError(f'提交前复读与已确认页面不一致 {progress.rejected} 次，未发送') from error

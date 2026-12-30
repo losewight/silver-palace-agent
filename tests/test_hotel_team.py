@@ -310,7 +310,7 @@ class PickingTests(unittest.TestCase):
 
 
 class FlowTests(unittest.TestCase):
-    def run_flow(self, page, config, *, lag=0., after=lambda page, where: None):
+    def run_flow(self, page, config, *, lag=0., after=lambda page, where: None, button=hotel_entry.NO_TEAM):
         """从登记页开始：没配队 → 选人页 → 登记 → 进第一间。
 
         lag 是点击多少秒后页面才有反应；after 在选人页每次点击后调用，用来让页面自己变样。"""
@@ -358,7 +358,7 @@ class FlowTests(unittest.TestCase):
               patch.object(roster, '_read', side_effect=lambda *a: page.text(*a) if where[0] != 'room' else ()),
               patch.object(roster, 'is_roster_page', side_effect=lambda *a: where[0] == 'roster'),
               patch.object(hotel_entry, 'entry_action', side_effect=lambda *a:
-                           (hotel_entry.NO_TEAM + 'III', (1518, 988)) if where[0] == 'tier' else None),
+                           (button + 'III', (1518, 988)) if where[0] == 'tier' else None),
               patch.object(hotel.hotel_door, 'room_evidence', side_effect=lambda *a:
                            ((1, 12), 'III') if where[0] == 'room' else (None, None)),
               patch.object(hotel.hotel_special, 'stop_reason', side_effect=lambda *a: '停止' if where[0] == 'room' else None)):
@@ -435,6 +435,13 @@ class FlowTests(unittest.TestCase):
         said, clicks = self.run_flow(Page(), {roster.CFG_AUTO_ROSTER: False})
         self.assertIn('难度 III 还没有配队，「旅馆自动选人」又是关着的', said)
         self.assertEqual(clicks, [])
+
+    def test_reward_not_picked_names_the_reason_and_clicks_nothing(self):
+        """住宿激励里有两样要玩家自己挑，没挑过时进不去：不替玩家选，也不当成没配队。"""
+        for auto in (True, False):
+            said, clicks = self.run_flow(Page(), {roster.CFG_AUTO_ROSTER: auto}, button=hotel_entry.NO_REWARD)
+            self.assertEqual((said, clicks), ('难度 III 的「自选奖励」还没挑。请先在游戏里挑好，再启动。', []))
+            self.assertLess(self.seconds, 5)
 
 
 class TeamMemoryTests(unittest.TestCase):

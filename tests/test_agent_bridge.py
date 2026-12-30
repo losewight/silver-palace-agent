@@ -1853,6 +1853,124 @@ class CliFirstBridgeTests(unittest.TestCase):
             self.assertIn('ok_sp_version', payload)
             self.assertTrue(payload.get('brief'))
 
+    def test_cli_ergonomics_fixes_comma_args_free_default_pretty_and_quiet_stderr(self):
+        import io
+        import subprocess
+        import sys
+        from contextlib import redirect_stdout
+        from unittest.mock import patch
+        from src.agent_bridge import runner
+
+        repo_root = Path(__file__).resolve().parents[1]
+
+        # 1. run defaults to free mode even if saved TrainingTask.json has 允许消耗精力领奖=True.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / 'configs').mkdir()
+            (root / 'configs' / 'TrainingTask.json').write_text(
+                json.dumps({'允许消耗精力领奖': True, '领取倍率': '双倍（60精力）'}, ensure_ascii=False),
+                encoding='utf-8',
+            )
+            with patch.object(runner, 'WORKING_DIR', root), \
+                 patch.object(runner, 'list_oksp_processes', return_value=[]):
+                buf_free = io.StringIO()
+                with redirect_stdout(buf_free):
+                    rc_free = runner.main(['run', 'training', '--dungeon', '英雄的道路', '--rate', '2x', '--rounds', '4', '--dry-run'])
+                self.assertEqual(rc_free, 0)
+                free_out = json.loads(buf_free.getvalue())
+                self.assertEqual(free_out['total_max_energy'], 0)
+                self.assertFalse(free_out['steps'][0]['diff']['允许消耗精力领奖']['after'])
+                self.assertTrue(any('未授权消耗精力' in w for w in free_out['warnings']))
+
+                # Explicit --spend-energy or --set still enables spending.
+                buf_paid = io.StringIO()
+                with redirect_stdout(buf_paid):
+                    rc_paid = runner.main(['run', 'training', '--dungeon', '英雄的道路', '--rate', '2x', '--rounds', '4', '--spend-energy', '--dry-run'])
+                self.assertEqual(rc_paid, 0)
+                paid_out = json.loads(buf_paid.getvalue())
+                self.assertEqual(paid_out['total_max_energy'], 240)
+                self.assertEqual(paid_out['warnings'], [])
+
+                buf_set = io.StringIO()
+                with redirect_stdout(buf_set):
+                    rc_set = runner.main(['run', 'training', '--dungeon', '英雄的道路', '--rate', '2x', '--rounds', '4', '--set', '允许消耗精力领奖=true', '--dry-run'])
+                self.assertEqual(rc_set, 0)
+                self.assertEqual(json.loads(buf_set.getvalue())['total_max_energy'], 240)
+
+                # plan preview flags inherited_spend_energy without breaking saved-config workflows.
+                rc_p, plan_out = runner._execute_plan_command(
+                    root,
+                    [{'task': 'training', 'overrides': {'dungeon': '英雄的道路', 'rate': '2x', 'rounds': 2}}],
+                    dry_run=True,
+                )
+                self.assertEqual(rc_p, 0)
+                self.assertTrue(plan_out['steps'][0].get('inherited_spend_energy'))
+                self.assertEqual(plan_out['total_max_energy'], 120)
+
+                # --pretty works both before and after subcommands.
+                buf_after = io.StringIO()
+                with redirect_stdout(buf_after):
+                    rc_after = runner.main(['config-get', '--task', 'TrainingTask', '--no-estimate', '--pretty'])
+                self.assertEqual(rc_after, 0)
+                self.assertGreater(buf_after.getvalue().count('\n'), 1)
+
+                buf_before = io.StringIO()
+                with redirect_stdout(buf_before):
+                    rc_before = runner.main(['--pretty', 'config-get', '--task', 'TrainingTask', '--no-estimate'])
+                self.assertEqual(rc_before, 0)
+                self.assertEqual(buf_after.getvalue(), buf_before.getvalue())
+
+        # 2. read_logs reports truncated_by='max_chars' when char-capped.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / 'logs').mkdir()
+            (root / 'logs' / 'ok-script.log').write_text(
+                '\n'.join(f'2026-12-30 08:00:{i:02d},000 INFO T line {i} ' + ('x' * 100) for i in range(10)),
+                encoding='utf-8',
+            )
+            res = runner.read_logs(root, lines=10, max_chars=250)
+            self.assertTrue(res['truncated'])
+            self.assertEqual(res.get('truncated_by'), 'max_chars')
+
+        # 3. Cold subprocess schema introspection emits zero ok INFO/DEBUG stderr noise, and --help is clean.
+        p_cat = subprocess.run(
+            [sys.executable, '-B', '-X', 'utf8', '-m', 'src.agent_bridge.runner', 'catalog', '--task', 'training', '--verbose', '--pretty'],
+            cwd=str(repo_root), capture_output=True, text=True, encoding='utf-8', check=True, timeout=30,
+        )
+        self.assertEqual(p_cat.stderr.strip(), '')
+        self.assertGreater(p_cat.stdout.count('\n'), 10)
+        self.assertEqual(json.loads(p_cat.stdout)['task'], 'TrainingTask')
+
+        p_help = subprocess.run(
+            [sys.executable, '-B', '-X', 'utf8', '-m', 'src.agent_bridge.runner', '--help'],
+            cwd=str(repo_root), capture_output=True, text=True, encoding='utf-8', check=True, timeout=30,
+        )
+        for cmd in ('status', 'catalog', 'config-get', 'config-set', 'archive-pending', 'wait-run'):
+            self.assertIn(cmd, p_help.stdout)
+        self.assertNotIn('serve-mcp', p_help.stdout)
+
+        # 4. oksp.ps1 transparently rejoins PowerShell unquoted comma-separated array args and allows trailing --pretty.
+        if os.name == 'nt':
+            ps1 = repo_root / 'oksp.ps1'
+            cmd_str = (
+                f"& '{ps1}' run daily --only roam,mail --dry-run --pretty"
+            )
+            p_ps = subprocess.run(
+                ['powershell.exe', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', cmd_str],
+                cwd=str(repo_root),
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                encoding='utf-8',
+                timeout=30,
+            )
+            self.assertEqual(p_ps.returncode, 0, msg=p_ps.stderr or p_ps.stdout)
+            self.assertEqual(p_ps.stderr.strip(), '')
+            out_ps = json.loads(p_ps.stdout)
+            self.assertTrue(out_ps['dry_run'])
+            self.assertTrue(out_ps['would_start'])
+            self.assertGreater(p_ps.stdout.count('\n'), 5)
+
 
 class NativeMcpHttpClientIntegrationTests(unittest.TestCase):
     """Test src.agent_bridge.dev_client.NativeMcpHttpClient against real ok-script create_mcp_app + uvicorn."""

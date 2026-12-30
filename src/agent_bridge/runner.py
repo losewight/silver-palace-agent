@@ -157,6 +157,13 @@ def _evaluate_plan_steps(root: Path, steps: list[dict[str, Any]]) -> dict[str, A
             daily_auto_training = True
         if canonical == 'TrainingTask':
             has_standalone_training = True
+        if (
+            canonical in ('DailyUnifiedTask', 'TrainingTask')
+            and cfg.get('允许消耗精力领奖') is True
+            and 'spend_energy' not in overrides
+            and '允许消耗精力领奖' not in overrides
+        ):
+            entry['inherited_spend_energy'] = True
         if 'timeout' in overrides or '总超时（秒）' in overrides:
             t_val = cfg.get('总超时（秒）')
             if type(t_val) is int and t_val > 0:
@@ -1165,6 +1172,8 @@ def read_logs(
         'truncated': truncated,
         'lines': kept,
     }
+    if truncated:
+        out['truncated_by'] = 'max_chars'
     if eff_since:
         out['since'] = _normalize_since(eff_since)
     if eff_until:
@@ -1591,23 +1600,35 @@ def _add_plan_exec_flags(p: argparse.ArgumentParser) -> None:
 
 
 def main(argv: list[str] | None = None) -> int:
+    pretty_parent = argparse.ArgumentParser(add_help=False)
+    pretty_parent.add_argument(
+        '--pretty',
+        action='store_true',
+        default=argparse.SUPPRESS,
+        help='Pretty-print JSON output with indent=2',
+    )
+
     parser = argparse.ArgumentParser(prog='oksp-agent-runner')
     parser.add_argument('--pretty', action='store_true', help='Pretty-print JSON output with indent=2')
-    sub = parser.add_subparsers(dest='cmd', required=True)
+    sub = parser.add_subparsers(
+        dest='cmd',
+        required=True,
+        metavar='{status,catalog,config-get,config-set,run,plan,logs,stop,dev,archive-pending,wait-run}',
+    )
 
-    p_status = sub.add_parser('status')
+    p_status = sub.add_parser('status', parents=[pretty_parent], help='Compact preflight status (processes, pending locks, latest run)')
     p_status.add_argument('--full', action='store_true', help='Include historical daily reports, 5 agent runs, and error screenshots')
 
-    p_cat = sub.add_parser('catalog')
+    p_cat = sub.add_parser('catalog', parents=[pretty_parent], help='List tasks, training drops, or single-task config schema')
     p_cat.add_argument('--task', default='', help='Task name or alias for single-task schema')
     p_cat.add_argument('--summary', action='store_true', help='Zero-import overview from static task_registry metadata')
     p_cat.add_argument('--verbose', action='store_true', help='Include field descriptions')
 
-    p_get = sub.add_parser('config-get')
+    p_get = sub.add_parser('config-get', parents=[pretty_parent], help='Read saved task config and optional stamina estimate')
     p_get.add_argument('--task')
     p_get.add_argument('--no-estimate', action='store_true', help='Skip stamina/cost estimation (avoids training_run/cv2 import)')
 
-    p_set = sub.add_parser('config-set')
+    p_set = sub.add_parser('config-set', parents=[pretty_parent], help='Validate and update a task config file')
     p_set.add_argument('--task', required=True)
     p_set_src = p_set.add_mutually_exclusive_group(required=True)
     p_set_src.add_argument('--json', dest='updates_json', help='JSON string or "-" to read UTF-8 JSON from stdin')
@@ -1615,7 +1636,7 @@ def main(argv: list[str] | None = None) -> int:
     p_set.add_argument('--dry-run', action='store_true')
     p_set.add_argument('--include-config', action='store_true', help='Include full merged config object in output')
 
-    p_run_flat = sub.add_parser('run', help='Ergonomic flat-flag single-task launch + atomic wait')
+    p_run_flat = sub.add_parser('run', parents=[pretty_parent], help='Ergonomic flat-flag single-task launch + atomic wait')
     p_run_flat.add_argument('task', help='Task class name or alias (e.g. daily, training, hotel, vine)')
     p_run_flat.add_argument('--only', default=None, help='DailyUnifiedTask only_modules (comma-separated)')
     p_run_flat.add_argument('--skip', default=None, help='DailyUnifiedTask skip_modules (comma-separated)')
@@ -1627,8 +1648,14 @@ def main(argv: list[str] | None = None) -> int:
     p_run_flat.add_argument('--potions', type=int, default=None)
     p_run_flat.add_argument('--reserve', type=int, default=None)
     se_grp = p_run_flat.add_mutually_exclusive_group()
-    se_grp.add_argument('--spend-energy', dest='spend_energy', action='store_true', default=None)
-    se_grp.add_argument('--no-spend-energy', dest='spend_energy', action='store_false', default=None)
+    se_grp.add_argument(
+        '--spend-energy', dest='spend_energy', action='store_true', default=None,
+        help='Allow spending energy to claim rewards (default: off unless explicitly set)',
+    )
+    se_grp.add_argument(
+        '--no-spend-energy', dest='spend_energy', action='store_false', default=None,
+        help='Explicitly keep free mode (disable energy spending)',
+    )
     ug_grp = p_run_flat.add_mutually_exclusive_group()
     ug_grp.add_argument('--use-goal', dest='use_goal', action='store_true', default=None)
     ug_grp.add_argument('--no-use-goal', dest='use_goal', action='store_false', default=None)
@@ -1640,14 +1667,14 @@ def main(argv: list[str] | None = None) -> int:
     p_run_flat.add_argument('--note', default='')
     _add_plan_exec_flags(p_run_flat)
 
-    p_plan = sub.add_parser('plan', help='Multi-step plan launch + atomic wait')
+    p_plan = sub.add_parser('plan', parents=[pretty_parent], help='Multi-step plan launch + atomic wait')
     p_plan_src = p_plan.add_mutually_exclusive_group(required=True)
     p_plan_src.add_argument('--stdin', action='store_true', help='Read steps JSON array from stdin')
     p_plan_src.add_argument('--json', dest='steps_json', help='Steps JSON array string')
     p_plan_src.add_argument('--file', dest='steps_file', help='Path to a UTF-8 JSON file containing steps array')
     _add_plan_exec_flags(p_plan)
 
-    p_logs = sub.add_parser('logs', help='Tail ok-sp logs with noise filtering, --since/--run-id, and char cap')
+    p_logs = sub.add_parser('logs', parents=[pretty_parent], help='Tail ok-sp logs with noise filtering, --since/--run-id, and char cap')
     p_logs.add_argument('--source', default='ok-script', choices=('ok-script', 'startup', 'mcp-daemon'))
     p_logs.add_argument('--lines', type=int, default=60)
     p_logs.add_argument('--grep', default='', dest='pattern')
@@ -1656,21 +1683,21 @@ def main(argv: list[str] | None = None) -> int:
     p_logs.add_argument('--raw', action='store_true')
     p_logs.add_argument('--max-chars', type=int, default=5000)
 
-    p_stop = sub.add_parser('stop', help='Gracefully stop running ok-sp plan or native MCP runtime')
+    p_stop = sub.add_parser('stop', parents=[pretty_parent], help='Gracefully stop running ok-sp plan or native MCP runtime')
     p_stop.add_argument('--reason', default='Agent requested graceful stop')
     p_stop.add_argument('--run-id', default='')
     p_stop.add_argument('--force', action='store_true')
 
-    p_dev = sub.add_parser('dev', help='Interact with ok-script native LocalMcpServer')
+    p_dev = sub.add_parser('dev', parents=[pretty_parent], help='Interact with ok-script native LocalMcpServer')
     dev_sub = p_dev.add_subparsers(dest='dev_cmd', required=True)
 
-    p_dev_start = dev_sub.add_parser('start')
+    p_dev_start = dev_sub.add_parser('start', parents=[pretty_parent], help='Start elevated ok-sp runtime with native LocalMcpServer')
     p_dev_start.add_argument('--gui', action='store_true')
     p_dev_start.add_argument('--connect', action='store_true', help=argparse.SUPPRESS)
     p_dev_start.add_argument('--port', type=int, default=8765)
     p_dev_start.add_argument('--wait-seconds', type=int, default=18)
 
-    p_dev_probe = dev_sub.add_parser('probe')
+    p_dev_probe = dev_sub.add_parser('probe', parents=[pretty_parent], help='Run live Python probe code inside ok-sp runtime')
     p_probe_src = p_dev_probe.add_mutually_exclusive_group(required=True)
     p_probe_src.add_argument('--code', dest='code')
     p_probe_src.add_argument('--stdin', action='store_true')
@@ -1682,7 +1709,7 @@ def main(argv: list[str] | None = None) -> int:
     p_dev_probe.add_argument('--quality', type=int, default=80)
     p_dev_probe.add_argument('--max-log-chars', type=int, default=2000)
 
-    p_dev_shot = dev_sub.add_parser('screenshot')
+    p_dev_shot = dev_sub.add_parser('screenshot', parents=[pretty_parent], help='Capture a live frame from the running game')
     p_dev_shot.add_argument('--region', default=None, help='x,y,w,h crop box')
     p_dev_shot.add_argument('--max-width', type=int, default=1280)
     p_dev_shot.add_argument('--format', default='webp', dest='fmt')
@@ -1690,11 +1717,11 @@ def main(argv: list[str] | None = None) -> int:
     p_dev_shot.add_argument('--if-changed-since', default='')
     p_dev_shot.add_argument('--out', default=None)
 
-    p_dev_reload = dev_sub.add_parser('reload')
+    p_dev_reload = dev_sub.add_parser('reload', parents=[pretty_parent], help='Hot-reload task modules in the running ok-sp instance')
     p_dev_reload.add_argument('--tasks', default=None, help='Comma-separated task IDs')
     p_dev_reload.add_argument('--wait-seconds', type=int, default=15)
 
-    dev_sub.add_parser('tasks')
+    dev_sub.add_parser('tasks', parents=[pretty_parent], help='List loaded tasks in the running ok-sp instance')
 
     p_run = sub.add_parser('run-plan')
     p_run.add_argument('--plan', required=True)
@@ -1713,11 +1740,11 @@ def main(argv: list[str] | None = None) -> int:
     p_mcp.add_argument('--connect', action='store_true', help=argparse.SUPPRESS)
     p_mcp.add_argument('--port', type=int, default=8765)
 
-    p_arch = sub.add_parser('archive-pending')
+    p_arch = sub.add_parser('archive-pending', parents=[pretty_parent], help='Archive a verified pending record (requires --confirmed)')
     p_arch.add_argument('--file', default='', dest='file_name')
     p_arch.add_argument('--confirmed', action='store_true')
 
-    p_wait = sub.add_parser('wait-run')
+    p_wait = sub.add_parser('wait-run', parents=[pretty_parent], help='Wait for an existing detached run to reach a terminal state')
     p_wait.add_argument('--run-id', default='')
     p_wait.add_argument('--timeout', type=float, default=600.0)
 
@@ -1812,6 +1839,12 @@ def main(argv: list[str] | None = None) -> int:
                 overrides['reserve'] = args.reserve
             if args.spend_energy is not None:
                 overrides['spend_energy'] = args.spend_energy
+            elif (
+                resolve_task_name(args.task) in ('DailyUnifiedTask', 'TrainingTask')
+                and 'spend_energy' not in overrides
+                and '允许消耗精力领奖' not in overrides
+            ):
+                overrides['spend_energy'] = False
             if args.use_goal is not None:
                 overrides['use_goal'] = args.use_goal
             if args.timeout is not None:

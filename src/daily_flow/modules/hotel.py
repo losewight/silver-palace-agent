@@ -86,7 +86,7 @@ _ENTRY_STAGE = {
 def _entry_stage_for(label):
     if label in _ENTRY_STAGE:
         return _ENTRY_STAGE[label]
-    if label.startswith(('选择难度', '登记入住难度', hotel_entry.NO_TEAM)):
+    if label.startswith(('选择难度', '登记入住难度', hotel_entry.NO_TEAM, hotel_entry.NO_REWARD)):
         return 7
     return None
 
@@ -755,6 +755,8 @@ def _run_hotel(task, native, lease, journal, receipt=None):
             if (action and action[0].startswith(hotel_entry.NO_TEAM)
                     and not task.config.get(hotel_roster.CFG_AUTO_ROSTER, False)):
                 return action[0], 'no_team'
+            if action and action[0].startswith(hotel_entry.NO_REWARD):
+                return action[0], 'no_reward'
             if action and action[1] == 'esc' and last_entry and last_entry[1] != 'esc':
                 return None
             act_stage = _entry_stage_for(action[0]) if action else None
@@ -1024,11 +1026,14 @@ def _run_hotel(task, native, lease, journal, receipt=None):
             outside_frames = (outside_frames+1 if raw is None and hotel_entry.outside_run(frame, task, hit) else 0)
             if outside_frames >= 2:
                 receipt.left = True
-                if receipt.complete and receipt.collect_free:
+                if receipt.collect_free and (receipt.complete or (receipt.short and receipt.won)):
                     note = hotel_free.collect(task, native, journal, lambda: sample()[0], guard)
-                    chest = f'住宿激励已领取 {len(receipt.claimed)} 次。' if receipt.claimed else ''
-                    receipt.next_tier = next_unlocked_tier(sample()[0])
-                    return f'旅馆已完成，{note}。{chest}'
+                    task.info_set('旅馆免费奖励', note)
+                    if receipt.complete:
+                        chest = f'住宿激励已领取 {len(receipt.claimed)} 次。' if receipt.claimed else ''
+                        receipt.next_tier = next_unlocked_tier(sample()[0])
+                        return f'旅馆已完成，{note}。{chest}'
+                    return f'{leaving}{note}。'
                 if receipt.complete:
                     receipt.next_tier = next_unlocked_tier(frame)
                 return leaving
@@ -1464,6 +1469,8 @@ def _run_hotel(task, native, lease, journal, receipt=None):
             continue
         elif target == 'no_team':
             return stop(f'难度 {label.removeprefix(hotel_entry.NO_TEAM)} 还没有配队，「旅馆自动选人」又是关着的。')
+        elif target == 'no_reward':
+            return stop(f'难度 {label.removeprefix(hotel_entry.NO_REWARD)} 的「自选奖励」还没挑。请先在游戏里挑好，再启动。')
         elif target == 'supply':
             supplied = True
             task.info_set('旅馆操作', label)

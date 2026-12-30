@@ -552,6 +552,22 @@ class DetectiveReviewFixTests(StageHarness):
         result = self.run_flow([MENU_VIEW], jitter)
         self.assertStopped(result, '入口阶段停止：预期页面持续出现但读数不稳定', '独立新帧复核 52/52 次')
 
+    def test_long_loading_does_not_exhaust_detective_settling_window(self):
+        # 复现实机进侦探行令过场占满 13 帧后，行录页先闪 2 帧 state='unknown' 再落稳的场景：
+        # 消抖窗口按未就绪页帧数独立计数，不会提前返回未就绪页导致切页前复核失败。
+        fading = page(TRACK, (Target('pass_tasks_tab', (888, 64)),),
+                      ('unknown', None, None, None, False, False, 'unknown'))
+        result = self.run_flow(
+            [MENU_VIEW],
+            [MENU_VIEW] * 3 + [U] * 10 + [fading, fading, TRACK_DONE],
+            [TASKS_DONE],
+            [TRACK_DONE],
+            [HOME_VIEW],
+        )
+        self.assertEqual(self.driver.sent, ['pass_entry', 'pass_tasks_tab', 'pass_track_tab', ESC])
+        self.assertEqual(result.status, ModuleStatus.SKIPPED_NO_WORK)
+        self.assertTrue(result.returned_home)
+
     def test_rejections_counted_per_send(self):
         result = self.run_flow([MENU_VIEW], [TASKS_READY, TASKS_READY, TASKS_DONE, TASKS_READY],
                                [OVERLAY_VIEW], [TASKS_DONE],

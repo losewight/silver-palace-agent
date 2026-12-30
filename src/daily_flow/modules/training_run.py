@@ -525,9 +525,23 @@ def _retry_cta(frame, task):
         fee = ''.join(read_region_words(frame, task, 1138,918,1291,954))
     except (RuntimeError, AttributeError):
         return None, None
-    if text == '再来一次' and re.fullmatch(r'消耗:?[-−]?30', fee):
+    if text == '再来一次' and re.fullmatch(r'消耗:?[-−·•~*x×vV/\\|_]{0,2}30', fee):
         return (1214, 989), 30
     return None, None
+
+
+def _same_retry_result(before, after):
+    """续战点击前复核结算页：核对页面、双倍角标与「再来一次」坐标/费用，容忍未点击的退出按钮 ±4px 抖动。"""
+    if before == after:
+        return True
+    return bool(
+        before.page == after.page == 'result'
+        and before.double_badge == after.double_badge
+        and before.retry_point == after.retry_point
+        and before.retry_label_cost == after.retry_label_cost
+        and before.point and after.point
+        and max(abs(a-b) for a, b in zip(before.point, after.point)) <= 4
+    )
 
 
 def recognize(frame, task, hit, in_run=False, target=EXERCISE, *, edge_hit=None, marker_evidence=None, near_hint=None, glow=None, bright_key=None, plain_key=None,
@@ -1602,8 +1616,30 @@ def execute(task, native, lease, journal, sample, guard, *, target=EXERCISE, rec
             and result.retry_point and retry_price_ok):
         check_budget()
         journal.assert_clear()
-        if sample(True) != result:
-            raise RuntimeError('再来一次按钮或结算页已变化，未提交续战')
+        fresh = sample(True)
+        if not _same_retry_result(result, fresh):
+            # 结算页刚出现时的流光/粒子或精力图标单帧 OCR 抖动：仅在仍为结算/未读清画面时短暂补读，
+            # 须连续两帧重新匹配才允许提交续战；页面已切走则立即停止。
+            recovered = False
+            streak = 0
+            if fresh.page in ('unknown', 'result'):
+                for _ in range(4):
+                    task.sleep(.08)
+                    check_budget()
+                    journal.assert_clear()
+                    fresh = sample(True)
+                    if _same_retry_result(result, fresh):
+                        streak += 1
+                        if streak >= 2:
+                            recovered = True
+                            break
+                    else:
+                        streak = 0
+                        if fresh.page not in ('unknown', 'result'):
+                            break
+            if not recovered:
+                task.info_set('历练导航', f'结算页续战复核不一致：{result} -> {fresh}')
+                raise RuntimeError('再来一次按钮或结算页已变化，未提交续战')
         retry_token = journal.begin(ActionPlan(
             'training','training_restart','result','training_retry',
             f'{target}：在已核验结算页续战一次；界面标价 30，下一场领奖前再次核对实际精力',

@@ -203,7 +203,8 @@ def hotel_result(task, outcome, info, run):
     cut = bool(lap) and not lap.endswith('/1') and not str(outcome).startswith('已完成')  # 要刷多轮，停在半路
     result = _settle(task, outcome, run, _after(info, '旅馆操作'), own='hotel', claim=claim,
                      retries=f'停在第 {lap} 轮' if cut else '')
-    if result.pending and isinstance(outcome, str) and '旅馆已完成，' in outcome:
+    if result.pending and isinstance(outcome, str) and (
+            '旅馆已完成，' in outcome or '领取结果不明' in outcome):
         return replace(result, step='退房后领取免费奖励', reason=outcome)
     reward = info.get('旅馆奖励')
     if not result.pending and reward in ('未找到宝箱，继续走门', '未找到宝箱，继续退房'):

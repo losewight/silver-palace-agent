@@ -15,7 +15,9 @@ from src.daily_flow.window_retry import INTERRUPTIONS, hard_stop
 PAGES = 6       # 旅馆的层级页 → 大厅 → 大世界，两三页就到；再多就是在原地打转
 LOADING = 25    # 走出旅馆、咖啡店要读盘，最多等这么多秒
 BUTTONS = 430, 955, 1500, 1024      # 结算页最下面那一排按钮
+TRAINING_HEADER = 830, 185, 1100, 335  # 常规历练结算页顶部「历练成功 / 获得」
 RESULT = '结算页'
+TRAINING_RESULT = '历练结算页'
 CAFE = '是否退出咖啡工坊'
 
 
@@ -25,6 +27,25 @@ def leave_button(frame, task):
     found = [words[text] for text in ('退出', '跳过并退出') if text in words]
     if len(found) == 1 and '重新挑战' in words and found[0][0] < words['重新挑战'][0]:
         return found[0]
+
+
+def training_result_exit(frame, task):
+    """常规历练已领奖结算页左边的「退出历练」按钮。
+
+    须同时在顶部认出「历练成功」「获得」、底部认出左「退出历练」右「再来一次」（且不含未领奖按钮），
+    才返回退出按钮坐标；此页奖励已于前置领奖弹窗确认到账，退出不耗精力也不丢奖励。
+    """
+    if not hasattr(frame, 'shape'):
+        return None
+    words = {text: center for text, center, _ in _ocr_boxes(frame, task, *BUTTONS)}
+    if ('退出历练' not in words or '再来一次' not in words
+            or any(key in words for key in ('领取奖励', '放弃奖励'))
+            or words['退出历练'][0] >= words['再来一次'][0]):
+        return None
+    headers = {text for text, _, _ in _ocr_boxes(frame, task, *TRAINING_HEADER)}
+    if {'历练成功', '获得'} <= headers:
+        return words['退出历练']
+    return None
 
 
 class HomeRun(BountyRun):
@@ -67,6 +88,10 @@ class HomeRun(BountyRun):
         self.exit = leave_button(frame, self.task) if not kind or not self.leave else None
         if self.exit:
             return RESULT
+        if not kind:
+            self.exit = training_result_exit(frame, self.task)
+            if self.exit:
+                return TRAINING_RESULT
         title = _text(frame, self.task, HEADER) if kind else ''
         if len(title) >= 2:
             return kind, title
@@ -82,7 +107,7 @@ class HomeRun(BountyRun):
             if here == RESULT and not self.leave:
                 raise RuntimeError(UNCLAIMED)
             step = ((lambda: self.native.send_reward_esc(self.guard)) if here == MENU
-                    else lambda: self.click('back', self.exit if here in (RESULT, CAFE) else CORNER))
+                    else lambda: self.click('back', self.exit if here in (RESULT, TRAINING_RESULT, CAFE) else CORNER))
             here = self.act(step, lambda frame: self.place(frame) == here,
                             lambda frame: at if (at := self.place(frame)) != here else None, '没有退回大世界', seconds=LOADING)
         raise RuntimeError('退了几页还没有回到大世界')

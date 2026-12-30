@@ -123,6 +123,58 @@ class SupportTests(unittest.TestCase):
         support.sent(self.task, 3., (1, .6))
         self.assertEqual(support.observe(self.task, 4.3, (1, .6)), '3')
 
+    def test_absent_recharge_gap_resets_misses_and_rotates(self):
+        """1→0 耗尽时键帽消失导致 read() 返回 None，跨过充能空窗后重新可读视为已消耗并轮换下一位。"""
+        support = hotel_support.Support({})
+        # 模拟连续 4 次 1→0 轮盘消失 9s 再充能回到 1
+        t = 0.
+        seen = []
+        for _ in range(4):
+            key = support.observe(self.task, t, (1, .8))
+            self.assertIsNotNone(key)
+            seen.append(key)
+            support.sent(self.task, t, (1, .8))
+            self.assertIsNone(support.observe(self.task, t + 1.25, None))
+            self.assertIsNone(support.observe(self.task, t + 5.0, None))
+            t += 9.3
+        self.assertEqual(seen, ['2', '3', '4', '2'])
+        self.assertTrue(support.enabled)
+        self.assertFalse(self.logs)
+
+    def test_short_absent_gap_with_unchanged_energy_still_backs_off(self):
+        """短暂遮挡（未跨过 ABSENT_RESET）后能量未下降，仍计失败且不轮换，两次后停用。"""
+        support = hotel_support.Support({})
+        t = 0.
+        for _ in range(2):
+            self.assertEqual(support.observe(self.task, t, (1, .8)), '2')
+            support.sent(self.task, t, (1, .8))
+            self.assertIsNone(support.observe(self.task, t + 1.25, None))
+            t += 1.5
+        self.assertIsNone(support.observe(self.task, t, (1, .8)))
+        self.assertFalse(support.enabled)
+        self.assertEqual(len(self.logs), 1)
+
+    def test_real_miss_followed_by_absent_recharge_does_not_disable(self):
+        """先有一次真 miss，再出现 1→0 消失充能空窗，不会误停用整间支援技。"""
+        support = hotel_support.Support({})
+        support.sent(self.task, 0., (1, .8))
+        self.assertEqual(support.observe(self.task, 1.3, (1, .8)), '2')  # 真 miss=1
+        support.sent(self.task, 1.3, (1, .8))
+        self.assertIsNone(support.observe(self.task, 2.55, None))  # 1→0 消失，挂起等待
+        self.assertEqual(support.observe(self.task, 10.6, (1, .7)), '3')
+        self.assertTrue(support.enabled)
+        self.assertEqual(support.misses, 0)
+        self.assertFalse(self.logs)
+
+    def test_delayed_explicit_drop_after_none_timeout_rotates(self):
+        """超时瞬间为 None，稍后显式读到 (0, .12) 时即使未满 ABSENT_RESET 也确认已消耗并轮换。"""
+        support = hotel_support.Support({})
+        support.sent(self.task, 0., (1, .8))
+        self.assertIsNone(support.observe(self.task, 1.25, None))
+        self.assertIsNone(support.observe(self.task, 1.6, (0, .12)))
+        self.assertEqual(support.observe(self.task, 2.0, (1, .6)), '3')
+        self.assertEqual(support.misses, 0)
+
 
 class RoomTests(unittest.TestCase):
     def setUp(self):

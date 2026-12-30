@@ -512,6 +512,7 @@ class HotelTests(RunCase):
             ('点了几次「摩登时代层级」都没有打开。请先在游戏里点一下，看看是不是还没解锁。', '运行停止'),
             ('保留的是「窃语与秘辛」的进度，打开的却是「摩登时代」，没有续订。', '识别冲突'),
             ('难度 III 还没有配队，「旅馆自动选人」又是关着的。', '未提交'),
+            ('难度 IV 的「自选奖励」还没挑。请先在游戏里挑好，再启动。', '未提交'),
             ('未找到旅馆的新提示。', '原因未确定'), (RuntimeError('旅馆任务达到总超时'), '等待超时'),
             ('已点击退房结算页退出，住宿激励已领取 2 次，未重新挑战。', '已结束'),
             ('已点击退房结算页退出，住宿激励已领取 1 次，未重新挑战。精力 11 不够单倍领取的 60，未领取住宿激励。', '已结束'),
@@ -530,6 +531,23 @@ class HotelTests(RunCase):
             with self.subTest(str(value)[:24]):
                 self.assertIn(f'｜{kind}：', self.outcome(value))
         self.assertIn('（重试 3/3 次）', self.outcome(cases[7][0]))
+
+    def test_hotel_short_keeps_claimed_count_in_headline(self):
+        msg = '已点击退房结算页退出，住宿激励已领取 1 次，未重新挑战。精力 59 不够单倍领取的 60，未领取住宿激励。'
+        line = self.outcome(msg)
+        self.assertIn('住宿激励已领取 1 次', line)
+        self.assertIn('精力 59 不够单倍领取的 60，未领取住宿激励', line)
+        msg_zero = '已点击退房结算页退出，未操作奖励或重新挑战。精力 19 不够单倍领取的 60，未领取住宿激励。'
+        self.assertIn('已通关退房；精力 19 不够单倍领取的 60，未领取住宿激励', self.outcome(msg_zero))
+
+    def test_hotel_short_free_reward_pending_names_step(self):
+        from src.daily_flow import stop_outcome
+        msg = '已点击退房结算页退出，住宿激励已领取 1 次，未重新挑战。精力 59 不够单倍领取的 60，未领取住宿激励。积分兑换领取结果不明，已保留记录。'
+        self.task = self.make('HotelTask')
+        rec = NS(kind='hotel_points', title='积分兑换', operation='claim', file_name='daily-pending-hotel-points.json')
+        run = NS(fresh=lambda: [rec], stop=False, kept=lambda: (), blocked_at_start=lambda *_: False)
+        result = stop_outcome.hotel_result(self.task.name, msg, {}, run)
+        self.assertEqual(result.step, '退房后领取免费奖励')
 
     def test_next_round_starts_only_after_a_complete_one(self):
         full, broken = '四层速刷完成：已按设置处理奖励并退出结算页。', '没有走到住宿激励宝箱旁，未领奖，已停在本局。'

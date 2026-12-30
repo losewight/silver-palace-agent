@@ -37,8 +37,8 @@ def prepare(task, native, lease, journal, sample, guard):
         if not authorized(task):
             raise RuntimeError('从大世界或主菜单开始需先选择领取倍率并允许消耗精力领奖')
 
-    def wait(allowed):
-        deadline = monotonic()+8
+    def wait(allowed, timeout=8):
+        deadline = monotonic()+timeout
         prior = None
         while monotonic() < deadline:
             guard()
@@ -46,6 +46,10 @@ def prepare(task, native, lease, journal, sample, guard):
             if view == prior and view.page in allowed:
                 if view.page == 'menu' and view.point is None:
                     raise TrainingSkip(TODO_LOCKED)
+                if view.page == 'result' and not view.point:
+                    prior = view
+                    task.sleep(.1)
+                    continue
                 return view
             prior = view
             task.sleep(.1)
@@ -55,7 +59,14 @@ def prepare(task, native, lease, journal, sample, guard):
             task.info_set('历练导航', reason)
         raise TrainingSkip(reason)
 
-    view = wait({'world','menu','roam','prep','scroll','list','travel','gate_walk','open_prompt','difficulty','enter','battle'})
+    view = wait({'world','menu','roam','prep','scroll','list','travel','gate_walk','open_prompt','difficulty','enter','battle','result'})
+    if view.page == 'result':
+        check()
+        if sample() != view:
+            raise RuntimeError('页面已切换，未发送历练操作')
+        native.click_client('training_result', view.point, check)
+        task.info_set('历练导航', '检测到历练结算页，先退出历练')
+        view = wait({'world', 'open_prompt', 'gate_walk'}, timeout=20)
     from src.daily_flow import battle_mode
     if (view.page in ('world', 'menu') and not getattr(task, '_daily_simple_confirmed', False)
             and battle_mode.available()):

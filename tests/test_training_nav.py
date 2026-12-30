@@ -43,3 +43,27 @@ class TrainingNavTest(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             self.run_path([Scene('menu',(559,481))],False)
         self.assertEqual(self.sent,[])
+
+    def test_starts_from_training_result_exits_to_world_then_navigates(self):
+        sent = []
+        task = SimpleNamespace(config={ALLOW: True, RATE: SINGLE}, sleep=lambda _: None, info_set=Mock())
+        menu = Scene('menu', (559, 481))
+        training = Scene('list', (872, 458), 240)
+        scenes = iter([Scene('result', (705, 989)), Scene('world'), menu, Scene('roam', (669, 240)), training])
+        current = next(scenes)
+
+        def send(key, point, guard):
+            nonlocal current
+            guard()
+            sent.append(key)
+            current = next(scenes)
+
+        driver = SimpleNamespace(
+            click_client=send,
+            send_reward_esc=lambda check: send('esc', None, check),
+            send_reward_point=send,
+        )
+        with patch('src.daily_flow.battle_mode.ensure_simple'):
+            prepare(task, driver, SimpleNamespace(assert_valid=Mock()), SimpleNamespace(assert_clear=Mock()),
+                    lambda: current, lambda: None)
+        self.assertEqual(sent, ['training_result', 'esc', 'roam_entry', 'training_tab'])

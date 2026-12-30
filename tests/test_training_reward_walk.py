@@ -213,3 +213,79 @@ class RewardWalkTest(unittest.TestCase):
 
         with patch.object(tr, 'read_region_words', lambda *a: ('321m',)):
             self.assertEqual(tr.recognize(None, None, hit, True).page, 'unknown')
+
+    def test_tiny_noisy_turn_does_not_halve_calibrated_rate(self):
+        from src.daily_flow.modules import training_reward_walk as walk
+        world = RewardWorld(10, 1920)
+        start = tr.Scene('reward_right_small', reward_marker=(1054, 320), picture=object())
+        after = tr.Scene('reward_walk', reward_marker=(960, 320), picture=object())
+        step = [0]
+
+        def marker():
+            step[0] += 1
+            if step[0] <= 2:
+                return start
+            if step[0] <= 4:
+                return after
+            return tr.Scene('reward_prompt')
+
+        with patch.object(world, 'marker', marker), \
+                patch.object(walk, 'Stillness', lambda: (lambda _: False)), \
+                patch.object(turn_rate, 'turned', return_value=2.8):
+            world.run()
+        self.assertAlmostEqual(world.learned, turn_rate.START, delta=1e-6)
+
+    def test_chest_behind_player_in_camera_boom_triggers_turnaround(self):
+        from math import atan2, cos, degrees, hypot, radians, sin
+        from src.daily_flow.modules import training_reward_walk as walk
+        from tests.training_approach_sim import Handoff
+
+        class BehindWorld(RewardWorld):
+            """宝箱位于角色身后 1.3m（相机臂 2.3m 内），向右转会让画面内宝箱反而更偏右。"""
+            def __init__(self):
+                super().__init__(0, 1920)
+                self.c = tr.replace(self.c, target=(0.15, -1.3), tip=0.9)
+                self.pos = [0.0, 0.0]
+                self.yaw = 0.0
+
+            def marker(self):
+                dx = self.c.target[0] - self.pos[0]
+                dy = self.c.target[1] - self.pos[1]
+                if hypot(dx, dy) <= self.c.tip:
+                    return tr.Scene('reward_prompt')
+                t = radians(self.yaw)
+                fx, fy = sin(t), cos(t)
+                rx, ry = cos(t), -sin(t)
+                camx, camy = self.pos[0] - turn_rate.BOOM * fx, self.pos[1] - turn_rate.BOOM * fy
+                vx, vy = self.c.target[0] - camx, self.c.target[1] - camy
+                ahead = vx * fx + vy * fy
+                right = vx * rx + vy * ry
+                if ahead <= 0.05:
+                    return tr.Scene('reward_right_edge' if right >= 0 else 'reward_left_edge',
+                                    reward_edge=(1650 if right >= 0 else 270, 358), picture=self.yaw)
+                x = round(960 + 975 * right / ahead)
+                if not (328 <= x <= 1592):
+                    return tr.Scene('reward_right_edge' if x > 960 else 'reward_left_edge',
+                                    reward_edge=(1650 if x > 960 else 270, 358), picture=self.yaw)
+                page = 'reward_walk' if abs(x - 960) <= 180 else ('reward_right_small' if x > 960 else 'reward_left_small')
+                return tr.Scene(page, reward_marker=(x, 320), picture=self.yaw)
+
+            def activity_keys(self, keys, seconds, guard, release_when=None):
+                guard()
+                if keys == ('f',):
+                    self.calls.append(('f', self.distance()))
+                    raise Handoff()
+                if keys == ('w',):
+                    self.calls.append(('w', seconds))
+                    t = radians(self.yaw)
+                    self.pos[0] += sin(t) * 5.0 * seconds
+                    self.pos[1] += cos(t) * 5.0 * seconds
+                    self.advance(seconds)
+
+        world = BehindWorld()
+        with patch.object(walk, 'Stillness', lambda: (lambda _: False)), \
+                patch.object(turn_rate, 'turned', lambda a, b: b - a if abs(b - a) <= turn_rate.FURTHEST else None):
+            world.run()
+        self.assertFalse(world.reason, (world.reason, world.notes, world.calls))
+        self.assertIn('掉头', str(world.notes))
+        self.assertEqual([k for k, _ in world.calls].count('f'), 1)
