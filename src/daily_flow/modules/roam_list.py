@@ -148,8 +148,7 @@ def scan(reader, total, enough):
 
     old = reader.read_page
     try:
-        target = driver.native.target if getattr(driver.native, 'is_background', False) is True else None
-        with PlayerInput(foreground_target=target) as person:
+        with PlayerInput() as person:
             reader.read_page = page
             return collect(read, scroll, enough)
     except _Unreadable:

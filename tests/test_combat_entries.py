@@ -184,7 +184,7 @@ def picture_buffers():
 
 
 def play(entry, sequence, *, config=None, ocr_cost=.02, missing=(), local=(), at=None, event=None,
-         covers=(), fail_release=0, driver_factory=None, **combat_options):
+         covers=(), fail_release=0, **combat_options):
     """返回 (sim, 结束信息或异常, 信息栏)。
 
     event 自 at 秒起发生：focus/f10/takeover/manual/identity/pause/window/error。covers：[(起, 止)] 光标处被其他窗口遮挡。
@@ -306,10 +306,6 @@ def play(entry, sequence, *, config=None, ocr_cost=.02, missing=(), local=(), at
               'pynput': SimpleNamespace(mouse=SimpleNamespace(Controller=lambda: device))}
     task = SimpleNamespace(executor=executor, config=config, sleep=sleep, next_frame=next_frame,
                            ocr=ocr, info_set=shown.show)
-    if driver_factory is not None:
-        native = driver_factory(task, sim, device)
-        executor.method.hwnd_window = native.hwnd_window
-        system['win32gui'].GetForegroundWindow = lambda: 99 if native.is_background else 7
     person = SimpleNamespace(acting=lambda: happened('manual'), take_click=lambda: False)
     options = combat_options or call_options(ENTRIES[entry][1], task, person)
     hold = combat.AttackHold(timer_factory=sim.timer)
