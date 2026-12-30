@@ -431,18 +431,6 @@ class DeskTests(unittest.TestCase):
         clock.settle()
         self.assertEqual(tile.rect(), position)
 
-    def test_daily_schedule_opens_only_on_daily_page(self):
-        self.pick(self.daily)
-        clock.settle()
-        button = self.desk.schedule
-        self.assertTrue(button.isVisible())
-        self.assertLess(button.geometry().right(), self.desk.reset.x())
-        with patch('src.daily_timer_ui.show_settings') as show:
-            button.click()
-            show.assert_called_once_with(self.desk)
-        self.pick(self.training)
-        self.assertTrue(button.isHidden())
-
     def test_heading_and_buttons_lead_and_only_the_last_click_builds(self):
         from src.look import desk
         d = self.desk

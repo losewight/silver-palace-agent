@@ -1502,9 +1502,6 @@ class Desk(QWidget):
         self.power = Toggle(parent=self.right)
         self.undo = Pill('soft', '撤销', parent=self.right)
         self.reset = Pill('soft', '恢复默认', 'reset', self.right)
-        self.schedule = Pill('soft', '定时开始', 'clock', self.right)
-        self.schedule.hide()
-        self.schedule.clicked.connect(self.open_schedule)
         for widget in (self.back, self.hold, self.power, self.undo):
             widget.hide()
         self.help.setToolTip('使用说明')
@@ -1546,7 +1543,6 @@ class Desk(QWidget):
         self.tabs.move(GAP, top)
         if self.reset.parent() is self.right:
             self.reset.move(w - 14 - self.reset.width(), top + 7)
-            self.schedule.move(self.reset.x() - self.schedule.width() - 8, top + 7)
         head = self.tabs.isVisibleTo(self.right)
         if self.board:
             y = 146 - Board.TOP
@@ -1575,8 +1571,7 @@ class Desk(QWidget):
             self.sub.draw(p, QRectF(GAP + 1, 55, w, 20), LEFT, theme.color('text_secondary'), face=font(13), elide=True)
             if self.board and not self.board.isHidden():
                 x = self.tabs.geometry().right() + 14
-                end = self.reset.x() if self.schedule.isHidden() else self.schedule.x()
-                self.tip.draw(p, QRectF(x, 101, max(10, end - x - 10), 20), LEFT, theme.color('text_secondary'), face=font(13), elide=True)
+                self.tip.draw(p, QRectF(x, 101, max(10, self.reset.x() - x - 10), 20), LEFT, theme.color('text_secondary'), face=font(13), elide=True)
             self.soften(p, self.right)
 
     # ---- 底图 ----
@@ -1856,10 +1851,6 @@ class Desk(QWidget):
             self.undone()
         self.hint()
 
-    def open_schedule(self):
-        from src.daily_timer_ui import show_settings
-        show_settings(self)
-
     def open_presets(self):
         if self.daily and self.came is None:
             from src.daily_preset_dialog import show_presets
@@ -1953,7 +1944,6 @@ class Desk(QWidget):
         sheet.close_now()
         self.release_header()
         self.came = tile
-        self.schedule.hide()
         self.presets.hide()
         self.resume_preview.hide()
         board.hide()
@@ -2149,7 +2139,6 @@ class Desk(QWidget):
         self.reset.setVisible(ready and bool(task.default_config) and not (active and not self.trigger)
                               and (self.came is None or self.board is None))
         self.presets.setVisible(self.daily and self.came is None and not active)
-        self.schedule.setVisible(self.daily and self.came is None and not active)
         self.resume_preview.setVisible(self.daily and self.came is None and not active)
         if self.came is None and ready:
             info = self.counted()
