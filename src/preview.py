@@ -105,12 +105,6 @@ class Preview(QObject):
                 add_workshop(window)
         from ok.core.events import communicate
         communicate.notification.connect(self._on_notification)
-        try:
-            from src import appreciation
-            appreciation.install(window)
-        except Exception:  # 原版侧栏变化时仍可使用任务和通知
-            from ok.util.logger import Logger
-            Logger.get_logger(__name__).exception('赞赏入口没有加载')
 
     def _add_axis_page(self, window):
         try:
