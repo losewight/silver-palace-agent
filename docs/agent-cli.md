@@ -14,8 +14,8 @@
 从源码准备环境：
 
 ```powershell
-git clone <your-fork-url>
-cd ok-sp
+git clone https://github.com/losewight/silver-palace-agent.git
+cd silver-palace-agent
 py -3.12 -m venv .venv
 .venv\Scripts\python.exe -m pip install --only-binary=:all: --require-hashes -r requirements.txt
 ```

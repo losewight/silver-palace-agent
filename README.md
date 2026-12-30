@@ -36,14 +36,14 @@
 
 - **修改日期**：2026-12-30
 - **许可证**：GNU AGPL-3.0（见 [`LICENSE`](LICENSE)），第三方代码与素材声明见 [`THIRD_PARTY.md`](THIRD_PARTY.md)。依据 AGPL-3.0 §5，本 Fork 保留原项目版权与许可声明，并在此说明修改内容。
-- **克隆地址**：本文档不预设 Fork 的 GitHub 地址，示例统一写作 `<your-fork-url>`。
+- **仓库地址**：[`https://github.com/losewight/silver-palace-agent`](https://github.com/losewight/silver-palace-agent)
 
 ### 相对上游的改动摘要
 
 1. **CLI-First / Agent 层**：新增 `src/agent_bridge/` 与可移植入口 `oksp.ps1`，为 AI Agent 与脚本提供 `status`、`catalog`、`config-get`、`config-set`、`run`、`plan`、`logs`、`stop`、`dev start|probe|screenshot|reload|tasks`、`archive-pending`、`wait-run` 等子命令；内置默认安全的精力护栏（`--spend-energy`、`--dry-run`、`--max-energy`）、`--restore-configs`、`--auto-launch`、`--wait` 与 JSON 输出。
 2. **玩法与稳定性增强**：新增红藤秘弈蒙特卡洛求解器（`src/daily_flow/vine_engine/mc_*.py`）、希尔伯特旅馆层级/自动续打增强、地产 + 协助单次衔接、历练结算与恢复修复。
 3. **选择性合并上游 `8f2bb10`（`v0.0.43+`）**，排除：定时日常/自动关机、UI 外观主题与日常预设界面改版、后台 `PostMessage`/`WindowPos` 点击、红藤秘弈「精算最优」、手机远程界面、非简体中文客户端启动器/标题页适配补丁、微信赞赏。
-4. **解耦上游自动更新**：`pyappify.yml` 的 `update.sources: []`、更新源 ID 常量置空、`src/config.py` 的 `links: {}`、`src/update_notice.py` 的 `RELEASES = ''`；`.github/workflows/release.yml` 默认禁用（`if: vars.ENABLE_FORK_RELEASE == 'true'`）。
+4. **解耦上游自动更新**：`pyappify.yml` 的 `update.sources: []`、更新源 ID 常量置空、`src/config.py` 的 `links.default.github` 与 `src/update_notice.py` 的 `RELEASES` 均已指向本 Fork 仓库；`.github/workflows/release.yml` 默认禁用（`if: vars.ENABLE_FORK_RELEASE == 'true'`）。
 
 ## 快速开始
 
@@ -58,8 +58,8 @@
 ### 从源码安装
 
 ```powershell
-git clone <your-fork-url>
-cd ok-sp
+git clone https://github.com/losewight/silver-palace-agent.git
+cd silver-palace-agent
 py -3.12 -m venv .venv
 .venv\Scripts\python.exe -m pip install --only-binary=:all: --require-hashes -r requirements.txt
 ```

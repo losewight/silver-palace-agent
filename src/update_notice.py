@@ -8,8 +8,7 @@ from types import SimpleNamespace
 
 log = logging.getLogger('ok')
 _OPENER_LOCK = threading.RLock()
-# Fork notice: set to your fork's releases/latest URL when distributing packaged builds.
-RELEASES = ''
+RELEASES = 'https://github.com/losewight/silver-palace-agent/releases/latest'
 CERTIFICATE_FAILED = '更新网站的证书没有通过验证'
 NOT_CONNECTED = '没有连上更新网站'
 DISCONNECTED = '更新连接中断'

@@ -84,7 +84,7 @@ def build_config(exe: str, hwnd_class: str = '', title: str | re.Pattern = '', *
         'ocr': {'auto_simplify': True, 'default': {'lib': 'onnxocr', 'params': {'use_openvino': True}}},
         'template_matching': {'coco_feature_json': 'assets/features.json', 'template_folder': 'assets/templates'},
         'about': '基于 Xicheng-Z/ok-sp（AGPL-3.0）二次开发的 AI Agent CLI-First 分支\n基于 ok-script（Copyright 2026 ok-oldking）\nhttps://github.com/ok-oldking/ok-script',
-        'links': {},
+        'links': {'default': {'github': 'https://github.com/losewight/silver-palace-agent'}},
         'onetime_tasks': [list(item) for item in (TOOL_TASKS if diagnostics else ONETIME_TASKS)],
         'trigger_tasks': [list(item) for item in (BACKGROUND_TASKS if diagnostics else BACKGROUND_TASKS + ASSIST_TASKS)],
         **({'child_session': child_session} if child_session is not None else {}),

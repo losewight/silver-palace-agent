@@ -21,14 +21,14 @@ This repository is a public fork of [`Xicheng-Z/ok-sp`](https://github.com/Xiche
 
 - **Modification date**: 2026-12-30
 - **License**: GNU AGPL-3.0 ([`LICENSE`](../LICENSE)); third-party code and asset notices are in [`THIRD_PARTY.md`](../THIRD_PARTY.md). Under AGPL-3.0 §5, this fork retains the upstream copyright and license notices and documents its changes here.
-- **Clone URL**: this document does not assume a fork GitHub URL; examples use `<your-fork-url>`.
+- **Repository URL**: [`https://github.com/losewight/silver-palace-agent`](https://github.com/losewight/silver-palace-agent)
 
 ### Summary of changes from upstream
 
 1. **CLI-First / Agent layer**: added `src/agent_bridge/` and the portable `oksp.ps1` entry point with subcommands `status`, `catalog`, `config-get`, `config-set`, `run`, `plan`, `logs`, `stop`, `dev start|probe|screenshot|reload|tasks`, `archive-pending`, and `wait-run`, plus safe-by-default energy guardrails (`--spend-energy`, `--dry-run`, `--max-energy`), `--restore-configs`, `--auto-launch`, `--wait`, and JSON output.
 2. **Gameplay and stability fixes**: Monte Carlo Vine solver (`src/daily_flow/vine_engine/mc_*.py`), hotel tier / auto-continue enhancements, single-pass estate + assist handoff, and training settlement / recovery fixes.
 3. **Selective merge of upstream `8f2bb10` (`v0.0.43+`)**, excluding: scheduled daily / auto-shutdown, UI appearance and daily preset UI redesign, background `PostMessage`/`WindowPos` clicks, Vine "optimal" solver, phone remote UI, non-Simplified-Chinese client launcher/title patches, and WeChat appreciation.
-4. **Decoupled upstream auto-update**: `pyappify.yml` `update.sources: []`, empty update-source ID constant, `src/config.py` `links: {}`, `src/update_notice.py` `RELEASES = ''`; `.github/workflows/release.yml` is disabled by default (`if: vars.ENABLE_FORK_RELEASE == 'true'`).
+4. **Decoupled upstream auto-update**: `pyappify.yml` `update.sources: []`, empty update-source ID constant, and `src/config.py` `links.default.github` / `src/update_notice.py` `RELEASES` updated to point to this fork; `.github/workflows/release.yml` is disabled by default (`if: vars.ENABLE_FORK_RELEASE == 'true'`).
 
 ## Quick start
 
@@ -43,8 +43,8 @@ This repository is a public fork of [`Xicheng-Z/ok-sp`](https://github.com/Xiche
 ### Install from source
 
 ```powershell
-git clone <your-fork-url>
-cd ok-sp
+git clone https://github.com/losewight/silver-palace-agent.git
+cd silver-palace-agent
 py -3.12 -m venv .venv
 .venv\Scripts\python.exe -m pip install --only-binary=:all: --require-hashes -r requirements.txt
 ```
