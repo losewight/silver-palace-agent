@@ -3,18 +3,18 @@
 > **目标读者**：接手排障、运行或二开的 AI Agent。本文件控制在 **≤12 KB（单次 `read_file` 可完整读完）**，只留路由、代码安全锚点、测试矩阵与活跃陷阱；**所有使用与维护规则的唯一权威源是 [`.agents/skills/ok-sp-automation/SKILL.md`](../.agents/skills/ok-sp-automation/SKILL.md)**，历史决策见 [decisions.md](decisions.md)。
 
 ```yaml
-doc_version: 3.2
+doc_version: 3.3
 upstream_baseline: ok-sp upstream/main @ 8f2bb10 (v0.0.43+, selective merge)
 last_verified_date: 2026-12-30
-working_root: D:\ok-sp
-embedded_python: D:\ok-sp\python\python.exe
-cli_entry: D:\ok-sp\oksp.ps1 (src.agent_bridge.runner)
-authoritative_skill: D:\ok-sp\.agents\skills\ok-sp-automation\SKILL.md
+working_root: <repo>
+embedded_python: python (Python 3.12; python\python.exe / .venv\Scripts\python.exe / py -3.12)
+cli_entry: oksp.ps1 (src.agent_bridge.runner)
+authoritative_skill: .agents/skills/ok-sp-automation/SKILL.md
 ```
 
 **按需扩展阅读**（不要默认全读）：
-- [module_map.md](module_map.md)：架构分层、4 条核心调用链、11 个 `MANUAL_TASKS` 清单、全仓模块职责地图。
-- [local_overrides.md](local_overrides.md)：本机二开改动台账（`U1` / `L1`–`L11`）与上游升级自查表。
+- [module_map.md](module_map.md)：架构分层、4 条核心调用链、13 个 `MANUAL_TASKS` 清单、全仓模块职责地图。
+- [local_overrides.md](local_overrides.md)：本机二开改动台账（`U1`–`U2` / `L1`–`L12`）与上游升级自查表。
 - [maintenance_log.md](maintenance_log.md)：实机运行规范、阶段验证快照与最近 15 条维护变更日志。
 
 ---
@@ -41,7 +41,7 @@ authoritative_skill: D:\ok-sp\.agents\skills\ok-sp-automation\SKILL.md
 | 战斗、打轴、历练（单本/队列） | `src/tasks/{CombatTask,AxisTask,TrainingTask}.py`, `src/daily_flow/modules/{combat,training_run,training_queue}.py` | `test_combat.py`, `test_combat_entries.py`, `test_axis_task.py`, `test_training_run.py`, `test_training_queue.py` |
 | 咖啡/速清 & 红藤（MC / E_s） | `src/tasks/ActivityTask.py`, `src/daily_flow/modules/{coffee*,vine*}.py`, `src/daily_flow/vine_engine/` | `test_coffee.py`, `test_vine.py`, `test_vine_strategy.py`, `test_vine_mc.py`, `test_vine_speedup.py` |
 | 旅馆（选人/选卡/寻门/退房） | `src/tasks/HotelTask.py`, `src/daily_flow/modules/hotel*.py`, `src/daily_flow/{char_catalog,char_recog}.py` | `test_hotel_entry.py`, `test_hotel_door.py`, `test_hotel_flow.py`, `test_hotel_roster_and_strategy.py` |
-| 悬赏 / 狼人 / 自动采集 / 抽卡专页 | `src/tasks/{BountyTask,StreetHuntTask,GatherTask,GachaTask}.py` | `test_bounty.py`, `test_gather.py`, `test_architecture_entries.py` |
+| 悬赏 / 狼人 / 自动采集 / 群猎 / 工坊路线 / 抽卡专页 | `src/tasks/{BountyTask,StreetHuntTask,GatherTask,HerdTask,WorkshopRouteTask,GachaTask}.py` | `test_bounty.py`, `test_gather.py`, `test_architecture_entries.py` |
 | Agent 编排、CLI-First、实时调试、配置 API | `oksp.ps1`, `src/agent_bridge/{catalog,config_manager,dev_client,plan_task,runner,headless_stub}.py` | `test_agent_bridge.py` |
 | 探索小地图定位（只读实验） | `src/daily_flow/modules/exploration/{geo,locate,pack,replay}.py` | `test_explore_locate.py`, `test_explore_map.py` |
 | 模板缩放、OCR、失败摘要、UI | `src/{template_scale,overview}.py`, `src/daily_flow/{ocr,template_match,failure,stop_outcome,report}.py` | `test_template_scales.py`, `test_failure_messages.py`, `test_stop_outcome.py` |
@@ -50,8 +50,8 @@ authoritative_skill: D:\ok-sp\.agents\skills\ok-sp-automation\SKILL.md
 
 ## 2. 运行环境与目录红线
 
-- **工作目录 / Python**：`D:\ok-sp`；`D:\ok-sp\python\python.exe`（Python 3.12，含 `ok-script 3.0.26`、`mcp`、`cv2`、`onnxocr-ppocrv6`、`pywin32`、`openvino`）。
-- **本机已扁平化并启用 Git（`main`）**：`main.py` 设置 `OK_DISABLE_PYAPPIFY=1`；本机源码态已移除 `ok-sp.exe` 与 PyAppify 更新器。
+- **工作目录 / Python**：`<repo>`；使用 Python 3.12（`python\python.exe`、`.venv\Scripts\python.exe`、`py -3.12` 或 `python`；避免 Python 3.14，`test_architecture` 会报 `__conditional_annotations__` 伪错）。项目内嵌 Python 含 `ok-script 3.0.26`、`mcp`、`cv2`、`onnxocr-ppocrv6`、`pywin32`、`openvino`。
+- **本仓库已扁平化并启用 Git（`main`）**：`main.py` 设置 `OK_DISABLE_PYAPPIFY=1`；源码态已移除 `ok-sp.exe` 与 PyAppify 更新器。
 - **不入库 / 脱敏目录**（已 `.gitignore`）：`python/`、`configs/`、`logs/`、`screenshots/`、`reports/`、`cache/`（可能含账号/UID/个人配置，禁公开或提交）。
 - **跨平台导入纪律**：新模块**不得在顶层**导入 `win32api`/`win32gui`/`psutil`/`ok`/`PySide6`，改为函数内延迟导入（除非列入 `tests/test_platform_imports.py` 的 `NEEDS_PLATFORM`）。
 - **搜索降噪**：根目录 `.rgignore` 默认排除 `tasks/`（不删除原文件）；需查旧任务卡用 `rg --no-ignore`。
@@ -72,8 +72,8 @@ authoritative_skill: D:\ok-sp\.agents\skills\ok-sp-automation\SKILL.md
 ## 4. 定向测试命令矩阵（改完必跑）
 
 ```powershell
-Set-Location 'D:\ok-sp'
-$PY = 'D:\ok-sp\python\python.exe'
+Set-Location <repo>
+$PY = 'python'  # Python 3.12：python\python.exe / .venv\Scripts\python.exe / py -3.12
 
 # 1. Agent 桥接 + 架构/循环/冷启动/跨平台自检（改 agent_bridge 或依赖必跑）
 & $PY -X utf8 -m unittest tests.test_agent_bridge tests.test_architecture tests.test_import_cycles tests.test_architecture_entries tests.test_platform_imports -v
@@ -109,5 +109,5 @@ $PY = 'D:\ok-sp\python\python.exe'
 10. **脱离宿主提权与自动拉起**：`runner.py run`/`plan` 内置临时交互式最高权限计划任务脱离 `run_command` Job Object，并默认 `--auto-launch`（游戏未开时经隔离 `LauncherTask` 子进程拉起）；`oksp.ps1` 会临时切换 `$OutputEncoding` 为 UTF-8 防 PS 5.1 管道中文乱码。
 11. **`check_overlay_close` 也检查 `legacy_path`**：局部待核验隔离须同时在 `has_pending`、`pending_message`、`check_overlay_close` 放行 `estate-pending.txt`。
 12. **`enable_mcp=True` 偶发 pydantic 循环导入**：`create_mcp_app` 启动时序偶发（进程停在 `connecting`），直接重试 `.\oksp.ps1 run`/`plan`，勿手改运行记录。
-13. **外部 `ok-sp` MCP 已退役归档（CLI-First）**：原 `ok-sp-agent/server.py` 与配置项已 Git 备份（`backup/pre-cli-first-20261229`），统一使用 `.\oksp.ps1` 杜绝 stale 缓存与忘挂 waiter。
-14. **勿用系统 `py -3`（3.14）跑架构自检**：`tests.test_architecture` 在 Python 3.14 会报 `catalog.py:0 ['__conditional_annotations__']` 伪错，统一用 `D:\ok-sp\python\python.exe`（3.12.10）。
+13. **外部 `ok-sp` MCP 已退役归档（CLI-First）**：原 `ok-sp-agent/server.py` 与配置项已归档（本机历史备份），统一使用 `.\oksp.ps1` 杜绝 stale 缓存与忘挂 waiter。
+14. **勿用 Python 3.14 跑架构自检**：`tests.test_architecture` 在 Python 3.14 会报 `catalog.py:0 ['__conditional_annotations__']` 伪错，统一用 Python 3.12（`.\oksp.ps1` / `python\python.exe` / `.venv\Scripts\python.exe` / `py -3.12`）。

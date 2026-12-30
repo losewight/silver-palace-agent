@@ -6,8 +6,8 @@ from src import task_registry as registry
 
 
 VERSION = 'v0.0.43'
-# 仅在 Mirror酱分配并核实资源 ID 后启用 OK 原生更新源。
-MIRRORCHYAN_RID = 'Xicheng-Z_ok-sp'
+# Fork notice: leave empty until your own MirrorChyan resource ID is configured.
+MIRRORCHYAN_RID = ''
 
 # 来自实机核对的客户端标识。窗口标题可能带尾部空格，交给 OK 时保留原值。
 GAME_EXE = 'SilverPalaceClient-Win64-Shipping.exe'
@@ -67,7 +67,7 @@ def build_config(exe: str, hwnd_class: str = '', title: str | re.Pattern = '', *
         windows['title'] = title
     return {
         'gui': {'type': 'qt', 'window_size': {'width': 1200, 'height': 800, 'min_width': 900, 'min_height': 560}},
-        'gui_title': 'ok-sp助手',
+        'gui_title': 'Silver Palace Agent',
         'gui_icon': 'assets/ok-sp.ico',
         'version': VERSION,
         'mirrorchyan_rid': MIRRORCHYAN_RID,
@@ -83,8 +83,8 @@ def build_config(exe: str, hwnd_class: str = '', title: str | re.Pattern = '', *
         'locale': 'zh_CN',
         'ocr': {'auto_simplify': True, 'default': {'lib': 'onnxocr', 'params': {'use_openvino': True}}},
         'template_matching': {'coco_feature_json': 'assets/features.json', 'template_folder': 'assets/templates'},
-        'about': 'QQ 交流群 698130590\n基于 ok-script（Copyright 2026 ok-oldking）\nhttps://github.com/ok-oldking/ok-script',
-        'links': {'default': {'github': 'https://github.com/Xicheng-Z/ok-sp'}},
+        'about': '基于 Xicheng-Z/ok-sp（AGPL-3.0）二次开发的 AI Agent CLI-First 分支\n基于 ok-script（Copyright 2026 ok-oldking）\nhttps://github.com/ok-oldking/ok-script',
+        'links': {},
         'onetime_tasks': [list(item) for item in (TOOL_TASKS if diagnostics else ONETIME_TASKS)],
         'trigger_tasks': [list(item) for item in (BACKGROUND_TASKS if diagnostics else BACKGROUND_TASKS + ASSIST_TASKS)],
         **({'child_session': child_session} if child_session is not None else {}),

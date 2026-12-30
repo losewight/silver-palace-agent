@@ -1,6 +1,8 @@
 name: PR tests
 
 on:
+  push:
+    branches: [main]
   pull_request:
     branches: [main]
   workflow_dispatch:
@@ -32,7 +34,7 @@ concurrency:
 jobs:
   parts:
     name: Windows 离线测试（第 ${{ matrix.part }} 组）
-    if: github.event_name == 'pull_request' || (github.repository == 'Xicheng-Z/ok-sp' && startsWith(github.ref, 'refs/heads/release/v'))
+    if: github.event_name == 'pull_request' || github.event_name == 'push' || (github.repository == 'Xicheng-Z/ok-sp' && startsWith(github.ref, 'refs/heads/release/v'))
     runs-on: windows-2022
     timeout-minutes: 12
     strategy:
@@ -144,7 +146,7 @@ jobs:
   offline:
     name: Windows x64 / Python 3.12
     needs: parts
-    if: always() && (github.event_name == 'pull_request' || (github.repository == 'Xicheng-Z/ok-sp' && startsWith(github.ref, 'refs/heads/release/v')))
+    if: always() && (github.event_name == 'pull_request' || github.event_name == 'push' || (github.repository == 'Xicheng-Z/ok-sp' && startsWith(github.ref, 'refs/heads/release/v')))
     runs-on: ubuntu-24.04
     timeout-minutes: 2
     steps:

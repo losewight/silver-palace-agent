@@ -5,9 +5,9 @@ regressions finish much faster on multi-core Windows machines without altering
 any test semantics or sharing module-level mocks/state across files.
 
 Usage:
-    D:\\ok-sp\\python\\python.exe -X utf8 tools/run_tests_parallel.py
-    D:\\ok-sp\\python\\python.exe -X utf8 tools/run_tests_parallel.py tests/test_vine*.py tests/test_agent_bridge.py
-    D:\\ok-sp\\python\\python.exe -X utf8 tools/run_tests_parallel.py --jobs 6 --timeout 180
+    python -X utf8 tools/run_tests_parallel.py
+    python -X utf8 tools/run_tests_parallel.py tests/test_vine*.py tests/test_agent_bridge.py
+    python -X utf8 tools/run_tests_parallel.py --jobs 6 --timeout 180
 """
 from __future__ import annotations
 

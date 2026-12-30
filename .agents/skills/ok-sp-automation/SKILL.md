@@ -1,7 +1,7 @@
 ---
 name: ok-sp-automation
 description: >-
-  Single Source of Truth (SSoT) for operating and maintaining ok-sp (D:\ok-sp)
+  Single Source of Truth (SSoT) for operating and maintaining ok-sp
   Silver Palace (白银之城) PC automation. Covers daily natural-language usage,
   pending-record gatekeeping, live troubleshooting, upstream merges, architecture
   boundaries, testing, and template/doc maintenance. Activate for any ok-sp task.
@@ -9,16 +9,18 @@ description: >-
 
 # ok-sp 唯一权威文档（CLI-First · 使用与维护 · SSoT）
 
-> **SSoT 声明**：本文件（`D:\ok-sp\.agents\skills\ok-sp-automation\SKILL.md`）是 `ok-sp`（`D:\ok-sp`）的**唯一权威文档**，统一覆盖**日常使用**与**项目维护**。
-> 本项目已收口为 **CLI-First（单一仓库内 CLI，零外部 MCP、零 stale 缓存）**，**完全由大模型全权操作与维护，用户只用自然语言描述**。`AGENTS.md`、`CLAUDE.md`、`.github/copilot-instructions.md`、`context/*` 及全局存根均不构成第二套规范；**任何冲突一律以本文件为准**。
+> **说明**：本文件是可选 Agent Skill 模板（适用于任何支持 Skill/指令文件的 Coding Agent）；工具无关的通用 CLI 指南见 [docs/agent-cli.md](../../../docs/agent-cli.md)。
+>
+> **SSoT 声明**：本文件（`.agents/skills/ok-sp-automation/SKILL.md`）是 `ok-sp` 仓库的**唯一权威文档**，统一覆盖**日常使用**与**项目维护**。
+> 本项目提供 CLI-First 自动化入口与 Agent 协作规范：**CLI-First（单一仓库内 CLI，零外部 MCP、零 stale 缓存），由 AI Agent 按规范闭环操作与维护，用户用自然语言描述即可**。`AGENTS.md`、`CLAUDE.md`、`.github/copilot-instructions.md`、`context/*` 及全局存根均不构成第二套规范；**任何冲突一律以本文件为准**。
 
 ## 0. 运营授权、待核验与不可省略的底线
 
-1. **纯本地实时循环 + 大模型闭环维护**：
+1. **纯本地实时循环 + Agent 闭环维护**：
    - 游戏运行中的实时决策、识图与键鼠控制**仅使用纯本地视觉与标准键鼠**（禁读内存、DLL 注入、改封包、绕过反作弊、实时调在线模型看帧）。
-   - 停机复盘、终态截图/日志诊断、配置编排、源码修复、合并上游与回归测试由大模型全权闭环完成。
+   - 停机复盘、终态截图/日志诊断、配置编排、源码修复、合并上游与回归测试由 AI Agent 闭环完成。
 2. **输入安全护栏（不可削弱）**：保留窗口身份、前台与 16:9 尺寸校验、任务互斥租约、**F10** 最高优先级急停、失焦/异常松键与遮挡拒点；仅在已确认页面和唯一目标上输入，未知/冲突/遮挡时立即停按。
-3. **异常自诊自修**：异常停机后**停止盲按**，由大模型读取日志与截图自行定位、修复代码并跑测试闭环。仅在需要登录/密码/验证码/真钱交易或待核验**证据不足**时找用户。
+3. **异常自诊自修**：异常停机后**停止盲按**，由 AI Agent 读取日志与截图自行定位、修复代码并跑测试闭环。仅在需要登录/密码/验证码/真钱交易或待核验**证据不足**时找用户。
 4. **待核验记录（证据核验 + 单次告知）**：
    - 严禁盲删、盲改或绕过 `configs/daily-pending*.json`、`configs/estate-pending.txt` 及保护锁（`daily-pending-blocked-*.json` / `daily-pending-archiving-*.json`）。
    - 先核查 JSON + 日志 + `final_screenshot` / 错误截图：
@@ -30,8 +32,8 @@ description: >-
 
 ## 1. 环境与 CLI 入口（基线：`v0.0.43+ / 8f2bb10` 选择性合入，13 个 `MANUAL_TASKS`）
 
-- 工作目录：`D:\ok-sp`；**必须使用项目内嵌 Python**：`D:\ok-sp\python\python.exe`（3.12.10）。勿用系统 `py -3`（3.14.4 会在 `test_architecture` 报 `__conditional_annotations__` 伪错）。
-- 统一入口：`.\oksp.ps1 <cmd>`（自动切 UTF-8 管道编码并调用 `D:\ok-sp\python\python.exe -X utf8 -m src.agent_bridge.runner`）；外部 `ok-sp` MCP 已退役归档（备份见 `%USERPROFILE%\.gemini\config\mcp_servers\ok-sp-agent` 标签 `backup/pre-cli-first-20261229`）。
+- 工作目录：`<repo>`（仓库根目录）；**推荐使用 Python 3.12**（项目内嵌 `python\python.exe`、虚拟环境 `.venv\Scripts\python.exe`、或系统 `py -3.12` / `python` 均可）。**勿用 Python 3.14**（会在 `test_architecture` 报 `__conditional_annotations__` 伪错）。
+- 统一入口：`.\oksp.ps1 <cmd>`（自动切 UTF-8 管道编码并调用 Python 3.12 `-X utf8 -m src.agent_bridge.runner`，按 `python\python.exe` → `.venv\Scripts\python.exe` → `py -3.12` → `python` 顺序回退）；外部 `ok-sp` MCP 已退役归档（本机历史备份）。
 
 ### 命令速查表
 
@@ -71,17 +73,17 @@ description: >-
 
 ## 3. 项目维护与二开规范
 
-1. **按需读索引**：改 `D:\ok-sp\src\` 前读 [context/AI_CODEBASE_MANUAL.md](../../../context/AI_CODEBASE_MANUAL.md)（≤12 KB 路由索引）；跨模块/台账/历史经 `context/INDEX.md` 按需读分卷并按 §0 同步更新。
+1. **按需读索引**：改 `src/` 前读 [context/AI_CODEBASE_MANUAL.md](../../../context/AI_CODEBASE_MANUAL.md)（≤12 KB 路由索引）；跨模块/台账/历史经 `context/INDEX.md` 按需读分卷并按 §0 同步更新。
 2. **架构与边界**：动手前查 `docs/architecture.md` 与实际调用方。界面展示、任务编排、玩法判断、共享能力参数注入；禁公共核心反向导入新玩法、按任务名分支或加玩法专用开关；优先复用 `ok-script` 原生接口与 `run_combat`；旅馆独立于小地图；`src/agent_bridge/{catalog,config_manager,runner,dev_client,headless_stub}.py` 顶层禁导 `win32*`/`psutil`/`ok`/`PySide6`/`PIL`/`cv2`/`numpy`。
 3. **模板与隐私纪律**：只保留并发布写入 `assets/templates.sha256` 的脱敏模板；严禁将整帧截图、录屏、日志、账号名、UID、密钥、个人 `configs/`、待核验记录、`reports/`、`screenshots/`、`cache/`、`python/` 提交进 Git。
 4. **证据分层（诚实表述）**：严格区分「代码已实现 / 合成测试 / 录像回放 / 离屏界面测试 / 实机操作 / 到账证据」；不编造机制、模板、坐标或结果。
-5. **必跑验证（使用项目 Python 3.12.10）**：
+5. **必跑验证（使用 Python 3.12）**：
    ```powershell
-   Set-Location 'D:\ok-sp'
-   $PY = 'D:\ok-sp\python\python.exe'
+   Set-Location <repo>
+   $PY = 'python'  # Python 3.12：python\python.exe / .venv\Scripts\python.exe / py -3.12
    & $PY -S -m unittest tests.test_architecture tests.test_import_cycles tests.test_architecture_entries -v
    & $PY -X utf8 -m unittest tests.test_agent_bridge tests.test_platform_imports tests.test_distribution -v
    # 大改动 / 合并上游后全量并行回归
    & $PY -X utf8 tools/run_tests_parallel.py --jobs 6 --timeout 180
    ```
-   合并上游前先打 `backup/*` 分支与标签，保持可回滚。
+   合并上游前先打本地备份分支/标签，保持可回滚。

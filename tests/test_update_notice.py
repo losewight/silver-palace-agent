@@ -112,6 +112,8 @@ class UpdateNoticeTests(unittest.TestCase):
                                         start=Mock(), stop_current_task=Mock(), pause=Mock())
         self.enterContext(patch('ok.og', SimpleNamespace(executor=self.executor)))
         self.addCleanup(urllib.request.install_opener, None)
+        # Fork defaults RELEASES to ''; exercise download button wiring with a synthetic URL.
+        self.enterContext(patch.object(update_notice, 'RELEASES', 'https://example.invalid/releases/latest'))
         update_notice.install(window)
 
     def wait_for(self, action):

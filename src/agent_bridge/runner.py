@@ -1,4 +1,4 @@
-"""CLI & elevated runtime entrypoint for Antigravity <-> ok-sp deep integration."""
+"""CLI & elevated runtime entrypoint for AI Agent <-> ok-sp deep integration."""
 from __future__ import annotations
 
 import argparse

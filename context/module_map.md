@@ -9,7 +9,7 @@
 1. **识别与决策层（纯函数/无副作用）**：`estate_reader.py`、`vine_engine/*`、`hotel_{entry,door,cards,roster,strategy,special}.py`、`training_{catalog,level,combat_nav,queue}.py`、`roam_paging.py`、`char_recog.py`、`exploration/*`——输入归一化 `1920×1080` BGR 帧或状态，仅输出下一步意图。
 2. **协议与编排层（`src/daily_flow/`）**：`contracts.py` 定义 `EvidenceLevel` / `ModuleStatus` / `ActionPlan` / `ModuleResult`；`DailyOrchestrator` 串联模块、恢复与交接；`ActionGateway` 是唯一动作提交点。
 3. **安全护栏层**：四大守门员——`WindowLeaseManager`（单飞互斥）、`ActionJournal`（提交前 fsync 落盘待核验）、`FrameGate`（拒收旧帧/共用内存帧/分辨率突变）、`LiveInput` / `EstateInput`（F10 + 身份 + 前台/遮挡核验）。
-4. **入口与外部桥接层**：`main.py`（GUI/CLI）、`src/tasks/*.py`（11 大 `MANUAL_TASKS`）、`src/agent_bridge/*`（自然语言编排 + MCP 对接）。
+4. **入口与外部桥接层**：`main.py`（GUI/CLI）、`src/tasks/*.py`（13 大 `MANUAL_TASKS`）、`src/agent_bridge/*`（自然语言编排 + CLI 对接）。
 
 ## 2. 四条核心调用链
 
@@ -53,7 +53,7 @@ DailyUnifiedTask.run()
      └─ DailyReport.save() -> reports/daily/YYYY-MM-DD-<id>.json
 ```
 
-### D. 11 大对外手动任务（`src/task_registry.py:57-67` / `src/config.py:MANUAL_TASKS`）
+### D. 13 大对外手动任务（`src/task_registry.py:57-70` / `src/config.py:MANUAL_TASKS`）
 | 任务类 | 分组 | 旧编号 | 说明（实时字段以 `.\oksp.ps1 catalog` 为准） |
 | :--- | :--- | :---: | :--- |
 | `DailyUnifiedTask` | 日常 | `-t 1`（原普通入口） | 一键日常（含地产/协助/邮件/声望/成就/漫游/侦探行令/可选自动历练与 `all_dungeons`） |
@@ -67,8 +67,10 @@ DailyUnifiedTask.run()
 | `BountyTask` | 古董币获取 | — | 自动悬赏（接取并完成告示板悬赏） |
 | `StreetHuntTask` | 古董币获取 | — | 自动刷狼人（在街上寻找伪装者） |
 | `GatherTask` | 角色培养 | — | 自动采集（实验；仅前台运行，自录路线沿途捡材料） |
+| `HerdTask` | 角色培养 | — | 按培养目标逐处打怪，统计掉落 |
+| `WorkshopRouteTask` | 角色培养 | — | 工坊路线回放（回放自己录制或工坊下载的路线） |
 
-> 另有专页任务 `GachaTask`（`PAGE_TASKS`）与常驻辅助 `CombatAssist` / `AxisTask` / `StoryAssist` / `TravelAssist`（`ASSIST_TASKS`）；旧独立地产与骑术入口已下线拒绝启动。
+> 另有专页任务 `GachaTask`（`PAGE_TASKS`，不计入 `MANUAL_TASKS`）与常驻辅助 `CombatAssist` / `AxisTask` / `StoryAssist` / `TravelAssist`（`ASSIST_TASKS`）；旧独立地产与骑术入口已下线拒绝启动。
 
 ## 3. 全仓目录与模块职责地图
 
@@ -76,7 +78,7 @@ DailyUnifiedTask.run()
 `python/`（内嵌 Python 3.12）、`main.py`、`src/`、`assets/`（`features.json` + `templates.sha256` + 被忽略的 PNG）、`cache/`、`configs/`、`context/`、`docs/`、`reports/`（`daily/`、`agent/`）、`screenshots/`（含 `error/`）、`logs/`（含 `mcp/`）、`tasks/`（上游 Issue 记录，`.rgignore` 默认排除搜索）、`tests/`、`tools/`。
 
 ### 3.2 顶层 `src/`
-- **配置与入口**：`config.py`（`VERSION`/`GAME_EXE`/`GAME_CLASS`/`blur_area`）、`task_registry.py`（11 `MANUAL` 登记单源）、`task_settings.py`、`wgc_compat.py`。
+- **配置与入口**：`config.py`（`VERSION`/`GAME_EXE`/`GAME_CLASS`/`blur_area`）、`task_registry.py`（13 `MANUAL` 登记单源）、`task_settings.py`、`wgc_compat.py`。
 - **启动与窗口输入**：`launcher.py`、`game_start.py`、`windows.py`、`estate_live.py`（`LiveInput`/身份校验/失焦拉回）、`estate_input.py`（`estate-pending.txt` 独占锁）、`startup_resize.py`。
 - **视觉与分辨率**：`resolution.py`、`template_scale.py`、`vision.py`。
 - **只读/UI/离线**：`connection_check.py`、`overview.py`（Qt 总览与待核验归档）、`preview.py`、`offline.py`、`estate_local.py`、`estate_window.py`、`estate.py`/`estate_reader.py`/`estate_run.py`、`daily.py`/`read_daily.py`/`mail.py`/`signin.py`/`rewards.py`/`training.py`/`rounds.py`/`inspection.py`。
@@ -94,14 +96,14 @@ DailyUnifiedTask.run()
 - （已移除的骑术玩法入口在 `src/daily_flow/modules/` 下已无 `riding*.py` 文件；旧计划仍被拒绝。）
 
 ### 3.4 `src/agent_bridge/` 与入口脚本（CLI-First）
-- `oksp.ps1`：根目录薄启动器（临时切 UTF-8 `$OutputEncoding` 支持 PS 5.1 管道中文，`runner.py` 透传退出码）。
-- `catalog.py`：动态内省全部 **11** 个 `MANUAL_TASKS`，含 `TRAINING_DROPS` 掉落映射与新短键说明。
+- `oksp.ps1`：根目录薄启动器（临时切 UTF-8 `$OutputEncoding` 支持 PS 5.1 管道中文，按 `python\python.exe` → `.venv\Scripts\python.exe` → `py -3.12` → `python` 顺序回退选择 Python 3.12，`runner.py` 透传退出码）。
+- `catalog.py`：动态内省全部 **13** 个 `MANUAL_TASKS`，含 `TRAINING_DROPS` 掉落映射与新短键说明。
 - `config_manager.py`：原子读写、`dry_run` 估算、快照回滚、`inspect_status(brief=True)`、`only_modules`/`skip_modules` 与历练短键（`rounds` 自动算预算、`budget`/`spend_energy`/`use_goal`/`potions`/`reserve`/`timeout`）。
 - `dev_client.py`：纯可移植原生 `LocalMcpServer` HTTP 客户端、`1280px WebP` 默认截图压缩、`extract_run_log_tail` 内联日志、`run_code(capture_after=...)` 与优雅停止 `stop_running`。
 - `plan_task.py`：`AgentPlanTask`（多任务串联、每步 `blocking_pending_for_tasks` 硬检、脱敏 `final_screenshot`、`restore_configs_after`）。
 - `runner.py`：统一权威 CLI（`status [--full]` / `catalog` / `run` / `plan` / `logs [--since/--run-id/--max-chars]` / `stop` / `dev start|probe|screenshot|reload|tasks` / `launch-game` / `config-get` / `config-set` / `run-plan` / `serve-mcp` / `archive-pending` / `wait-run`），内置交互式提权脱离 Job Object 与 `--auto-launch`。
 - `headless_stub.py`：无 Qt 环境下替代 `src.preview.Preview`。
-- 唯一权威文档：`D:\ok-sp\.agents\skills\ok-sp-automation\SKILL.md`（原外部 MCP `ok-sp-agent/server.py` 已归档至 Git 标签 `backup/pre-cli-first-20261229`）。
+- 唯一权威文档：`.agents/skills/ok-sp-automation/SKILL.md`（原外部 MCP `ok-sp-agent/server.py` 已归档，本机历史备份）。
 
 ### 3.5 `tools/` 辅助工具
 `run_tests_parallel.py`（并发单测）、`build_portable.py`、`verify_release.py`（校验 `assets/templates.sha256`）、`pr_recheck.py`、`hotel_replay_bench.py`、`offline_replay.py`、`combat_replay.py`、`explore_replay.py`、`training_signals.py`、`check_local_input.py`、`mail_synthetic_window.py`、`signin_synthetic_window.py`、`linux_tests/`。

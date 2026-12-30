@@ -277,7 +277,7 @@ class Poster:
         used = self._say('ok-sp', EDGE+30, y+20, 21, 'lead', 800)
         self._say('白银之城自动化助手', EDGE+40+used, y+21, 14, 'text', 600)
         self._say(f'一键日常 · 自动战斗 · 自动旅馆 · {TITLE}', EDGE+5, y+45, 12, 'soft')
-        self._say('开源免费  github.com/Xicheng-Z/ok-sp', EDGE+5, y+65, 11.5, 'soft')
+        self._say('基于开源项目  github.com/Xicheng-Z/ok-sp', EDGE+5, y+65, 11.5, 'soft')
         left, top = WIDE-EDGE-78, round(y/2)*2  # 对齐偶数坐标，缩到一半时每格仍有 3 个完整像素
         block(self.painter, QRectF(left, top, 78, 78), 14, QColor('#ffffff'))
         for row, line in enumerate(QR):  # 每格 2 个单位，四边各留 5 格空白

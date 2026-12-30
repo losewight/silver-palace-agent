@@ -1,4 +1,4 @@
-"""Multi-task pipeline BaseTask driven by natural-language plans from Antigravity."""
+"""Multi-task pipeline BaseTask driven by natural-language plans from an AI Agent."""
 from __future__ import annotations
 
 from datetime import datetime
@@ -198,7 +198,7 @@ class AgentPlanTask(BaseTask):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self.name = 'Agent 编排计划'
-        self.description = '由 Antigravity Agent 生成的多阶段自动化执行计划。'
+        self.description = '由 AI Agent 生成的多阶段自动化执行计划。'
 
     def _find_registered_task(self, canonical: str) -> BaseTask:
         for task in self.executor.onetime_tasks:

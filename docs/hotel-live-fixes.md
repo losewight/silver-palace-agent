@@ -1,6 +1,6 @@
 # 希尔伯特旅馆（ok-sp）实机调试与修复记录
 
-> 基于 `ok-sp v0.0.35`（`D:\ok-sp`）在《白银之城》实机（`1920×1080` / 125% DPI / 辉煌岁月层级 · 难度 I · 零体力）开展的 5 轮联调、根因定位、修复实现与回归测试记录。
+> 基于 `ok-sp v0.0.35` 在《白银之城》实机（`1920×1080` / 125% DPI / 辉煌岁月层级 · 难度 I · 零体力）开展的 5 轮联调、根因定位、修复实现与回归测试记录。
 
 ## 1. 当前联调进度
 
@@ -40,15 +40,15 @@
 ## 3. 测试验证
 
 ```powershell
-Set-Location 'D:\ok-sp'
-& 'D:\ok-sp\python\python.exe' -X utf8 -m unittest tests.test_hotel_entry tests.test_hotel_flow tests.test_hotel_roster_and_strategy tests.test_hotel_cards tests.test_hotel_door tests.test_hotel_special tests.test_hotel_buff_visibility tests.test_hotel_combat_regression tests.test_agent_bridge tests.test_estate_assist -v
+Set-Location <repo>
+& python -X utf8 -m unittest tests.test_hotel_entry tests.test_hotel_flow tests.test_hotel_roster_and_strategy tests.test_hotel_cards tests.test_hotel_door tests.test_hotel_special tests.test_hotel_buff_visibility tests.test_hotel_combat_regression tests.test_agent_bridge tests.test_estate_assist -v
 ```
 
 - 结果：`Ran 216 tests in 11.486s — OK`（全部通过）。
 
 ## 4. 注意事项与续测计划
 
-- 原 PyAppify 启动器及更新配置（`app.json` 等）已于 2026-12-26 移除并扁平化至 `D:\ok-sp`。
+- 原 PyAppify 启动器及更新配置（`app.json` 等）已于 2026-12-26 移除并扁平化至仓库根目录。
 - 下一轮直接从当前 2/8 房续跑 `HotelTask`（`旅馆难度: "最低"`，零体力）验证：① 2/8 房贴门脱困与横移穿门；② 3/8 ~ 8/8 房补给跳过、事件电话、首领战、退房离店与结算退出；③ 后续再测 `难度 II` 空阵容自动选人全链路。
 
 ## 5. 2026-12-26 v2 可观测性框架升级与难度 III 全通实测
@@ -58,8 +58,8 @@ Set-Location 'D:\ok-sp'
 - **难度 IV / V**：截至大厅复核仍处于锁定状态；`configs/HotelTask.json` 已恢复 `"旅馆难度": "最低"`，无待核验锁。
 
 ### 5.2 本轮新增框架与修复
-1. **飞行记录器与静止超时**（`src/daily_flow/modules/hotel_trace.py`）：内存环形缓冲（最近 80 条去重事件 + 10 张 UID 脱敏 720p JPEG 关键帧），仅在停止时落盘 `reports/hotel_traces/`；`StuckTracker` 在非加载静止画面满 `12s` 提前收束（Run `131617` 实测从 `75s` 缩至 `33.44s`）。
-2. **导航状态收敛与阻尼横移控制器**（`src/daily_flow/modules/hotel_nav_state.py`）：18 个散落 `nonlocal` 变量收口为 `NavState`；新增 `StrafeController`（初始 `3000px/s` 在线标定 + 翻转阻尼 + 突破直行），配合 `close_label_action()` 在 `ly <= 35` 时放宽死区至 `±140px`，消除 `6/12` 门前 `530 ↔ 1080` 左右极限环振荡。
+1. **飞行记录器与静止超时**（`src/daily_flow/modules/hotel_trace.py`）：内存环形缓冲（最近 80 条去重事件 + 10 张 UID 脱敏 720p JPEG 关键帧），仅在停止时落盘 `reports/hotel_traces/`；`StuckTracker` 在非加载静止画面满 `12s` 提前收束（Run `131617` 实测从 `75s` 缩至 `33.44s`）。（注：`hotel_trace.py` 当前存在于 `src/daily_flow/modules/`，但尚未被运行时模块导入挂接，处于未挂接状态。）
+2. **导航状态收敛与阻尼横移控制器**（历史设计；`src/daily_flow/modules/hotel_nav_state.py` **当前仓库中并不存在**，疑为未合入或已移除）：当时设计将 18 个散落 `nonlocal` 变量收口为 `NavState`，并新增 `StrafeController`（初始 `3000px/s` 在线标定 + 翻转阻尼 + 突破直行），配合 `close_label_action()` 在 `ly <= 35` 时放宽死区至 `±140px`，消除 `6/12` 门前 `530 ↔ 1080` 左右极限环振荡。
 3. **离线 67 帧 CV 回归基准**（`tools/hotel_replay_bench.py`）：覆盖全部纯视觉检测器（本地基线 `cache/hotel_bench_baseline.json`），支持 `--compare` 输出增益/回归与帧耗时对比。
 4. **门标拒判遥测与选卡去刷屏**（`hotel_door.py` / `hotel_cards.py` / `hotel_special.py`）：`DoorTrack.last_rejected` 记录 `no_marker` 坐标；选卡策略日志按原因去重。
 5. **5 项实机根因修复**：

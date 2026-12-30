@@ -1,4 +1,4 @@
-"""Antigravity Agent deep-integration bridge for ok-sp.
+"""AI Agent deep-integration bridge for ok-sp.
 
 Provides validated config management, multi-task pipeline execution, live
 status/pending inspection, and native ok-script MCP server orchestration.

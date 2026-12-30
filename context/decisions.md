@@ -21,19 +21,19 @@
 
 ### Agent 编排层：收口为 CLI-First（单一仓库内 CLI），退役外部常驻 ok-sp-agent MCP
 
-- 日期与版本或提交：2026-12-29，提交 `0d2b6f3`（回滚标签 `backup/pre-cli-first-20261229`）
+- 日期与版本或提交：2026-12-29，提交 `0d2b6f3`（合并前备份，本机历史备份）
 - 问题或约束：
   - 常驻 stdio MCP（外部 `ok-sp-agent/server.py`）的 `oksp_run_plan` 同步阻塞、无后台事件回调，导致 `oksp_wait_run` 0 次被调用，调用方被迫走「MCP 启动 → 下一轮切 CLI `wait-run`」两段式流程并在长上下文下漏挂 waiter（实测空等 282 s）。
-  - 源码迭代后常驻 MCP 缓存旧模块产生 stale 税与双套维护；开局 lazy 预读 11 次 schema JSON；`oksp_run_code` 不内联 `run.log` 导致每次探测多走读日志回合；且经本机历史轨迹核实，Antigravity 会把 MCP `ImageContent` 落盘为 `media_0.png`，同样需要 `read_file`，未能省掉看图回合。
+  - 源码迭代后常驻 MCP 缓存旧模块产生 stale 税与双套维护；开局 lazy 预读 11 次 schema JSON；`oksp_run_code` 不内联 `run.log` 导致每次探测多走读日志回合；且经本机历史轨迹核实，部分 Agent 会把 MCP `ImageContent` 落盘为 `media_0.png`，同样需要 `read_file`，未能省掉看图回合。
 - 证据：对话 `b1628615-dc74-4733-9b25-0010ee4dc8a2` 全量 380 步轨迹；本机 `js-reverse.take_screenshot` / `cua-driver.computer` 历史记录；`oksp.ps1`、`src/agent_bridge/{catalog,config_manager,dev_client,runner}.py`、`tests/test_agent_bridge.py`。
 - 结果：
-  - 已核实的事实：移除 `mcp_config.json` 中 `ok-sp` 条目并原地 Git 备份（`3c656c8` / `backup/pre-cli-first-20261229`）；全部能力收口至 `oksp.ps1` + `src/agent_bridge/`（`run`/`plan` 默认 `--wait`、`--auto-launch`、`--restore-configs`，内置交互式最高权限计划任务脱离 Job Object）；`dev probe` 内联 `log_tail` 并支持 `--capture` 默认输出 `1280px WebP`。
+  - 已核实的事实：移除 `mcp_config.json` 中 `ok-sp` 条目并原地 Git 备份（`3c656c8`，本机历史备份）；全部能力收口至 `oksp.ps1` + `src/agent_bridge/`（`run`/`plan` 默认 `--wait`、`--auto-launch`、`--restore-configs`，内置交互式最高权限计划任务脱离 Job Object）；`dev probe` 内联 `log_tail` 并支持 `--capture` 默认输出 `1280px WebP`。
   - 测量结果：PS 5.1 烟测 `status` brief 从 `3393 B` 降至 `638 B`（-81.2%），`catalog --summary` 含 `training_drops` 为 `2325 B`；架构/循环/冷启动 `19/19 PASS`，`test_agent_bridge`（`45/45`）+ `test_platform_imports` + `test_distribution` `91/91 PASS`，全量并行回归 340 模块 / 7163 测无新增回归（仅 3 项既有基线失败）。
   - 假设：通过单命令 `run`/`plan --wait` 与紧凑回包可消除漏挂 waiter 并降低长对话推理延迟（待实机日常连续验证）。
 - 证据等级：代码已实现 / 合成测试 / PS 5.1 只读与 dry-run 烟测。
 - 决定与理由：全面切换为 CLI-First；消除双套维护、stale 缓存与跨回合等待裂缝，并让任意带终端的 Coding Agent 通用。
 - 决定人：维护者确认（直接移除并 Git 备份后重构）。
-- 条件：Windows PowerShell 5.1 + 项目内嵌 Python 3.12.10（`D:\ok-sp\python\python.exe`）。
+- 条件：Windows PowerShell 5.1 + Python 3.12（`.\oksp.ps1` / `python\python.exe` / `.venv\Scripts\python.exe` / `py -3.12`）。
 - 未验证范围：未发送实机游戏输入，真实提权 `launch_elevated_runner`、`auto_launch` 端到端拉起、`dev start`/`dev probe --capture` 待下次实机使用首验。
 - 何时复查：仅当后续需要在无 Shell 的纯聊天客户端操控 `ok-sp` 时，再评估在 CLI 之上增加极薄子进程转发层。
 
