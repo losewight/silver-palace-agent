@@ -10,8 +10,7 @@ import time
 from unicodedata import normalize
 
 from src.launcher_readonly import (
-    GLOBAL_ROOT, LAUNCHER_EXES, LAUNCHER_TITLE, global_install as _global_install,
-    launcher_button_center, launcher_button_status,
+    LAUNCHER_EXES, LAUNCHER_TITLE, launcher_button_center, launcher_button_status,
 )
 from src.config import GAME_EXE
 
@@ -21,6 +20,7 @@ TAPTAP_URL = ('taptap://taptap.com/app?app_id=754910&auto_launch=true'
               '&ch_src=desktop---&game_type=pc&platform=pc')
 
 PLAY_LABEL, PLAY_CLASS = '开始游戏', 'GameStatusButton'
+GLOBAL_ROOT = 'silverpalacelauncherglobal'
 GLOBAL_EXE = GLOBAL_ROOT + '.exe'
 GLOBAL_TITLE = '白银之城Global'
 CLOSE_LAUNCHER_SWITCH = '游戏关闭后关闭启动器'
@@ -156,6 +156,10 @@ def _registered_launcher(game_path):
     return next(iter(candidates), None)
 
 
+def _global_install(game_path):
+    return bool(game_path) and GLOBAL_ROOT in str(game_path).replace('\\', '/').casefold().split('/')
+
+
 def check_launch_install(saved, actual, *, exact=False):
     """冷启动期间 OK 会刷新设备路径，用启动前的记录防止串服。"""
     if saved and (exact or _global_install(saved) or _global_install(actual)):
@@ -284,7 +288,7 @@ def _launcher_windows(*, include_hidden=False):
             pid = win32process.GetWindowThreadProcessId(hwnd)[1]
             process = psutil.Process(pid)
             exe = Path(process.exe()).resolve(strict=True)
-            if exe.name.casefold() not in LAUNCHER_EXES:
+            if exe.name.casefold() not in LAUNCHER_EXES and exe.name.casefold() != GLOBAL_EXE:
                 return True
             titled = (title == GLOBAL_TITLE if exe.name.casefold() == GLOBAL_EXE or _global_launcher(exe)
                       else LAUNCHER_TITLE in title)
