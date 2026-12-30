@@ -1,7 +1,6 @@
 """红藤桌边服务。只用已核验的本局秘密线索逐笔购买和更换商品。"""
 from collections import Counter
 from dataclasses import dataclass, replace
-import inspect
 import re
 from unicodedata import normalize
 
@@ -965,26 +964,14 @@ def handle_shop(task, native, lease, journal, read, guard, *, strategy=None, lev
             if (task.config.get(REFRESH_OPTION) is True and not seen_offer and refreshes < 2 and frame is not None
                     and strategy is not None and strategy.refresh_rounds()[0]):
                 view = _refresh_view(frame, task, hit)
-
-                def can_refresh(v):
-                    if getattr(strategy, 'policy', None) == '精算最优':
-                        sale_enabled = not tried_sale and task.config.get(SALE_OPTION) is True
-                        try:
-                            params = inspect.signature(strategy.should_refresh).parameters
-                        except (TypeError, ValueError):
-                            params = {}
-                        if 'allow_sale' in params or any(
-                            p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()
-                        ):
-                            return strategy.should_refresh(v.clues, v.price, refreshes, allow_sale=sale_enabled)
-                    return strategy.should_refresh(v.clues, v.price, refreshes)
-
-                if view and expected_balance in (None, view.clues) and can_refresh(view):
+                if (view and expected_balance in (None, view.clues)
+                        and strategy.should_refresh(view.clues, view.price, refreshes)):
                     balance = _refresh(task, native, journal, sample, check, view)
                     if balance is _MISSED:
                         journal.assert_clear()
                         frame, hit = sample()
-                        if _refresh_view(frame, task, hit) == view and can_refresh(view):
+                        if (_refresh_view(frame, task, hit) == view
+                                and strategy.should_refresh(view.clues, view.price, refreshes)):
                             balance = _refresh(task, native, journal, sample, check, view)
                     if balance is None or balance is _MISSED:
                         refreshes = 2  # 这家店不再更换，接着打牌
