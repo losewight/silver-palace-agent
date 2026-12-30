@@ -365,8 +365,7 @@ def choose(
     role = st.get('role')
     masked_count = int(st.get('masked_count', 0))
     money = st.get('money')
-    rnd_no, _, rounds_left = parse_round(st.get('cur_round'))
-    final_round = rnd_no is not None and rounds_left == 0
+    _, _, rounds_left = parse_round(st.get('cur_round'))
     hand_codes = encode_cards(cards)
     if not hand_codes or not 1 <= plays <= 4 or not 0 <= disc <= 4 or need < 1:
         raise ValueError('Invalid hand, plays, discards or target')
@@ -423,12 +422,10 @@ def choose(
             return finish_return(0, cert.mask, cert.mode, cert.proof_status, 1.0)
         return finish_return(0, best_move.mask, 'empty_pile_best', 'ESTIMATED', 0.0)
 
-    # Deterministic per-state RNG (cross-process reproducible; ignore irrelevant money on confirmed final round)
-    seed_money = None if final_round else money
+    # Deterministic per-state RNG (cross-process reproducible)
     seed = stable_seed(
         'precision_v1', role, cards, plays, disc, need, available,
-        st.get('cur_round'), seed_money,
-        tuple((k.get('name'), k.get('red', 0), k.get('mult', 1)) for k in st.get('knowers', ())),
+        st.get('cur_round'), money, tuple((k.get('name'), k.get('red', 0), k.get('mult', 1)) for k in st.get('knowers', ())),
         tuple(sorted((h, tuple(v)) for h, v in (st.get('levels') or {}).items() if v)),
         len(pool_info.cards),
     )
@@ -445,26 +442,19 @@ def choose(
 
     # 6. Multi-play in-hand certified finish (BEFORE MC! Covers 最后一战 + 4D growth + min-plays-first!)
     if plays >= 2:
-        # Depth-2 on <=8 cards has at most C(8,<=5)^2 = 47,524 pairs; 50,000 nodes guarantees exhaustive certification.
-        cert_nodes = 50000 if len(hand_codes) <= 8 else 35000
         cert = certified_multi_play_finish(
             hand_codes, root_moves, need, plays, disc, scorer, growth_weights,
-            rounds_left, pile_empty=False, max_nodes=cert_nodes,
+            rounds_left, pile_empty=False, max_nodes=35000,
         )
         if cert is not None:
             # Even a five-card discard plus five-card kill costs less
-            # than two singles. Preserve valuable guaranteed growth unless confirmed final round.
-            if (disc and pool_info.consistent
-                    and (final_round or (not scorer.active_grows and not (scorer.has_kuxiu and disc == 3)))):
-                if deadline_ms is not None and (time.perf_counter() - t_start) * 1000.0 >= deadline_ms:
-                    return finish_return(0, cert.mask, cert.mode, cert.proof_status, 1.0, deadline_hit=True)
-                # Guaranteed 2-play backup redraw requires next-turn depth-2 search to be exhaustive (total hand <= 8).
-                backup_cards = (cert.cards if cert.mode == 'multi_play_finish_2'
-                                and len(hand_codes) + masked_count <= 8 else 0)
+            # than two singles. Preserve valuable guaranteed growth.
+            if (disc and pool_info.consistent and not scorer.active_grows
+                    and not (scorer.has_kuxiu and disc == 3 and rounds_left)):
+                backup_cards = cert.cards if cert.mode == 'multi_play_finish_2' else 0
                 redraw = certified_redraw(
                     hand_codes, pool_info.cards, available, plays, disc, need, scorer, best_move,
                     backup_cards=backup_cards, disc_coin_s=disc_coin_w,
-                    final_round=final_round,
                 )
                 if redraw:
                     return finish_return(1, redraw, 'certified_redraw', 'CERTIFIED')

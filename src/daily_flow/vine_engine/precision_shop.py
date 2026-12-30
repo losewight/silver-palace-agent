@@ -17,11 +17,7 @@ from .precision_core import (
     sort_codes,
     stable_seed,
 )
-from .precision_exact import growth_seconds
-from .precision_play import _rollout, rollout_from_state
-
-_NATIVE_ROLLOUT = rollout_from_state
-_UNSET = object()
+from .precision_play import rollout_from_state
 
 # All modeled knowers supported by advise.evaluate + market
 MODELED = es_value.MODELED
@@ -118,18 +114,11 @@ def _project_knowers(knowers: list[dict], avg_red_per_round: dict[str, float], a
     return out
 
 
-# Median costs for retry projections and five-field rollout providers.
+# rollout_from_state reports counts but not masks. Use the measured median
+# durations there. Campaign timing uses the actual number of cards selected.
 PLAY, DISCARD = 13.56, 5.31
 BUY, SELL, REROLL = 5.1, 4.5, 6.5
 SCREEN = 3
-# Estimated future value in seconds beyond a fixed-loadout rollout. Growth
-# and reliable blue bonuses scale with later purchases. The alternative is
-# reserving the slot and clues for a future shelf.
-CONTINUATION = {
-    '孤行之冠': 70, '双射之冠': 54, '稳定结构': 38, '苦修': 35, '节俭': 35,
-    '孪生之冠': 18, '公信之冠': 18, '奇巧之冠': 16, '饱和集': 16,
-    '穷途之冠': 10, '储君之冠': 10, '二进之冠': 6, '同盟': 6,
-}
 SYNERGIES = (
     {'同盟', '亲与爱', '血亲之冠', '同乐之冠', '同心拉格'},
     {'跳跃', '流淌之冠', '顺与从', '五月拉格'},
@@ -138,9 +127,6 @@ SYNERGIES = (
     {'群像', '首秀', '上流阶层', '安可', '加冕'},
     {'孤行之冠', '弃子之冠', '稳定结构', '二进之冠'},
     {'奇巧之冠', '奇数至上'},
-    {'偶合之冠', '偶数至上'},
-    {'众者之冠', '三花拉格', '烟熏拉格'},
-    {'节俭', '穷途之冠', '苦修'},
 )
 
 
@@ -203,10 +189,6 @@ class _Scenario:
 
     @lru_cache(maxsize=64)
     def _horizons(self):
-        # In a short three-play campaign a single skipped round can hide
-        # a large jump in the target. Carry each survivor's actual growth.
-        if self.max_plays == 3 and self.left <= 7:
-            return tuple((r, .86 ** r) for r in range(self.left))
         # Linear quadrature over the unsampled rounds. Later shops can still
         # repair the build, so discount their contribution to today's decision.
         steps = sorted({0, min(1, self.left - 1), self.left - 1})
@@ -222,7 +204,8 @@ class _Scenario:
                 weights[step] += share * .86 ** r
         return tuple(weights.items())
 
-    def _simulate_uncached(self, key, hand_sz, start, stop, rollout):
+    @lru_cache(maxsize=256)
+    def simulate(self, key, hand_sz, start, stop, rollout):
         """One paired observation per deck, including the cost of the first loss."""
         cards, levels, _ = key
         st = dict(knowers=[dict(id=k, name=n, red=r, blue=b, mult=m, joy=j)
@@ -243,28 +226,16 @@ class _Scenario:
             salt = 101 * (step + 1) if step <= 1 else 303 + step
             decks = self._get_decks(stop, salt=salt)
             target = self.targets[step] + 1
-            growth_credit = growth_seconds(self.left - step - 1)
             survivors = []
             cache = {}
             for i in alive:
                 engine = engines[i]
                 deck = decks[start + i]
-                hand = sort_codes(deck[:hand_sz])
-                pile = list(deck[hand_sz:])
-                if rollout is _NATIVE_ROLLOUT:
-                    won, p, d, growth, score, clicks = _rollout(
-                        hand, pile, self.max_plays, self.max_disc, target, engine,
-                        engine.slot_growth_weights(), (), None, growth_credit=growth_credit)
-                    # Subtract the same one-card play from every path. The
-                    # remaining clicks include both discards and plays.
-                    extra = (9.5 * (self.max_plays - p - 1) + 1.65 * (self.max_disc - d)
-                             + .70 * (clicks - 1))
-                else:
-                    won, p, d, growth, score = rollout(
-                        hand, pile, self.max_plays, self.max_disc, target, engine,
-                        engine.slot_growth_weights())
-                    extra = (self.max_plays - p - 1) * PLAY + (self.max_disc - d) * DISCARD
+                won, p, d, growth, score = rollout(
+                    sort_codes(deck[:hand_sz]), list(deck[hand_sz:]), self.max_plays,
+                    self.max_disc, target, engine, engine.slot_growth_weights())
                 path = paths[i]
+                extra = (self.max_plays - p - 1) * PLAY + (self.max_disc - d) * DISCARD
                 path.loss += weight * extra
                 if step == 0:
                     path.won = bool(won)
@@ -303,10 +274,6 @@ class _Scenario:
             alive = survivors
         return tuple(_Path(p.loss, p.extra, p.won, p.survived, p.one, p.coverage) for p in paths)
 
-    @lru_cache(maxsize=256)
-    def simulate(self, key, hand_sz, start, stop, rollout):
-        return self._simulate_uncached(key, hand_sz, start, stop, rollout)
-
 
 class PrecisionShop:
     """Compare action costs with discounted play time and restart risk."""
@@ -328,10 +295,6 @@ class PrecisionShop:
         self.role = role
         self.left = max(0, total_rounds - round_no)
         self.econ = economy_for_role(role)
-        # A future upgrade is harder to finance without interest. Larger
-        # hands also make more of today's offers useful immediately.
-        option_rounds = 12 if not self.econ.interest_enabled else (8 if role == 5 else 5)
-        self._option_weight = min(1, max(0, self.left - 1) / option_rounds)
         self.targets = project_targets(round_no, total_rounds, role, cur_target)
 
         # Clean base_hand (caller must pass base_hand WITHOUT 特权; safeguard >= 1)
@@ -351,7 +314,6 @@ class PrecisionShop:
                                    self.max_plays, self.max_disc,
                                    self._coin_value() * self.econ.remaining_play_income,
                                    self._coin_value() * self.econ.remaining_discard_income)
-        self._rollout_id = id(rollout_from_state)
         self._paths = {}
         self._val_cache = {}
         self._survivors = {}
@@ -371,31 +333,16 @@ class PrecisionShop:
         lv = tuple(sorted((h, tuple(v)) for h, v in st['levels'].items() if v))
         return (ks, lv, n_decks)
 
-    def _sync_rollout_cache(self):
-        rid = id(rollout_from_state)
-        if rid != self._rollout_id:
-            self._rollout_id = rid
-            self._paths.clear()
-            self._val_cache.clear()
-            self._survivors.clear()
-
     def _simulate(self, st, start, stop):
-        rollout = rollout_from_state
-        key = self._state_key(st, 0)
-        hand_sz = self._hand_size(st)
-        try:
-            hash(rollout)
-        except TypeError:
-            return self._scenario._simulate_uncached(key, hand_sz, start, stop, rollout)
-        return self._scenario.simulate(key, hand_sz, start, stop, rollout)
+        return self._scenario.simulate(self._state_key(st, 0), self._hand_size(st),
+                                       start, stop, rollout_from_state)
 
     def _samples(self, st, n):
-        self._sync_rollout_cache()
         key = self._state_key(st, 0)
         rows = self._paths.setdefault(key, [])
         # Fetch along canonical chunk stops so prefer / sell_pair / should_refresh
         # reuse identical cached prefix blocks across consecutive shop scans.
-        for stop in (SCREEN, 8, 12, 16, 28, 36):
+        for stop in (3, 8, 12, 28, 36):
             if len(rows) < stop <= n:
                 rows.extend(self._simulate(st, len(rows), stop))
         if len(rows) < n:
@@ -408,7 +355,6 @@ class PrecisionShop:
             return 0.0, 1.0, 1.0
         if n_decks <= 0:
             raise ValueError('n_decks must be positive')
-        self._sync_rollout_cache()
         key = self._state_key(st, n_decks)
         if key not in self._val_cache:
             paths = self._samples(st, n_decks)
@@ -421,8 +367,7 @@ class PrecisionShop:
 
     def _coin_value(self):
         # A clue can finance part of a later upgrade. No resale value at the end.
-        reserve = 25 if self.econ.interest_enabled else 10
-        return .72 * min(1, max(0, self.left - 1) / 4) * min(1, reserve / max(1, self.money))
+        return .72 * min(1, max(0, self.left - 1) / 4) * min(1, 25 / max(1, self.money))
 
     def _economic_penalty(self, cost: int, uses_slot: int) -> float:
         m = self.money
@@ -431,7 +376,7 @@ class PrecisionShop:
         free = self.st['slots'] - len(self.st['knowers'])
         # Filling the last slot loses the option to take a later engine,
         # especially for roles where sell_pair is unavailable.
-        slot_cost = (20 if self.role == 1 else 46) * self._option_weight
+        slot_cost = (20 if self.role == 1 else 46) * min(1, max(0, self.left - 1) / 5)
         return (cost + 2 * lost) * self._coin_value() + sum(
             slot_cost / (free - i) for i in range(uses_slot))
 
@@ -485,19 +430,6 @@ class PrecisionShop:
                             continue
                     yield _Candidate('buy' if i is None else 'swap', slot, i, new_st, price - credit, i is None, credit)
 
-    def _continuation(self, action, name):
-        # A sale must pay for itself from the paired observations alone.
-        if action.sold is not None or self.left <= 1:
-            return 0.0
-        value = CONTINUATION.get(name, 0)
-        if self.role == 6 and name in ('饱和集', '血亲之冠', '亲与爱', '金月之冠', '长风之冠', '同心拉格'):
-            value += 15
-        if action.uses_slot:
-            k = action.state['knowers'][-1]
-            value += .6 * k.get('blue', 0) + 1.8 * k.get('red', 0) + 26 * (k.get('joy', 1) - 1)
-        reserve = 24 if action.uses_slot else 9
-        return self._option_weight * (.85 * value - .95 * reserve)
-
     def _net_gain(self, candidate, items, value_delta, second=None):
         actions = (candidate, second) if second else (candidate,)
         income = sum(self._income_bonus(items[a.slot]['name']) for a in actions)
@@ -505,34 +437,28 @@ class PrecisionShop:
             income -= self._income_bonus(self.st['knowers'][candidate.sold]['name'])
         seconds = BUY * len(actions) + SELL * (candidate.sold is not None)
         penalty = self._economic_penalty(sum(a.cost for a in actions), sum(a.uses_slot for a in actions))
-        future = sum(self._continuation(a, items[a.slot]['name']) for a in actions)
-        # Never promote an otherwise inert upgrade on its prior alone.
-        future = min(future, max(0, value_delta))
-        return value_delta + future + income - seconds - penalty
+        return value_delta + income - seconds - penalty
 
     def _pairs(self, ranked, items):
         """Try both orders for complementary knowers. Swaps must come first."""
         seen = set()
-        if len(items) < 2:
-            return
         for i, (_, first) in enumerate(ranked):
             name = items[first.slot]['name']
+            if i > 1 and (first.sold is not None or not any(name in g for g in SYNERGIES)):
+                continue
             for second in self._candidates(first.state, self.money - first.cost, items, False):
                 if first.slot == second.slot:
                     continue
                 other = items[second.slot]['name']
-                top_two = i == 0 and len(ranked) > 1 and second.slot == ranked[1][1].slot
-                multiplier = second.uses_slot and (other in ('苦修', '亲与爱', '顺与从')
-                                                    or second.state['knowers'][-1].get('joy', 1) > 1)
-                if not (top_two or (name == other and name in market.LAGER)
-                        or (name in GROW_NAMES and multiplier) or any(name in g and other in g for g in SYNERGIES)):
+                if not (i == 0 and len(ranked) > 1 and second.slot == ranked[1][1].slot
+                        or any(name in g and other in g for g in SYNERGIES)):
                     continue
                 # A Lager commutes with a knower. Keep the stronger first step.
                 key = self._state_key(second.state, 0), first.sold, first.cost + second.cost
                 if key not in seen:
                     seen.add(key)
                     yield first, second
-                    if len(seen) == 5:
+                    if len(seen) == 3:
                         return
 
     def _safe(self, state, n, swap):
@@ -575,7 +501,7 @@ class PrecisionShop:
             first_confirmed = self._confirm(first, None, items, expired)
             if first_confirmed is None:
                 return None
-        for n in ((8, 36) if swap else (8, 16, 28)):
+        for n in (8, 36 if swap else 28):
             if expired():
                 return None
             base, survival, cover = self.evaluate_loadout(self.st, n)
@@ -595,10 +521,6 @@ class PrecisionShop:
                     return None
                 if swap or net < margin + 1.2 * se:
                     continue
-            # Extend borderline buys on either side of the acceptance
-            # threshold. All swaps reaching confirmation still use 36 decks.
-            if n == 16 and -.4 * se < net < .8 * se:
-                continue
             if net <= margin + (.8 if swap else .4) * se or not self._safe(state, n, swap):
                 return None
             if second:
@@ -615,47 +537,6 @@ class PrecisionShop:
             return net
         return None
 
-    def _knower_chance(self, cash, free, can_swap):
-        """Estimate the chance of an affordable improvement on a new shelf."""
-        held = {k['name'] for k in self.st['knowers']}
-        if free > 0:
-            options = [(0, held)]
-        elif can_swap:
-            options = [(credit, held - {k['name']}) for k in self.st['knowers']
-                       if (credit := refund_for(k)) is not None]
-        else:
-            return 0.0
-
-        # Shelf model: base price 4..7, sometimes +2 or +3. Check compatibility
-        # after the same sale that supplies the refund. The useful fraction
-        # among legal items is a prior, not a claim about observed drop rates.
-        useful = .09 + .012 * min(free, 4) if free > 0 else .14
-        hits = {}
-        for credit, remaining in options:
-            affordable = sum(w * min(1, max(0, cash + credit - 3 - extra) / 4)
-                             for extra, w in ((0, .78), (2, .16), (3, .06)))
-            for name in market.WEIGHTS:
-                if name in held or name not in MODELED or not market.compatible(name, remaining):
-                    continue
-                if self.st['no_face'] and name in ('加冕', '上流阶层', '首秀', '安可'):
-                    continue
-                if self.role == 6 and (name in market.EFFECTS or advise.suit_bonus.get(name) in ('R', 'S')):
-                    continue
-                if name == '弃子之冠' and self.role != 1 and self.left > 1:
-                    continue
-                hits[name] = max(hits.get(name, 0), useful * affordable)
-
-        # Two draws without replacement, plus a 60% chance of a third.
-        # For k draws from i names, the newest name occurs with probability
-        # k/i. Include illegal names with hit probability zero.
-        miss = [1.0] * 4
-        pool = [name for name in market.WEIGHTS if name not in held]
-        for i, name in enumerate(pool, 1):
-            fail = 1 - hits.get(name, 0)
-            for k in range(min(i, 3), 0, -1):
-                miss[k] += k / i * (miss[k - 1] * fail - miss[k])
-        return 1 - .4 * miss[min(2, len(pool))] - .6 * miss[min(3, len(pool))]
-
     def _refresh_gain(self, price, count, allow_sale):
         if (not self.targets or type(count) is not int or count not in (0, 1)
                 or type(price) is not int or not 4 <= price <= 4 + count or self.money - price < 3):
@@ -669,16 +550,23 @@ class PrecisionShop:
             return 0.0
         free = self.st['slots'] - len(self.st['knowers'])
         can_swap = not free and allow_sale and any(refund_for(k) for k in self.st['knowers'])
-        knower = self._knower_chance(self.money - price, free, can_swap)
-        # One matching upgrade among nine, with a possible second draw.
-        lager = 1 - (1 - 1 / len(market.LAGER)) * (1 - .4 / len(market.LAGER))
-        risk = (1 - next_s) + (next_s - survival) / (1 + self.left * 1.05)
+        lager_only = (free <= 0 and not can_swap)
+        # Approximate the useful fraction of a new shelf. At three clues
+        # only a Lager is normally affordable. Discount a second search.
+        knower = .18 + .04 * min(free, 4) if free > 0 else (.14 if can_swap else 0)
+        if self.role == 6 and knower > 0:
+            knower *= .72  # Kulati bans EFFECTS + R/S suit crowns
+        chance = (.18 + min(1, (self.money - price - 3) / 4) * knower) * (1 - .10 * count)
+        risk = (1 - next_s) + (next_s - survival) / (1 + self.left * .55)
         retry = 18 + self.round_no * (14.2 + 1.6 * PLAY)
-        upside = risk * retry + .45 * excess + .35 * (1 - one) * PLAY
+        # excess already includes step 0 extra plays; avoid double-counting (1 - one).
+        upside = risk * retry + .50 * excess + .35 * (1 - one) * PLAY
+        if lager_only:
+            # With full slots and no swap, a reroll can only buy a single Lager,
+            # which has smaller upside than adding/swapping a core knower.
+            upside *= .50
         purchase = BUY + (SELL if can_swap else 0)
-        gain = knower * max(0, upside - purchase)
-        gain += (1 - knower) * lager * max(0, .4 * upside - BUY)
-        return gain * (1 - .25 * count) - REROLL - self._economic_penalty(price, False)
+        return chance * (upside - purchase) - REROLL - self._economic_penalty(price, False)
 
     def should_refresh(self, price: int, count: int, *, allow_sale: bool = True) -> bool:
         return self._refresh_gain(price, count, allow_sale) > 0
@@ -690,7 +578,7 @@ class PrecisionShop:
         allow_sale: bool = True,
         allow_refresh: bool = False,
         refreshes: int = 0,
-        refresh_price=_UNSET,
+        refresh_price: int | None = None,
         deadline_ms: float | None = None,
     ) -> ShopPlan:
         """Return one verified action. Default work limits depend only on state."""
@@ -711,12 +599,8 @@ class PrecisionShop:
             base, survival, _ = self.evaluate_loadout(self.st, n)
             if expired():
                 return timeout
-            # Proof-safe early exit: when no offer provides direct income and every
-            # sampled path wins in 1 play with 0 discards and extra < 2.35s, even
-            # value_delta + capped future < 4.70s < BUY (5.1s), so net_gain < 0.
-            if (not any(self._income_bonus(items[c.slot]['name']) > 0 for c in cands)
-                    and all(p.survived and p.one and p.extra < 2.35 for p in self._samples(self.st, n))
-                    and all(p.survived and p.one and p.extra < 2.35 for p in self._samples(self.st, 8))):
+            if all(p.survived and not p.extra for p in self._samples(self.st, n)) and all(
+                    p.survived and not p.extra for p in self._samples(self.st, 8)):
                 return timeout if expired() else ShopPlan('leave', reason='one_shot')
             ranked = []
             for cand in cands:
@@ -751,7 +635,7 @@ class PrecisionShop:
         if expired():
             return timeout
         if best.kind == 'leave' and allow_refresh and type(refreshes) is int:
-            price = 4 + refreshes if refresh_price is _UNSET else refresh_price
+            price = 4 + refreshes if refresh_price is None else refresh_price
             gain = self._refresh_gain(price, refreshes, allow_sale)
             if expired():
                 return timeout

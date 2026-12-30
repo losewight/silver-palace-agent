@@ -197,7 +197,7 @@ def certified_multi_play_finish(
         tails = [sum(upper[i + 1:target_depth]) for i in range(target_depth)]
 
         def dfs(used_mask, rem_steps, actual_plays_left, grown, gap):
-            nonlocal nodes, finish_size
+            nonlocal nodes
             # Skipping an exact tie makes failure non-monotone in the gap.
             state_key = (used_mask, rem_steps, grown, gap)
             if state_key in lost or nodes >= dfs_budget:
@@ -212,7 +212,6 @@ def certified_multi_play_finish(
                 if mmask & used_mask:
                     continue
                 if sc >= gap:
-                    finish_size = used_mask.bit_count() + mmask.bit_count()
                     return idx
                 if sc == gap - 1 or remaining - mmask.bit_count() < rem_steps - 1:
                     continue
@@ -222,7 +221,6 @@ def certified_multi_play_finish(
             lost.add(state_key)
             return None
 
-        finish_size = 0
         hit_idx = dfs(0, target_depth, plays, zero_g, need)
         if hit_idx is not None:
             hit_move = root_moves[hit_idx]
@@ -234,7 +232,6 @@ def certified_multi_play_finish(
                 est_win_rate=1.0,
                 nodes=nodes,
                 best_move=hit_move,
-                cards=finish_size,
             )
         if nodes >= dfs_budget:
             break
@@ -243,26 +240,19 @@ def certified_multi_play_finish(
 
 
 def certified_redraw(hand, pool, available, plays, disc, need, scorer, best,
-                     backup_cards: int = 0, disc_coin_s: float = 0.0,
-                     final_round: bool = False):
-    """Can a cheaper discard preserve a proven finish?
+                     backup_cards: int = 0, disc_coin_s: float = 0.0):
+    """Can a cheaper discard guarantee a win before spending a second play?
 
-    1. 100%-1-play-win redraw: fewer than k misses certifies every k-card draw
-       (pick_one_play_win is exhaustive on every hand size).
-    2. Guaranteed-backup redraw: strictly limited to 2-play backups on hands of
-       at most 8 cards, where next-turn depth-2 search (<= 218^2 = 47,524 < 50,000
-       nodes) is mathematically guaranteed to exhaustively re-certify the finish.
+    1. 100%-1-play-win redraw: fewer than k misses certifies every k-card draw.
+    2. Guaranteed-backup redraw: if the kept cards alone still certify a 2-play
+       finish at disc - 1, compare expected wall-clock time across 1..4 discards
+       using exact single-out hypergeometric probability (strictly conservative).
     """
-    if (not pool or available < 1 or disc < 1 or plays < 2
-            or (not final_round and (scorer.active_grows or scorer.has_kuxiu and disc == 3))):
-        return None
     pool_counts = Counter(pool)
     pool_n = len(pool)
-    candidates = generate_discard_candidates(hand, pool, available, scorer, best, limit=12)
+    candidates = generate_discard_candidates(hand, pool, available, scorer, best, limit=6)
     for mask in sorted(candidates, key=int.bit_count):
         k = mask.bit_count()
-        if k > pool_n:
-            continue
         kept = remove_by_mask(hand, mask)
         if k == pool_n:
             after = sort_codes(kept + list(pool))
@@ -280,9 +270,7 @@ def certified_redraw(hand, pool, available, plays, disc, need, scorer, best,
             return mask
 
     # Guaranteed 2-play backup redraw (zero risk, strictly lower expected time).
-    # Only enabled when len(hand) <= 8 so next-turn depth-2 search (max_nodes=50000)
-    # is guaranteed exhaustive (C(8,<=5)^2 = 47,524 < 50,000) even with unused knowers.
-    if backup_cards <= 0 or not 3 <= len(hand) <= 8:
+    if backup_cards <= 0 or available < 1 or pool_n < 1 or len(hand) < 5:
         return None
     n = len(hand)
     max_k = min(4, available, pool_n, n - 2)
@@ -299,16 +287,10 @@ def certified_redraw(hand, pool, available, plays, disc, need, scorer, best,
                 for i in off[:k]:
                     dm |= 1 << i
                 backup_masks.add(dm)
-    freq = Counter(CARD_RANK[c] for c in hand)
-    order = sorted(range(n), key=lambda i: (freq[CARD_RANK[hand[i]]], -i))
     for dm in candidates:
-        prefix = 0
-        for i in order:
-            if dm & (1 << i):
-                prefix |= 1 << i
-                backup_masks.add(prefix)
-                if prefix.bit_count() == max_k:
-                    break
+        k = dm.bit_count()
+        if 1 <= k <= max_k:
+            backup_masks.add(dm)
 
     best_saved = 0.25
     best_mask = None
@@ -318,16 +300,13 @@ def certified_redraw(hand, pool, available, plays, disc, need, scorer, best,
         kept = tuple(remove_by_mask(hand, dm))
         if len(kept) < 2:
             continue
-        if len(kept) < backup_cards and not scorer.active_grows:
-            continue
         kept_roots = solve_root_moves(kept, scorer, False, disc - 1)
         backup = certified_multi_play_finish(
             kept, kept_roots, need, plays, disc - 1, scorer, (), 0,
-            pile_empty=False, max_nodes=50000,
+            pile_empty=False, max_nodes=4000,
         )
         if backup is None or backup.mode != 'multi_play_finish_2':
             continue
-        backup_time = max(old_time, 19.0 + 0.70 * backup.cards)
         outs = 0
         hit_cards_sum = 0
         for card, cnt in pool_counts.items():
@@ -346,6 +325,7 @@ def certified_redraw(hand, pool, available, plays, disc, need, scorer, best,
         else:
             q = 1.0 - math.comb(pool_n - outs, k) / math.comb(pool_n, k)
         avg_hit = hit_cards_sum / outs
+        backup_time = 19.0 + 0.70 * backup.cards
         new_time = (1.65 + 0.70 * k + disc_coin_s) + q * (9.5 + 0.70 * avg_hit) + (1.0 - q) * backup_time
         saved = old_time - new_time
         if saved > best_saved:
