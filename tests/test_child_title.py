@@ -69,7 +69,7 @@ class EnterTests(TitleCase):
                 self.assertLess(self.now - before, 2)
 
     def test_later_tasks_enter_from_the_title(self):
-        for task in ('WeeklyReviewTask', 'GachaTask'):
+        for task in ('WeeklyReviewTask', 'GachaTask', 'ThoughtExperimentTask'):
             with self.subTest(task):
                 module, name = task_registry.TASKS[task].entry
                 self.play('prompt').after = [['home']]

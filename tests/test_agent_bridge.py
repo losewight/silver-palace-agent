@@ -43,6 +43,8 @@ class AgentBridgeCatalogTests(unittest.TestCase):
         self.assertEqual(resolve_task_name('红藤'), 'VineTask')
         self.assertEqual(resolve_task_name('咖啡'), 'CoffeeTask')
         self.assertEqual(resolve_task_name('旅馆'), 'HotelTask')
+        self.assertEqual(resolve_task_name('假想实验'), 'ThoughtExperimentTask')
+        self.assertEqual(resolve_task_name('thoughtexp'), 'ThoughtExperimentTask')
         with self.assertRaises(ValueError):
             resolve_task_name('不存在的任务')
 
@@ -299,7 +301,7 @@ class AgentBridgeConfigTests(unittest.TestCase):
     def test_gather_task_catalog_aliases_and_pending_scopes(self):
         from src.agent_bridge.catalog import CANONICAL_TASKS
         from src.agent_bridge.config_manager import _TASK_PENDING_SCOPES, filter_blocking_pending
-        self.assertEqual(len(CANONICAL_TASKS), 13)
+        self.assertEqual(len(CANONICAL_TASKS), 14)
         self.assertIn('GatherTask', CANONICAL_TASKS)
         self.assertIn('HerdTask', CANONICAL_TASKS)
         self.assertIn('WorkshopRouteTask', CANONICAL_TASKS)

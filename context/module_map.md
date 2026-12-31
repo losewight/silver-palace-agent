@@ -9,7 +9,7 @@
 1. **识别与决策层（纯函数/无副作用）**：`estate_reader.py`、`vine_engine/*`、`hotel_{entry,door,cards,roster,strategy,special}.py`、`training_{catalog,level,combat_nav,queue}.py`、`roam_paging.py`、`char_recog.py`、`exploration/*`——输入归一化 `1920×1080` BGR 帧或状态，仅输出下一步意图。
 2. **协议与编排层（`src/daily_flow/`）**：`contracts.py` 定义 `EvidenceLevel` / `ModuleStatus` / `ActionPlan` / `ModuleResult`；`DailyOrchestrator` 串联模块、恢复与交接；`ActionGateway` 是唯一动作提交点。
 3. **安全护栏层**：四大守门员——`WindowLeaseManager`（单飞互斥）、`ActionJournal`（提交前 fsync 落盘待核验）、`FrameGate`（拒收旧帧/共用内存帧/分辨率突变）、`LiveInput` / `EstateInput`（F10 + 身份 + 前台/遮挡核验）。
-4. **入口与外部桥接层**：`main.py`（GUI/CLI）、`src/tasks/*.py`（13 大 `MANUAL_TASKS`）、`src/agent_bridge/*`（自然语言编排 + CLI 对接）。
+4. **入口与外部桥接层**：`main.py`（GUI/CLI）、`src/tasks/*.py`（14 大 `MANUAL_TASKS`）、`src/agent_bridge/*`（自然语言编排 + CLI 对接）。
 
 ## 2. 四条核心调用链
 
@@ -53,7 +53,7 @@ DailyUnifiedTask.run()
      └─ DailyReport.save() -> reports/daily/YYYY-MM-DD-<id>.json
 ```
 
-### D. 13 大对外手动任务（`src/task_registry.py:57-70` / `src/config.py:MANUAL_TASKS`）
+### D. 14 大对外手动任务（`src/task_registry.py:57-71` / `src/config.py:MANUAL_TASKS`）
 | 任务类 | 分组 | 旧编号 | 说明（实时字段以 `.\oksp.ps1 catalog` 为准） |
 | :--- | :--- | :---: | :--- |
 | `DailyUnifiedTask` | 日常 | `-t 1`（原普通入口） | 一键日常（含地产/协助/邮件/声望/成就/漫游/侦探行令/可选自动历练与 `all_dungeons`） |
@@ -69,6 +69,7 @@ DailyUnifiedTask.run()
 | `GatherTask` | 角色培养 | — | 自动采集（实验；仅前台运行，自录路线沿途捡材料） |
 | `HerdTask` | 角色培养 | — | 按培养目标逐处打怪，统计掉落 |
 | `WorkshopRouteTask` | 角色培养 | — | 工坊路线回放（回放自己录制或工坊下载的路线） |
+| `ThoughtExperimentTask` | 角色培养 | — | 假想实验 / 长期课题自动推层（默认不领深层奖励；双队 5 层起安全停止） |
 
 > 另有专页任务 `GachaTask`（`PAGE_TASKS`，不计入 `MANUAL_TASKS`）与常驻辅助 `CombatAssist` / `AxisTask` / `StoryAssist` / `TravelAssist`（`ASSIST_TASKS`）；旧独立地产与骑术入口已下线拒绝启动。
 
@@ -92,6 +93,7 @@ DailyUnifiedTask.run()
 - **咖啡工坊（`modules/`）**：`activity_nav.py`、`coffee.py`、`coffee_idle.py`、`coffee_business.py`、`coffee_nav.py`、`coffee_order.py`、`coffee_reward.py`。
 - **红藤秘弈（`modules/` + `vine_engine/`）**：`vine.py`、`vine_nav.py`、`vine_roles.py`、`vine_progress.py`、`vine_recog.py`、`vine_plan.py`、`vine_rules.py`、`vine_sale.py`、`vine_shop.py`、`vine_shop_goods.py`、`vine_reward.py`、`vine_skip.py`、`vine_speed.py`；策略引擎 `vine_engine/{score,advise,es_play,es_value,market,planner,rollout,strategy,target_guard}.py`；本机 MC 内核 `vine_engine/{mc_models,mc_scoring,mc_solver,mc_adapter}.py`。
 - **希尔伯特旅馆（`modules/`）**：`hotel.py`、`hotel_entry.py`、`hotel_difficulty.py`、`hotel_roster.py`、`hotel_cards.py`、`hotel_catalog.py`、`hotel_policy.py`、`hotel_strategy.py`、`hotel_door.py`、`hotel_fight.py`、`hotel_progress.py`、`hotel_special.py`、`hotel_sight.py`、`hotel_walk.py`、`hotel_trace.py`。
+- **假想实验（`modules/`）**：`thought_exp.py`、`thought_exp_vision.py`、`thought_exp_fight.py`（长期课题 1~4 层单队已实机通过，5 层双队已采样并暂安全停手；深层奖励锁作用域 `thought_exp_reward`）。
 - **探索定位（只读实验）**：`modules/exploration/{geo,locate,pack,replay}.py`。
 - （已移除的骑术玩法入口在 `src/daily_flow/modules/` 下已无 `riding*.py` 文件；旧计划仍被拒绝。）
 

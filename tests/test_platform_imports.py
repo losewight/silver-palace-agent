@@ -52,6 +52,7 @@ NEEDS_PLATFORM = {
     'src.tasks.GatherTask': 'OK BaseTask',
     'src.tasks.HerdTask': 'OK BaseTask',
     'src.tasks.WorkshopRouteTask': 'OK BaseTask',
+    'src.tasks.ThoughtExperimentTask': 'OK BaseTask、Qt 图标',
     'src.tasks.StreetHuntTask': 'OK BaseTask',
     'src.tasks.CombatTask': 'OK BaseTask',
     'src.tasks.ConnectionCheckTask': 'OK BaseTask',

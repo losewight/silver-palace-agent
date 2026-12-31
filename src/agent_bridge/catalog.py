@@ -87,6 +87,11 @@ TASK_ALIASES: dict[str, str] = {
     'route': 'WorkshopRouteTask',
     '独立跑图': 'WorkshopRouteTask',
     '跑图': 'WorkshopRouteTask',
+    'thoughtexp': 'ThoughtExperimentTask',
+    'thoughtexperiment': 'ThoughtExperimentTask',
+    'thoughtexperimenttask': 'ThoughtExperimentTask',
+    '假想实验': 'ThoughtExperimentTask',
+    '长期课题': 'ThoughtExperimentTask',
 }
 
 CANONICAL_TASKS: tuple[str, ...] = tuple(cls_name for _, cls_name in MANUAL_TASKS)
