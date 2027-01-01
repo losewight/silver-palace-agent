@@ -134,6 +134,27 @@ class SanitizeTests(unittest.TestCase):
         # 保存的报告沿用原格式，不改写原始说明。
         self.assertIn('亲爱的玩家', report.as_dict()['modules'][0]['note'])
 
+    def test_saved_dict_preserves_non_consecutive_identical_group_lines(self):
+        # 复现 2026-12-31 / 2027-01-01 报告 bug：多组历练各自的「第 2 场：…」文案相同，
+        # saved_dict 与详情展示不能把后一组静默去重吞掉；连续重复片段仍折叠为一条。
+        round_1 = '第 1 场：已核验双倍奖励，通过「再来一次」进入下一场'
+        round_2 = '第 2 场：已按单倍提交，确认历练成功、获得和退出。未核实实际倍率、数量或剩余精力'
+        note = '\n'.join([
+            f'第 1 组 · 滚石的炮火 (2/2 场): {round_1}',
+            round_2,
+            round_2,  # 连续重复仍应折叠
+            f'第 2 组 · 英雄的道路 (2/2 场): {round_1}',
+            round_2,
+            '第 3 组 · 滚石的炮火 (1/1 场): 已按单倍提交，确认历练成功、获得和退出。未核实实际倍率、数量或剩余精力',
+        ])
+        report = DailyReport.create()
+        report.modules.append(ModuleResult('training', ModuleStatus.COMPLETED,
+                                           '历练 · 全部消耗 · 滚石的炮火 / 英雄的道路', note=note))
+        saved_note = report.saved_dict()['modules'][0]['note']
+        self.assertEqual(saved_note.count(round_1), 2)
+        self.assertEqual(saved_note.count(round_2), 2)
+        self.assertIn(f'第 2 组 · 英雄的道路 (2/2 场): {round_1}；{round_2}', saved_note)
+
 
 class PreviousPendingTests(unittest.TestCase):
     MESSAGE = ('存在未核验的日常操作记录，禁止新的自动输入；请先人工核对（操作=mail:mail_all；预期=领取全部邮件；'

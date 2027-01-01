@@ -97,11 +97,12 @@ def _clean_text(text: str, limit: int | None) -> str:
         return pending
     parts = []
     # 「类型: 原文」只留已知固定原文或类型名，原文可能带识别文字或路径（#149）。
+    # 仅折叠连续重复片段，避免跨组同文案明细（如多组历练各自的「第 2 场：…」）被全局去重静默吞掉。
     for part in re.split(r'[；;\n]+', safe_note(text)):
         part = part.strip().replace('@', '＠')
         if not part:
             continue
-        if part not in parts:
+        if not parts or part != parts[-1]:
             parts.append(part)
     text = '；'.join(parts)
     return text if limit is None or len(text) <= limit else text[:limit - 1] + '…'
