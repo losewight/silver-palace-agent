@@ -1055,7 +1055,8 @@ def inspect_status(root: Path, *, brief: bool = False) -> dict[str, Any]:
 
 _ACTIVE_RUN_STATES = frozenset({'running', 'queued', 'connecting', 'launching', 'launching_game'})
 _DIAGNOSTIC_RUN_STATES = frozenset({'failed', 'blocked_pending', 'partial'})
-_RUN_SUFFIXES = ('.events.jsonl', '.console.log', '.backup.json', '.final.png', '.cancel', '.json')
+_FINAL_SHOT_SUFFIXES = ('.final.webp', '.final.png')
+_RUN_SUFFIXES = ('.events.jsonl', '.console.log', '.backup.json', *_FINAL_SHOT_SUFFIXES, '.cancel', '.json')
 
 
 def _run_stem(name: str) -> str | None:
@@ -1095,7 +1096,7 @@ def prune_agent_runs(
         if not stem:
             continue
         groups.setdefault(stem, []).append(entry)
-        if entry.name.endswith('.final.png'):
+        if entry.name.endswith(_FINAL_SHOT_SUFFIXES):
             try:
                 pngs.append((entry.stat().st_mtime, stem, entry))
             except OSError:

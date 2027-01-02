@@ -30,7 +30,7 @@ description: >-
    - 同一笔记录**只通知用户一次**，后续轮次静默沿用结论。有效局内 `vine_shop` 属于 `_IN_GAME_SCOPES`，不阻断一键日常编排。
 5. **自然语言授权与默认保护**：收到“刷日常/清体力/刷本/修好再测”后直接预检、校验、执行、监控与核验；未提消费保持免费模式，明确授权消费时先 `--dry-run` 或 `--max-energy <N>` 校验再执行；默认 `--restore-configs`（`True`）、`--continue-on-error`（`True`）、`--auto-launch`（`True`）。
 
-## 1. 环境与 CLI 入口（基线：`v0.0.43+ / 8f2bb10` 选择性合入，13 个 `MANUAL_TASKS`）
+## 1. 环境与 CLI 入口（基线：`v0.0.43+ / 8f2bb10` 选择性合入，14 个 `MANUAL_TASKS`）
 
 - 工作目录：`<repo>`（仓库根目录）；**推荐使用 Python 3.12**（项目内嵌 `python\python.exe`、虚拟环境 `.venv\Scripts\python.exe`、或系统 `py -3.12` / `python` 均可）。**勿用 Python 3.14**（会在 `test_architecture` 报 `__conditional_annotations__` 伪错）。
 - 统一入口：`.\oksp.ps1 <cmd>`（自动切 UTF-8 管道编码并调用 Python 3.12 `-X utf8 -m src.agent_bridge.runner`，按 `python\python.exe` → `.venv\Scripts\python.exe` → `py -3.12` → `python` 顺序回退）；外部 `ok-sp` MCP 已退役归档（本机历史备份）。
@@ -40,13 +40,13 @@ description: >-
 | 场景 | 命令（`.\oksp.ps1 ...`） |
 | :--- | :--- |
 | **极简预检（<800B）** | `.\oksp.ps1 status`（含历史报告/错图加 `--full`） |
-| **任务与副本掉落目录** | `.\oksp.ps1 catalog --summary`（含 `training_drops`；单任务 `--task <name> [--verbose]`） |
+| **任务与副本掉落目录** | `.\oksp.ps1 catalog --summary`（含 `training_drops` 与 `character_classes`；单任务 `--task <name> [--verbose]`） |
 | **一键日常 + 清空体力** | `.\oksp.ps1 run daily --all-dungeons 英雄的道路 --spend-energy --timeout 1200` |
 | **日常跳过/仅跑指定模块** | `.\oksp.ps1 run daily --skip "estate,assist" --all-dungeons 英雄的道路 --spend-energy` / `.\oksp.ps1 run daily --only roam --timeout 180` |
 | **单本固定倍率刷历练** | `.\oksp.ps1 run training --dungeon 英雄的道路 --rate 2x --rounds 4 --spend-energy`（自动算预算 240、关 `use_goal`） |
-| **消费预览 / 硬上限保护** | 加 `--dry-run` 只预检；或加 `--max-energy 240`（超限、有 `warnings` 或无上界 `全部消耗` 计划均直接拦截） |
+| **消费预览 / 硬上限保护** | 加 `--dry-run` 只预检（日常自动带 `enabled_modules`）；或加 `--max-energy 240`（超限、有 `warnings` 或无上界 `全部消耗` 计划均直接拦截） |
 | **多步串联（零转义 stdin）** | `'[{"task":"training","overrides":{"dungeon":"英雄的道路","rate":"2x","rounds":4,"spend_energy":true}},{"task":"daily","overrides":{"only_modules":["roam"],"timeout":180}}]' \| .\oksp.ps1 plan --stdin` |
-| **日志检索（防爆上下文）** | `.\oksp.ps1 logs --run-id <rid> --lines 80 --max-chars 5000`（支持 `--since HH:MM:SS`、`--grep <regex>`、`--source startup\|mcp-daemon`、`--raw`） |
+| **日志检索（防爆上下文）** | `.\oksp.ps1 logs --run-id <rid> --lines 80 --max-chars 5000`（默认从 `created_at` 起算覆盖拉起期；支持 `--since`/`--until HH:MM:SS`、`--from-start`、`--grep <regex>`、`--source startup\|mcp-daemon`、`--raw`） |
 | **归档已核验待核验锁** | `.\oksp.ps1 archive-pending --file <file_name> --confirmed` |
 | **优雅停止 / 强停** | `.\oksp.ps1 stop [--run-id <rid>] [--force]` |
 | **实时调试（dev）** | `dev start [--gui]` → `dev probe --code "..." [--capture]` → `dev screenshot [--region x,y,w,h]` → `dev reload [--tasks ...]` → `dev tasks` |
@@ -55,7 +55,7 @@ description: >-
 
 **高频任务注意点（`v0.0.41+` 基线）**：
 - `run` 执行 `DailyUnifiedTask` / `TrainingTask` 时，若未显式传 `--spend-energy`（或在 `--set`/`--json` 中指定），默认强制关闭 `允许消耗精力领奖`（防误继承本地配置里的 `true`）；`--dry-run` 仅作预检始终返回退出码 `0`（以 JSON 的 `would_start` 判读是否放行），真实执行触发护栏时返回 `2`。
-- `run` 和 `plan` 未显式传 `--wait-timeout` 时，默认 `900s`；若步骤内显式传了 `--timeout`，会自动抬高为 `max(900, sum(step timeouts) + 120)` 秒（上限 `7200s`）。
+- `run` 和 `plan` 默认关闭原生 MCP（`--no-mcp`，每次冷启省 ~5s；需联调时传 `--mcp` 或 `--keep-mcp-alive`）；未显式传 `--wait-timeout` 时默认 `900s`，步骤内传了 `--timeout` 会自动抬高为 `max(900, sum(step timeouts) + 120)` 秒（上限 `7200s`）。
 - `DailyUnifiedTask`：`仅显示当前危情等级所需材料` 默认 `True`（**会同步改游戏内设置且结束后不改回**）；传 `all_dungeons`/`dungeon` 时自动关闭 `按培养目标选副本`（`use_goal: false`）。
 - `TrainingTask`：仅支持固定倍率 `1x`/`2x`（不支持 `auto`）；传 `rounds` 且未传 `budget` 时自动按倍率推算预算。
 - `GatherTask` **仅前台运行**；`HotelTask` 的 `自动放支援技` 默认 `True`（连续 2 次未见能量下降自动退避），`自动续打下一难度` 默认 `False`。
@@ -65,9 +65,9 @@ description: >-
 1. **Preflight**：跑 `.\oksp.ps1 status`（确认 `pending` 与 `oksp_processes`）+ 按需 `catalog --summary`（`training_drops` 直接查副本掉落，不必联网猜）。
 2. **Launch + Wait（原子单命令，严禁拆步）**：
    - `run` 和 `plan` 默认 **`--wait` + `--auto-launch` + `--restore-configs` + `--continue-on-error`**（内置临时交互式最高权限计划任务脱离 Job Object；游戏未开时自动经隔离 `LauncherTask` 子进程拉起并进大世界）。
-   - **直接以异步后台任务执行**：`run_command(..., WaitMsBeforeAsync=500, NotificationTimeoutSeconds=<wait_timeout+30>)`。结束后系统自动回调唤醒并回传紧凑终态 JSON（含 `final_screenshot` / `daily_modules` / 错图路径），**结构上杜绝“忘挂 wait-run”**。
+   - **直接以异步后台任务执行**：`run_command(..., WaitMsBeforeAsync=500, NotificationTimeoutSeconds=<wait_timeout+30>)`。结束后系统自动回调唤醒并回传紧凑终态 JSON（含 `1280px WebP` `final_screenshot` / `daily_modules` / `training_summary` / 错图路径），**结构上杜绝“忘挂 wait-run”**；全绿场景无需再补跑 `status` 或 `logs`。
    - 提醒用户勿遮挡游戏窗口/动键鼠，按住 **F10** 急停。
-3. **复盘与排障**：终态非 `succeeded` 或需核对锁时，直接 `read_file` 看 `final_screenshot` / 最新 `*_boxed.png` + `.\oksp.ps1 logs --run-id <rid>`；符合 §0.4 证据的锁经 `archive-pending --confirmed` 归档。
+3. **复盘与排障**：`read_file` 核验 `final_screenshot` 时同步检查主菜单是否有因本轮升级新亮起的红点（如声望升级红点，可顺手提示或补跑 `--only reputation`）；终态非 `succeeded` 或需核对锁时，再结合最新 `*_boxed.png` + `.\oksp.ps1 logs --run-id <rid>` 排障；符合 §0.4 证据的锁经 `archive-pending --confirmed` 归档。
 
 **常用日常模块别名**（`--only` / `--skip`）：`estate`、`assist`、`mail`、`reputation`、`achievement`、`roam`、`detective`、`gift`、`training`、`weekly`、`coffee`、`coffee_idle`、`vine`、`street`、`hotel`、`bounty`（亦支持中文原键名）。
 

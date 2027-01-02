@@ -79,7 +79,7 @@ DailyUnifiedTask.run()
 `python/`（内嵌 Python 3.12）、`main.py`、`src/`、`assets/`（`features.json` + `templates.sha256` + 被忽略的 PNG）、`cache/`、`configs/`、`context/`、`docs/`、`reports/`（`daily/`、`agent/`）、`screenshots/`（含 `error/`）、`logs/`（含 `mcp/`）、`tasks/`（上游 Issue 记录，`.rgignore` 默认排除搜索）、`tests/`、`tools/`。
 
 ### 3.2 顶层 `src/`
-- **配置与入口**：`config.py`（`VERSION`/`GAME_EXE`/`GAME_CLASS`/`blur_area`）、`task_registry.py`（13 `MANUAL` 登记单源）、`task_settings.py`、`wgc_compat.py`。
+- **配置与入口**：`config.py`（`VERSION`/`GAME_EXE`/`GAME_CLASS`/`blur_area`）、`task_registry.py`（14 `MANUAL` 登记单源）、`task_settings.py`、`wgc_compat.py`。
 - **启动与窗口输入**：`launcher.py`、`game_start.py`、`windows.py`、`estate_live.py`（`LiveInput`/身份校验/失焦拉回）、`estate_input.py`（`estate-pending.txt` 独占锁）、`startup_resize.py`。
 - **视觉与分辨率**：`resolution.py`、`template_scale.py`、`vision.py`。
 - **只读/UI/离线**：`connection_check.py`、`overview.py`（Qt 总览与待核验归档）、`preview.py`、`offline.py`、`estate_local.py`、`estate_window.py`、`estate.py`/`estate_reader.py`/`estate_run.py`、`daily.py`/`read_daily.py`/`mail.py`/`signin.py`/`rewards.py`/`training.py`/`rounds.py`/`inspection.py`。
@@ -99,7 +99,7 @@ DailyUnifiedTask.run()
 
 ### 3.4 `src/agent_bridge/` 与入口脚本（CLI-First）
 - `oksp.ps1`：根目录薄启动器（临时切 UTF-8 `$OutputEncoding` 支持 PS 5.1 管道中文，按 `python\python.exe` → `.venv\Scripts\python.exe` → `py -3.12` → `python` 顺序回退选择 Python 3.12，`runner.py` 透传退出码）。
-- `catalog.py`：动态内省全部 **13** 个 `MANUAL_TASKS`，含 `TRAINING_DROPS` 掉落映射与新短键说明。
+- `catalog.py`：动态内省全部 **14** 个 `MANUAL_TASKS`，含 `TRAINING_DROPS` 掉落映射与新短键说明。
 - `config_manager.py`：原子读写、`dry_run` 估算、快照回滚、`inspect_status(brief=True)`、`only_modules`/`skip_modules` 与历练短键（`rounds` 自动算预算、`budget`/`spend_energy`/`use_goal`/`potions`/`reserve`/`timeout`）。
 - `dev_client.py`：纯可移植原生 `LocalMcpServer` HTTP 客户端、`1280px WebP` 默认截图压缩、`extract_run_log_tail` 内联日志、`run_code(capture_after=...)` 与优雅停止 `stop_running`。
 - `plan_task.py`：`AgentPlanTask`（多任务串联、每步 `blocking_pending_for_tasks` 硬检、脱敏 `final_screenshot`、`restore_configs_after`）。

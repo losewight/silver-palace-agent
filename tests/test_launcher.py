@@ -832,6 +832,32 @@ class EnterGameFocusTests(unittest.TestCase):
                 h.driver.click_client.assert_not_called()
                 self.assertFalse(any(e[0] == "page" for e in h.events))
 
+    def test_late_title_click_grants_post_click_world_load_grace_and_custom_timeout(self):
+        # 复现 2027-01-02 冷启动：84s 才到标题页，点完后 20s 进世界（总耗时 124s > 默认 120s），
+        # 点击后至少续期 60s 不应误判超时；同时支持显式 timeout 参数透传。
+        h = TitleHarness(title_until=110, home_at=126)
+        h.title = lambda frame, task: 84 <= h.now() < 110
+        self.assertIsNone(h.run())
+        self.assertEqual(len(h.clicks), 2)
+        self.assertGreaterEqual(h.now(), 126)
+        self.assert_clean(h)
+
+        # 自定义更长 timeout 也能支撑超过 120s 才到标题页的冷启动。
+        h2 = TitleHarness(title_until=170, home_at=185)
+        h2.title = lambda frame, task: 150 <= h2.now() < 170
+        live = ModuleType("src.estate_live")
+        live.window_ready = h2.ready
+        INTERRUPTIONS.clear()
+        with (
+            patch.dict(sys.modules, {"src.estate_live": live}),
+            patch.object(launcher, "time", SimpleNamespace(monotonic=h2.now, time=h2.now)),
+            patch("src.title_readonly.title_entry_snapshot", side_effect=h2.title),
+            patch("src.title_readonly.task_start_page", side_effect=h2.home),
+        ):
+            launcher.enter_game(h2.interaction, h2.task, already_running=False, timeout=240)
+        self.assertEqual(len(h2.clicks), 2)
+        self.assertGreaterEqual(h2.now(), 185)
+
 
 class GlobalLauncherTests(unittest.TestCase):
     @staticmethod

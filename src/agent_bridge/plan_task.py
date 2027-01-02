@@ -88,7 +88,13 @@ def _list_files(folder: Path, pattern: str) -> set[Path]:
     return {p.resolve() for p in folder.glob(pattern) if p.is_file()}
 
 
-def _save_final_screenshot(executor: Any, target_path: Path) -> str | None:
+def _save_final_screenshot(
+    executor: Any,
+    target_path: Path,
+    *,
+    max_width: int = 1280,
+    quality: int = 80,
+) -> str | None:
     """Best-effort privacy-blurred terminal frame capture (zero focus steal, zero input)."""
     try:
         frame = None
@@ -123,14 +129,30 @@ def _save_final_screenshot(executor: Any, target_path: Path) -> str | None:
         except Exception:
             pass
 
-        ok, buf = cv2.imencode('.png', arr)
-        if not ok:
+        if max_width > 0 and w > max_width:
+            new_w = int(max_width)
+            new_h = max(1, round(h * new_w / w))
+            arr = cv2.resize(arr, (new_w, new_h), interpolation=cv2.INTER_AREA)
+
+        out_path = Path(target_path)
+        encoded = False
+        buf = None
+        if out_path.suffix.casefold() == '.webp':
+            try:
+                encoded, buf = cv2.imencode('.webp', arr, [int(cv2.IMWRITE_WEBP_QUALITY), int(quality)])
+            except Exception:
+                encoded, buf = False, None
+            if not encoded:
+                out_path = out_path.with_suffix('.png')
+        if not encoded:
+            encoded, buf = cv2.imencode('.png', arr)
+        if not encoded or buf is None:
             return None
-        target_path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = target_path.with_suffix('.tmp.png')
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = out_path.with_name(f'.{out_path.stem}.tmp{out_path.suffix}')
         tmp.write_bytes(buf.tobytes())
-        tmp.replace(target_path)
-        return str(target_path)
+        tmp.replace(out_path)
+        return str(out_path)
     except Exception:
         return None
 
@@ -253,6 +275,7 @@ class AgentPlanTask(BaseTask):
             'plan_path': str(plan_path),
             'pid': os.getpid(),
             'state': 'running',
+            'created_at': plan.get('created_at'),
             'started_at': _now_iso(),
             'finished_at': None,
             'current_step': 0,
@@ -474,9 +497,9 @@ class AgentPlanTask(BaseTask):
                 except Exception as exc:
                     record['restore_error'] = str(exc)
 
-            final_png = _save_final_screenshot(self.executor, run_file.with_suffix('.final.png'))
-            if final_png:
-                record['final_screenshot'] = final_png
+            final_shot = _save_final_screenshot(self.executor, run_file.with_suffix('.final.webp'))
+            if final_shot:
+                record['final_screenshot'] = final_shot
 
             record['finished_at'] = _now_iso()
             if cancelled:
@@ -496,7 +519,7 @@ class AgentPlanTask(BaseTask):
                 'event': 'plan_finished',
                 'state': record['state'],
                 'summary': record['summary'],
-                **({'final_screenshot': final_png} if final_png else {}),
+                **({'final_screenshot': final_shot} if final_shot else {}),
             })
             try:
                 prune_agent_runs(run_file.parent, protect=run_file.stem)

@@ -21,6 +21,7 @@ if str(WORKING_DIR) not in sys.path:
 
 from src.agent_bridge.catalog import get_catalog, resolve_task_name
 from src.agent_bridge.config_manager import (
+    DAILY_MODULE_TOGGLES,
     _inspect_windows_and_processes,
     apply_task_config,
     blocking_pending_for_tasks,
@@ -153,8 +154,10 @@ def _evaluate_plan_steps(root: Path, steps: list[dict[str, Any]]) -> dict[str, A
                 'changed_keys': [],
                 'estimate': res.get('estimate'),
             }
-        if canonical == 'DailyUnifiedTask' and cfg.get('自动历练') is True:
-            daily_auto_training = True
+        if canonical == 'DailyUnifiedTask':
+            entry['enabled_modules'] = [k for k in DAILY_MODULE_TOGGLES if cfg.get(k) is True]
+            if cfg.get('自动历练') is True:
+                daily_auto_training = True
         if canonical == 'TrainingTask':
             has_standalone_training = True
         if (
@@ -429,6 +432,12 @@ def launch_game_in_process(*, timeout: int = 240) -> int:
     app = ok_main.create_app(config)
     try:
         app.start()
+        tasks = getattr(getattr(app, 'task_executor', None), 'onetime_tasks', ()) or ()
+        launcher_task = next((t for t in tasks if type(t).__name__ == 'LauncherTask'), None)
+        if launcher_task is not None and not getattr(launcher_task, 'launch_succeeded', False):
+            err = getattr(launcher_task, 'launch_error', '') or 'LauncherTask 未确认进入大世界或主菜单'
+            print(f'LAUNCH_FAILED: {err}', file=sys.stderr)
+            return 1
         return 0
     finally:
         try:
@@ -532,6 +541,12 @@ def _maybe_auto_launch_game(
         except OSError:
             pass
 
+    if rc != 0:
+        return False, (
+            f'LauncherTask 失败（rc={rc}）'
+            + (f'：{detail}' if detail else '，未确认进入大世界或主菜单，请检查启动器是否需要登录或更新。')
+        )
+
     after = _inspect_windows_and_processes()
     if after.get('game_windows'):
         _update_run_file(run_file, {
@@ -549,7 +564,7 @@ def run_plan_in_process(
     plan_path: Path,
     *,
     gui: bool = False,
-    enable_mcp: bool = True,
+    enable_mcp: bool = False,
     mcp_port: int = 8765,
     keep_mcp_alive: bool = False,
     auto_launch: bool = True,
@@ -956,6 +971,15 @@ def _compact_run_summary(run_file: Path, root: Path, *, timed_out: bool = False)
                     for m in last_rep['modules']
                     if isinstance(m, dict)
                 ]
+        info_map = s.get('info')
+        if isinstance(info_map, dict):
+            t_sum = {
+                k: info_map[k]
+                for k in ('历练分配', '本轮核对场数', '历练余额', '历练停止')
+                if info_map.get(k) not in (None, '')
+            }
+            if t_sum:
+                item['training_summary'] = t_sum
         pa = s.get('pending_after')
         if isinstance(pa, dict) and pa.get('has_pending'):
             item['pending_after_files'] = [r.get('file') for r in pa.get('records', ()) if isinstance(r, dict)]
@@ -1103,11 +1127,13 @@ def read_logs(
     lines: int = 60,
     pattern: str = '',
     since: str = '',
+    until: str = '',
     run_id: str = '',
     raw: bool = False,
+    from_start: bool = False,
     max_chars: int = 5000,
 ) -> dict[str, Any]:
-    """Read tail lines of ok-sp logs with noise filtering, --since/--run-id, and char cap."""
+    """Read tail lines of ok-sp logs with noise filtering, --since/--until/--run-id, and char cap."""
     root = Path(root)
     mapping = {
         'ok-script': root / 'logs' / 'ok-script.log',
@@ -1119,19 +1145,21 @@ def read_logs(
         raise ValueError(f'未知日志源 {source!r}，可选：{list(mapping)}')
 
     eff_since = since.strip()
-    eff_until = ''
-    if not eff_since and run_id.strip():
+    eff_until = until.strip()
+    if (not eff_since or not eff_until) and run_id.strip():
         rf = root / 'reports' / 'agent' / 'runs' / f'{run_id.strip()}.json'
         if not rf.is_file():
             raise ValueError(f'未找到运行记录：{run_id.strip()}')
         rec = json.loads(rf.read_text(encoding='utf-8'))
-        eff_since = str(rec.get('started_at') or rec.get('created_at') or '')
-        eff_until = str(rec.get('finished_at') or '')
+        if not eff_since:
+            eff_since = str(rec.get('created_at') or rec.get('started_at') or '')
+        if not eff_until:
+            eff_until = str(rec.get('finished_at') or '')
 
     req_lines = max(1, min(int(lines), 500))
     has_window = bool(eff_since or eff_until)
     fetch_limit = 500 if has_window else req_lines
-    scan_bytes = (1024 * 1024) if has_window else None
+    scan_bytes = (4 * 1024 * 1024) if has_window else None
 
     tail = tail_log_lines(
         path,
@@ -1145,24 +1173,43 @@ def read_logs(
         tail = _filter_lines_window(tail, since=eff_since, until=eff_until)
         if not raw:
             tail = collapse_duplicate_log_lines(tail)
-    if len(tail) > req_lines:
-        tail = tail[-req_lines:]
-
     truncated = False
+    truncated_by = ''
+    if len(tail) > req_lines:
+        tail = tail[:req_lines] if from_start else tail[-req_lines:]
+        truncated = True
+        truncated_by = 'lines'
+
     cap = max(200, int(max_chars))
     kept: list[str] = []
     total = 0
-    for ln in reversed(tail):
-        add = len(ln) + (1 if kept else 0)
-        if kept and total + add > cap:
+    if from_start:
+        for ln in tail:
+            add = len(ln) + (1 if kept else 0)
+            if kept and total + add > cap:
+                truncated = True
+                truncated_by = 'max_chars'
+                break
+            kept.append(ln)
+            total += add
+        if len(kept) == 1 and len(kept[0]) > cap:
+            kept[0] = kept[0][:cap]
             truncated = True
-            break
-        kept.append(ln)
-        total += add
-    kept.reverse()
-    if len(kept) == 1 and len(kept[0]) > cap:
-        kept[0] = kept[0][-cap:]
-        truncated = True
+            truncated_by = 'max_chars'
+    else:
+        for ln in reversed(tail):
+            add = len(ln) + (1 if kept else 0)
+            if kept and total + add > cap:
+                truncated = True
+                truncated_by = 'max_chars'
+                break
+            kept.append(ln)
+            total += add
+        kept.reverse()
+        if len(kept) == 1 and len(kept[0]) > cap:
+            kept[0] = kept[0][-cap:]
+            truncated = True
+            truncated_by = 'max_chars'
 
     out: dict[str, Any] = {
         'source': source,
@@ -1172,8 +1219,8 @@ def read_logs(
         'truncated': truncated,
         'lines': kept,
     }
-    if truncated:
-        out['truncated_by'] = 'max_chars'
+    if truncated and truncated_by:
+        out['truncated_by'] = truncated_by
     if eff_since:
         out['since'] = _normalize_since(eff_since)
     if eff_until:
@@ -1200,7 +1247,7 @@ def _execute_plan_command(
     auto_launch: bool = True,
     launch_timeout: int = 240,
     gui: bool = False,
-    enable_mcp: bool = True,
+    enable_mcp: bool = False,
     mcp_port: int = 8765,
     keep_mcp_alive: bool = False,
 ) -> tuple[int, dict[str, Any]]:
@@ -1244,6 +1291,7 @@ def _execute_plan_command(
         }
         if has_unbounded:
             out['has_unbounded_energy'] = True
+            out['total_max_energy_note'] = '无固定上界（全部消耗模式），运行时按实读精力动态计算，非 0'
         if cap_reason is not None:
             out['reason'] = cap_reason
             out['max_energy_limit'] = max_energy
@@ -1294,7 +1342,9 @@ def _execute_plan_command(
     runner_args = ['run-plan', '--plan', built['plan_path'], '--mcp-port', str(int(mcp_port))]
     if gui:
         runner_args.append('--gui')
-    if not enable_mcp:
+    if enable_mcp:
+        runner_args.append('--mcp')
+    else:
         runner_args.append('--no-mcp')
     if keep_mcp_alive and enable_mcp and not gui:
         runner_args.append('--keep-mcp-alive')
@@ -1594,7 +1644,15 @@ def _add_plan_exec_flags(p: argparse.ArgumentParser) -> None:
     al_grp.add_argument('--no-auto-launch', dest='auto_launch', action='store_false')
     p.add_argument('--launch-timeout', type=int, default=240)
     p.add_argument('--gui', action='store_true')
-    p.add_argument('--no-mcp', action='store_true')
+    mcp_grp = p.add_mutually_exclusive_group()
+    mcp_grp.add_argument(
+        '--mcp', dest='enable_mcp', action='store_true', default=None,
+        help='Enable native LocalMcpServer during run/plan (off by default to save ~5s startup)',
+    )
+    mcp_grp.add_argument(
+        '--no-mcp', dest='enable_mcp', action='store_false',
+        help='Disable native LocalMcpServer (default unless --keep-mcp-alive is set)',
+    )
     p.add_argument('--mcp-port', type=int, default=8765)
     p.add_argument('--keep-mcp-alive', action='store_true')
 
@@ -1674,12 +1732,14 @@ def main(argv: list[str] | None = None) -> int:
     p_plan_src.add_argument('--file', dest='steps_file', help='Path to a UTF-8 JSON file containing steps array')
     _add_plan_exec_flags(p_plan)
 
-    p_logs = sub.add_parser('logs', parents=[pretty_parent], help='Tail ok-sp logs with noise filtering, --since/--run-id, and char cap')
+    p_logs = sub.add_parser('logs', parents=[pretty_parent], help='Tail ok-sp logs with noise filtering, --since/--until/--run-id, and char cap')
     p_logs.add_argument('--source', default='ok-script', choices=('ok-script', 'startup', 'mcp-daemon'))
     p_logs.add_argument('--lines', type=int, default=60)
     p_logs.add_argument('--grep', default='', dest='pattern')
     p_logs.add_argument('--since', default='')
+    p_logs.add_argument('--until', default='')
     p_logs.add_argument('--run-id', default='')
+    p_logs.add_argument('--from-start', action='store_true')
     p_logs.add_argument('--raw', action='store_true')
     p_logs.add_argument('--max-chars', type=int, default=5000)
 
@@ -1726,7 +1786,9 @@ def main(argv: list[str] | None = None) -> int:
     p_run = sub.add_parser('run-plan')
     p_run.add_argument('--plan', required=True)
     p_run.add_argument('--gui', action='store_true')
-    p_run.add_argument('--no-mcp', action='store_true')
+    run_mcp_grp = p_run.add_mutually_exclusive_group()
+    run_mcp_grp.add_argument('--mcp', dest='enable_mcp', action='store_true', default=None)
+    run_mcp_grp.add_argument('--no-mcp', dest='enable_mcp', action='store_false')
     p_run.add_argument('--mcp-port', type=int, default=8765)
     p_run.add_argument('--keep-mcp-alive', action='store_true')
     p_run.add_argument('--no-auto-launch', action='store_true')
@@ -1752,10 +1814,11 @@ def main(argv: list[str] | None = None) -> int:
     import contextlib
 
     if args.cmd == 'run-plan':
+        eff_mcp = bool(args.keep_mcp_alive) if args.enable_mcp is None else bool(args.enable_mcp)
         return run_plan_in_process(
             Path(args.plan),
             gui=args.gui,
-            enable_mcp=not args.no_mcp,
+            enable_mcp=eff_mcp,
             mcp_port=args.mcp_port,
             keep_mcp_alive=args.keep_mcp_alive,
             auto_launch=not args.no_auto_launch,
@@ -1850,6 +1913,7 @@ def main(argv: list[str] | None = None) -> int:
             if args.timeout is not None:
                 overrides['timeout'] = args.timeout
             steps = [{'task': args.task, 'overrides': overrides, 'note': args.note}]
+            eff_mcp = bool(args.keep_mcp_alive) if args.enable_mcp is None else bool(args.enable_mcp)
             with contextlib.redirect_stdout(sys.stderr):
                 rc, payload = _execute_plan_command(
                     WORKING_DIR,
@@ -1863,7 +1927,7 @@ def main(argv: list[str] | None = None) -> int:
                     auto_launch=args.auto_launch,
                     launch_timeout=args.launch_timeout,
                     gui=args.gui,
-                    enable_mcp=not args.no_mcp,
+                    enable_mcp=eff_mcp,
                     mcp_port=args.mcp_port,
                     keep_mcp_alive=args.keep_mcp_alive,
                 )
@@ -1879,6 +1943,7 @@ def main(argv: list[str] | None = None) -> int:
             steps = json.loads(raw_steps)
             if not isinstance(steps, list):
                 raise ValueError('plan 输入必须是 JSON 步骤数组 [...]')
+            eff_mcp = bool(args.keep_mcp_alive) if args.enable_mcp is None else bool(args.enable_mcp)
             with contextlib.redirect_stdout(sys.stderr):
                 rc, payload = _execute_plan_command(
                     WORKING_DIR,
@@ -1892,7 +1957,7 @@ def main(argv: list[str] | None = None) -> int:
                     auto_launch=args.auto_launch,
                     launch_timeout=args.launch_timeout,
                     gui=args.gui,
-                    enable_mcp=not args.no_mcp,
+                    enable_mcp=eff_mcp,
                     mcp_port=args.mcp_port,
                     keep_mcp_alive=args.keep_mcp_alive,
                 )
@@ -1906,8 +1971,10 @@ def main(argv: list[str] | None = None) -> int:
                     lines=args.lines,
                     pattern=args.pattern,
                     since=args.since,
+                    until=args.until,
                     run_id=args.run_id,
                     raw=args.raw,
+                    from_start=args.from_start,
                     max_chars=args.max_chars,
                 )
             _emit_json(payload, pretty=args.pretty)

@@ -151,10 +151,10 @@ TRAINING_DROPS: dict[str, str] = {
     '辐射实验': '辐射潜质突破材料',
     '纯化实验': '纯化潜质突破材料',
     '腐化实验': '腐化潜质突破材料',
-    '狼王的狩猎': '行装/装备（狼王）',
+    '狼王的狩猎': '行装：火与烬 / 城市的螺丝',
     '督察的管制': '行装/装备（督察）',
-    '乱党的骚动': '行装/装备（乱党）',
-    '滚石的炮火': '行装/装备（滚石）',
+    '乱党的骚动': '行装：服务与保护 / 精英主义',
+    '滚石的炮火': '行装：天授君权 / Illusion of Life',
     '英雄的道路': '英雄职业技能/动机升格书',
     '护卫的刚韧': '护卫职业技能/动机升格书',
     '凶手的执意': '凶手职业技能/动机升格书',
@@ -439,9 +439,15 @@ def get_catalog(
     groups = {group: list(names) for group, names in training_catalog.GROUPS.items()}
 
     if summary:
+        from src.daily_flow import char_catalog
+
         tasks = {
             canonical: _summary_task_entry(canonical, include_descriptions=include_descriptions)
             for canonical in CANONICAL_TASKS
+        }
+        character_classes = {
+            c.zh_name: f'{c.class_zh}/{c.element_zh}'
+            for c in char_catalog.CHARACTERS
         }
         return {
             'version': VERSION,
@@ -450,6 +456,7 @@ def get_catalog(
             'tasks': tasks,
             'training_groups': groups,
             'training_drops': dict(TRAINING_DROPS),
+            'character_classes': character_classes,
             'hint': '传入 --task <name> 获取完整字段 schema（加 --verbose 含字段说明与队列限制）。',
         }
 

@@ -34,7 +34,7 @@ py -3.12 -m venv .venv
 | `config-set` | 校验并更新任务配置文件 | `--task <name>` 必填；`--json <json\|->` 或 `--json-file <path>`；`--dry-run`；`--include-config` |
 | `run` | 扁平参数启动单任务并原子等待 | `<task>`；`--only` / `--skip`；`--dungeon`；`--all-dungeons`；`--rate`；`--rounds`；`--budget`；`--potions`；`--reserve`；`--spend-energy` / `--no-spend-energy`；`--use-goal` / `--no-use-goal`；`--timeout`；`--set key=value`（可重复）；`--json` / `--json-file`；`--note`；以及下方通用执行参数 |
 | `plan` | 多步骤计划启动并原子等待 | `--stdin`（从 stdin 读步骤 JSON 数组）或 `--json` 或 `--file`；通用执行参数 |
-| `logs` | 过滤噪声后的日志尾部读取 | `--source ok-script\|startup\|mcp-daemon`；`--lines <N>`；`--grep <regex>`；`--since <HH:MM:SS>`；`--run-id <rid>`；`--raw`；`--max-chars <N>` |
+| `logs` | 过滤噪声后的日志读取 | `--source ok-script\|startup\|mcp-daemon`；`--lines <N>`；`--grep <regex>`；`--since <HH:MM:SS>`；`--until <HH:MM:SS>`；`--from-start`；`--run-id <rid>`；`--raw`；`--max-chars <N>` |
 | `stop` | 优雅停止运行中的计划或原生 MCP 运行时 | `--run-id <rid>`；`--force`；`--reason <text>` |
 | `dev start` | 启动带原生 LocalMcpServer 的 ok-sp 运行时 | `--gui`；`--port <n>`（默认 8765）；`--wait-seconds <n>` |
 | `dev probe` | 在运行中的 ok-sp 内执行实时 Python 探针 | `--code <py>` / `--stdin` / `--file <path>`；`--capture`；`--max-width <n>`；`--format webp`；`--quality <n>`；`--wait-seconds <n>`；`--max-log-chars <n>` |
@@ -56,7 +56,7 @@ py -3.12 -m venv .venv
 | `--restore-configs` / `--no-restore-configs` | 默认 `--restore-configs` |
 | `--auto-launch` / `--no-auto-launch` | 默认 `--auto-launch`：游戏未开时自动经隔离启动流程拉起并进入大世界 |
 | `--launch-timeout <seconds>` | 默认 `240` |
-| `--gui`；`--no-mcp`；`--mcp-port <n>`；`--keep-mcp-alive` | 运行时控制 |
+| `--gui`；`--mcp` / `--no-mcp`；`--mcp-port <n>`；`--keep-mcp-alive` | 运行时控制（批处理 `run`/`plan` 默认 `--no-mcp` 省 ~5s 启动；传 `--keep-mcp-alive` 时自动开启 MCP） |
 
 > 内部辅助子命令 `run-plan`、`launch-game`、`serve-mcp` 存在，用于 `runner.py` 内部编排，一般无需直接调用。
 
@@ -70,7 +70,7 @@ py -3.12 -m venv .venv
 ```
 
 - `status` 返回当前进程、待核验锁（`pending`）与最近运行信息；需要历史报告或错误截图时加 `--full`。
-- `catalog --summary` 零导入列出全部任务与 `training_drops`（副本掉落），无需联网猜测；单任务 schema 用 `catalog --task <name> [--verbose]`。
+- `catalog --summary` 零导入列出全部任务、`training_drops`（副本掉落，含已核实行装套装名）与 `character_classes`（角色职业/属性映射），无需联网猜测；单任务 schema 用 `catalog --task <name> [--verbose]`。
 
 ### 第 2 步：Launch + Wait（原子启动与等待）
 
@@ -91,7 +91,8 @@ py -3.12 -m venv .venv
 - `run` / `plan` 默认 `--wait` + `--auto-launch` + `--restore-configs` + `--continue-on-error`，无需再单独调用 `wait-run`。
 - 未显式传 `--spend-energy`（或未在 `--set` / `--json` 中指定）时，执行 `DailyUnifiedTask` / `TrainingTask` 会强制关闭「允许消耗精力领奖」，防止误继承本地配置中的 `true`。
 - 运行期间提醒用户不要遮挡游戏窗口或操作键鼠；**按 F10 立即停止**。
-- 终止态 JSON 包含 `final_screenshot`、`daily_modules` 与错误截图路径等。
+- 终止态 JSON 包含 `1280px WebP` `final_screenshot`、`daily_modules`、`training_summary` 与错误截图路径等；`--dry-run` 预览日常任务时自动附带 `enabled_modules`。
+- `logs --run-id <rid>` 默认从 `created_at` 起算，完整覆盖自动拉起游戏（`LauncherTask`）与任务执行阶段。
 
 ### 第 3 步：Triage（复盘与排障）
 

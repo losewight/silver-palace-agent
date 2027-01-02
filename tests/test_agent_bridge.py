@@ -744,14 +744,16 @@ class AgentPlanTaskTests(unittest.TestCase):
         plan_task.run()
 
         run_rec = json.loads(Path(built['run_file']).read_text(encoding='utf-8'))
+        self.assertTrue(run_rec.get('created_at'))
         final_path = Path(run_rec['final_screenshot'])
         self.assertTrue(final_path.is_file())
+        self.assertEqual(final_path.suffix, '.webp')
         import cv2
         saved = cv2.imdecode(np.frombuffer(final_path.read_bytes(), dtype=np.uint8), cv2.IMREAD_COLOR)
-        self.assertEqual(saved.shape, (1080, 1920, 3))
-        # Boundary pixel x=120 inside UID box must be blended/blurred rather than pure red/green
-        self.assertNotEqual(tuple(int(v) for v in saved[1060, 120]), (0, 255, 0))
-        self.assertNotEqual(tuple(int(v) for v in saved[1060, 119]), (255, 0, 0))
+        self.assertEqual(saved.shape, (720, 1280, 3))
+        # Boundary pixel inside blurred & downscaled UID box must be blended rather than pure red/green
+        self.assertNotEqual(tuple(int(v) for v in saved[706, 80]), (0, 255, 0))
+        self.assertNotEqual(tuple(int(v) for v in saved[706, 79]), (255, 0, 0))
 
     def test_stale_readers(self):
         repo_root = Path(__file__).resolve().parents[1]
@@ -2028,6 +2030,211 @@ class NativeMcpHttpClientIntegrationTests(unittest.TestCase):
             uv.should_exit = True
             t.join(timeout=5)
             sock.close()
+
+    def test_catalog_character_classes_logs_until_from_start_and_unbounded_note(self):
+        import io
+        from contextlib import redirect_stdout
+        from unittest.mock import patch
+        from src.agent_bridge import catalog, runner
+
+        overview = catalog.get_catalog(summary=True)
+        self.assertEqual(overview['character_classes']['侦探'], '英雄/重力')
+        self.assertIn('天授君权', overview['training_drops']['滚石的炮火'])
+        self.assertIn('火与烬', overview['training_drops']['狼王的狩猎'])
+        self.assertIn('精英主义', overview['training_drops']['乱党的骚动'])
+        self.assertLess(len(json.dumps(overview, ensure_ascii=False).encode('utf-8')), 6000)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / 'logs').mkdir()
+            (root / 'configs').mkdir()
+            lines = [
+                '2026-12-31 17:44:50,000 INFO T before',
+                '2026-12-31 17:45:00,000 INFO T win_1',
+                '2026-12-31 17:45:05,000 INFO T win_2',
+                '2026-12-31 17:45:10,000 INFO T win_3',
+                '2026-12-31 17:50:00,000 INFO T after',
+            ]
+            (root / 'logs' / 'ok-script.log').write_text('\n'.join(lines), encoding='utf-8')
+            with patch.object(runner, 'WORKING_DIR', root), \
+                 patch.object(runner, 'list_oksp_processes', return_value=[]):
+                buf = io.StringIO()
+                with redirect_stdout(buf):
+                    rc = runner.main([
+                        'logs', '--since', '17:45:00', '--until', '17:45:15',
+                        '--lines', '2', '--from-start',
+                    ])
+                self.assertEqual(rc, 0)
+                out = json.loads(buf.getvalue())
+                self.assertEqual(out['since'], '17:45:00')
+                self.assertEqual(out['until'], '17:45:15')
+                self.assertTrue(out['truncated'])
+                self.assertEqual(out['truncated_by'], 'lines')
+                self.assertTrue(any('win_1' in ln for ln in out['lines']))
+                self.assertTrue(any('win_2' in ln for ln in out['lines']))
+                self.assertFalse(any('win_3' in ln for ln in out['lines']))
+                self.assertFalse(any('after' in ln for ln in out['lines']))
+
+                buf_dry = io.StringIO()
+                with redirect_stdout(buf_dry):
+                    rc_dry = runner.main([
+                        'run', 'daily', '--all-dungeons', '滚石的炮火,英雄的道路',
+                        '--spend-energy', '--dry-run',
+                    ])
+                self.assertEqual(rc_dry, 0)
+                dry_out = json.loads(buf_dry.getvalue())
+                self.assertTrue(dry_out['has_unbounded_energy'])
+                self.assertIn('total_max_energy_note', dry_out)
+                self.assertIn('无固定上界', dry_out['total_max_energy_note'])
+
+    def test_audit_l13_no_mcp_default_launch_error_propagation_created_at_logs_and_summaries(self):
+        import io
+        from contextlib import redirect_stdout
+        from unittest.mock import patch
+        from src.agent_bridge import config_manager, runner
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / 'configs').mkdir()
+            (root / 'logs').mkdir()
+            runs_dir = root / 'reports' / 'agent' / 'runs'
+            runs_dir.mkdir(parents=True)
+
+            # 1. Batch run defaults to --no-mcp; --mcp and --keep-mcp-alive pass --mcp.
+            launched_cmds = []
+
+            def fake_launch(args, working_dir=None, gui=False):
+                launched_cmds.append(list(args))
+                return {'launched': True, 'task_name': 'OKSP_T'}
+
+            with patch.object(runner, 'WORKING_DIR', root), \
+                 patch.object(runner, 'list_oksp_processes', return_value=[]), \
+                 patch.object(runner, 'launch_elevated_runner', side_effect=fake_launch), \
+                 patch.object(runner, 'wait_for_run', return_value=(0, {'run_id': 'r1', 'state': 'succeeded'})):
+                with redirect_stdout(io.StringIO()):
+                    self.assertEqual(runner.main(['run', 'daily', '--only', 'roam']), 0)
+                    self.assertEqual(runner.main(['run', 'daily', '--only', 'roam', '--mcp']), 0)
+                    self.assertEqual(runner.main(['run', 'daily', '--only', 'roam', '--keep-mcp-alive']), 0)
+            self.assertIn('--no-mcp', launched_cmds[0])
+            self.assertNotIn('--mcp', launched_cmds[0])
+            self.assertIn('--mcp', launched_cmds[1])
+            self.assertIn('--mcp', launched_cmds[2])
+
+            # 2. _maybe_auto_launch_game fails when launch-game returns non-zero even if game_windows is present.
+            (root / 'configs' / 'official_launcher.txt').write_text('E:\\launcher.exe', encoding='utf-8')
+            rf = runs_dir / 'al_fail.json'
+            rf.write_text(json.dumps({'run_id': 'al_fail', 'state': 'connecting'}), encoding='utf-8')
+            cf = runs_dir / 'al_fail.cancel'
+            win_states = [
+                {'game_windows': []},
+                {'game_windows': [{'hwnd': 1, 'pid': 2, 'client_width': 1920, 'client_height': 1080}]},
+            ]
+            with patch.object(runner, '_inspect_windows_and_processes', side_effect=win_states), \
+                 patch('subprocess.Popen', return_value=SimpleNamespace(poll=lambda: 1, terminate=lambda: None, kill=lambda: None, wait=lambda timeout=None: 1)):
+                ok, err = runner._maybe_auto_launch_game(root, rf, auto_launch=True, launch_timeout=120, cancel_file=cf)
+            self.assertFalse(ok)
+            self.assertIn('rc=1', err)
+
+            # 3. read_logs --run-id prefers created_at over started_at so LauncherTask logs are included.
+            (root / 'logs' / 'ok-script.log').write_text('\n'.join([
+                '2027-01-02 17:02:10,000 INFO T before_run',
+                '2027-01-02 17:02:24,000 INFO T LauncherTask_started',
+                '2027-01-02 17:05:31,000 INFO T AgentPlanTask_started',
+                '2027-01-02 17:11:54,000 INFO T finished_ok',
+            ]), encoding='utf-8')
+            (runs_dir / 'r_launch.json').write_text(json.dumps({
+                'created_at': '2027-01-02T17:02:18+08:00',
+                'started_at': '2027-01-02T17:05:31+08:00',
+                'finished_at': '2027-01-02T17:11:54+08:00',
+            }), encoding='utf-8')
+            log_res = runner.read_logs(root, run_id='r_launch')
+            self.assertEqual(log_res['since'], '2027-01-02 17:02:18')
+            self.assertTrue(any('LauncherTask_started' in ln for ln in log_res['lines']))
+            self.assertFalse(any('before_run' in ln for ln in log_res['lines']))
+
+            # 4. --dry-run includes enabled_modules for DailyUnifiedTask, and _compact_run_summary includes training_summary.
+            with patch.object(runner, 'WORKING_DIR', root), \
+                 patch.object(runner, 'list_oksp_processes', return_value=[]):
+                buf = io.StringIO()
+                with redirect_stdout(buf):
+                    self.assertEqual(runner.main(['run', 'daily', '--all-dungeons', '实战锻炼', '--spend-energy', '--dry-run']), 0)
+                dry = json.loads(buf.getvalue())
+                enabled_mods = dry['steps'][0].get('enabled_modules', [])
+                self.assertIn('自动历练', enabled_mods)
+                self.assertIn('城市地产', enabled_mods)
+
+            sum_rf = runs_dir / 'r_sum.json'
+            sum_rf.write_text(json.dumps({
+                'run_id': 'r_sum',
+                'state': 'succeeded',
+                'steps': [{
+                    'index': 1,
+                    'task': 'DailyUnifiedTask',
+                    'status': 'succeeded',
+                    'info': {
+                        '历练分配': '实战锻炼 4 次双倍',
+                        '本轮核对场数': 4,
+                        '历练余额': '剩余 0 精力',
+                        '历练停止': '已用完可支付场次',
+                    },
+                }],
+            }, ensure_ascii=False), encoding='utf-8')
+            compact = runner._compact_run_summary(sum_rf, root)
+            self.assertEqual(compact['steps'][0]['training_summary']['本轮核对场数'], 4)
+            self.assertEqual(compact['steps'][0]['training_summary']['历练余额'], '剩余 0 精力')
+
+            # 5. prune_agent_runs bounds .final.webp screenshots as well as .final.png.
+            prune_dir = root / 'prune_runs'
+            prune_dir.mkdir()
+            base_ts = 1_700_000_000.0
+            for i in range(4):
+                rid = f'w_{i:02d}'
+                meta = prune_dir / f'{rid}.json'
+                shot = prune_dir / f'{rid}.final.webp'
+                meta.write_text(json.dumps({'run_id': rid, 'state': 'succeeded'}), encoding='utf-8')
+                shot.write_bytes(b'webp')
+                for fp in (meta, shot):
+                    os.utime(fp, (base_ts + i * 10, base_ts + i * 10))
+            config_manager.prune_agent_runs(prune_dir, keep_runs=10, keep_final_pngs=2)
+            self.assertEqual(len(list(prune_dir.glob('*.final.webp'))), 2)
+
+            # 6. launch_game_in_process returns 1 when LauncherTask did not confirm entry, and 0 on success.
+            from contextlib import redirect_stderr
+            import sys
+            import main as ok_main
+            from src.tasks.LauncherTask import LauncherTask
+
+            class _FakeApp:
+                def __init__(self, succeeded, err=''):
+                    lt = object.__new__(LauncherTask)
+                    lt.launch_succeeded = succeeded
+                    lt.launch_error = err
+                    self.task_executor = SimpleNamespace(onetime_tasks=[lt])
+                    self.quit_called = False
+
+                def start(self):
+                    return None
+
+                def quit(self):
+                    self.quit_called = True
+
+            for succeeded, expected_rc in ((False, 1), (True, 0)):
+                fake_app = _FakeApp(succeeded, '' if succeeded else '未确认大世界或主菜单')
+                err_buf = io.StringIO()
+                with patch.object(runner, 'WORKING_DIR', root), \
+                     patch.object(ok_main, 'create_app', return_value=fake_app):
+                    old_argv = list(sys.argv)
+                    old_cwd = os.getcwd()
+                    try:
+                        with redirect_stdout(io.StringIO()), redirect_stderr(err_buf):
+                            rc_lg = runner.launch_game_in_process(timeout=180)
+                    finally:
+                        sys.argv = old_argv
+                        os.chdir(old_cwd)
+                self.assertEqual(rc_lg, expected_rc)
+                self.assertTrue(fake_app.quit_called)
+                if not succeeded:
+                    self.assertIn('LAUNCH_FAILED', err_buf.getvalue())
 
 
 if __name__ == '__main__':

@@ -39,7 +39,7 @@ def _global_title_point(boxes):
     return TITLE_ENTRY_CENTER if server_labels else None
 
 
-def enter_game(interaction, task, *, already_running):
+def enter_game(interaction, task, *, already_running, timeout=None):
     from src.title_readonly import (
         TITLE_ENTRY_CENTER,
         TITLE_LOAD_TIMEOUT,
@@ -83,7 +83,12 @@ def enter_game(interaction, task, *, already_running):
     now = task_clock(time.monotonic)
 
     try:
-        deadline = now() + TITLE_LOAD_TIMEOUT
+        load_timeout = (
+            float(timeout)
+            if not isinstance(timeout, bool) and isinstance(timeout, (int, float)) and timeout > 0
+            else TITLE_LOAD_TIMEOUT
+        )
+        deadline = now() + load_timeout
         previous = None
         attempts = 0
         waiting = False
@@ -177,6 +182,7 @@ def enter_game(interaction, task, *, already_running):
                         raise
                     attempts += 1
                     retry_at = now() + 10
+                    deadline = max(deadline, now() + 60.0)
                     task.log_info(f"已发送第 {attempts} 次进入点击，等待大世界或主菜单")
             except WindowTemporarilyBlocked:
                 task.log_info("登录期间暂时失焦，等待原游戏窗口恢复")
